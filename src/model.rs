@@ -1,0 +1,495 @@
+//! Portable island core: modes, shape targets, spring animation, debug-pipe protocol.
+//!
+//! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
+//! island (`crate::island`) only turns these numbers into a window region and Direct2D drawing.
+
+/// What the island shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Small capsule: clock + status dot.
+    Collapsed,
+    /// Larger rounded panel (hover or `expand`).
+    Expanded,
+    /// Medium capsule with a red dot and a message (`alert`).
+    Alert,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Collapsed => "collapsed",
+            Mode::Expanded => "expanded",
+            Mode::Alert => "alert",
+        }
+    }
+
+    /// Target shape in DIPs (width, height, corner radius).
+    pub fn shape(self) -> Shape {
+        match self {
+            Mode::Collapsed => Shape { w: 180.0, h: 34.0, r: 17.0 },
+            Mode::Expanded => Shape { w: 380.0, h: 132.0, r: 26.0 },
+            Mode::Alert => Shape { w: 340.0, h: 48.0, r: 24.0 },
+        }
+    }
+}
+
+/// Distance of the island's top edge from the top of the monitor (DIPs).
+pub const TOP_MARGIN: f32 = 6.0;
+/// Extra room around the largest shape for spring overshoot (fraction).
+pub const OVERSHOOT_ROOM: f32 = 0.12;
+
+/// Rounded-rectangle shape in DIPs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+}
+
+/// Fixed window size (DIPs) that holds every shape plus overshoot, so the window never
+/// resizes while animating (only its hit-test region changes).
+pub fn canvas_dips() -> (f32, f32) {
+    let (mut w, mut h) = (0.0f32, 0.0f32);
+    for m in [Mode::Collapsed, Mode::Expanded, Mode::Alert] {
+        let s = m.shape();
+        w = w.max(s.w);
+        h = h.max(s.h);
+    }
+    (
+        (w * (1.0 + OVERSHOOT_ROOM)).ceil(),
+        (TOP_MARGIN + h * (1.0 + OVERSHOOT_ROOM)).ceil(),
+    )
+}
+
+/// Canvas size in physical pixels for a DPI.
+pub fn canvas_px(dpi: u32) -> (i32, i32) {
+    let s = dpi as f32 / 96.0;
+    let (w, h) = canvas_dips();
+    ((w * s).ceil() as i32, (h * s).ceil() as i32)
+}
+
+/// Shape rectangle inside the canvas, in DIPs: (left, top, right, bottom). Centred
+/// horizontally, hanging from `TOP_MARGIN`.
+pub fn shape_rect_dips(s: Shape) -> (f32, f32, f32, f32) {
+    let (cw, _) = canvas_dips();
+    let left = (cw - s.w) / 2.0;
+    (left, TOP_MARGIN, left + s.w, TOP_MARGIN + s.h)
+}
+
+/// Window position (physical px) for a monitor rect (physical px): top-centre.
+pub fn window_origin(mon_left: i32, mon_top: i32, mon_right: i32, canvas_w_px: i32) -> (i32, i32) {
+    let cx = (mon_left + mon_right) / 2;
+    (cx - canvas_w_px / 2, mon_top)
+}
+
+/// Is `(x, y)` (DIPs, canvas coordinates) inside the rounded shape?
+pub fn shape_contains(s: Shape, x: f32, y: f32) -> bool {
+    let (l, t, r, b) = shape_rect_dips(s);
+    if x < l || x > r || y < t || y > b {
+        return false;
+    }
+    let rad = s.r.min(s.w / 2.0).min(s.h / 2.0).max(0.0);
+    let cx = x.clamp(l + rad, r - rad);
+    let cy = y.clamp(t + rad, b - rad);
+    (x - cx).hypot(y - cy) <= rad + 1e-3
+}
+
+// ---------------------------------------------------------------- spring
+
+/// Damped spring (semi-implicit Euler with small fixed sub-steps).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+/// Default tuning: slight overshoot (~5 %), settles in ~0.45 s.
+pub const STIFFNESS: f32 = 320.0;
+pub const DAMPING: f32 = 26.0;
+
+impl Spring {
+    pub fn at(v: f32) -> Self {
+        Self { value: v, velocity: 0.0, target: v, stiffness: STIFFNESS, damping: DAMPING }
+    }
+
+    pub fn settled(&self) -> bool {
+        let scale = self.target.abs().max(1.0);
+        (self.value - self.target).abs() < 0.002 * scale && self.velocity.abs() < 0.02 * scale
+    }
+
+    /// Advance by `dt` seconds. Snaps to the target once settled.
+    pub fn step(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        let n = (dt / (1.0 / 480.0)).ceil().max(1.0) as u32;
+        let h = dt / n as f32;
+        for _ in 0..n {
+            let a = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
+            self.velocity += a * h;
+            self.value += self.velocity * h;
+        }
+        if self.settled() {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+    }
+}
+
+/// The island's animated geometry: one spring per dimension.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Morph {
+    pub w: Spring,
+    pub h: Spring,
+    pub r: Spring,
+}
+
+impl Morph {
+    pub fn new(s: Shape) -> Self {
+        Self { w: Spring::at(s.w), h: Spring::at(s.h), r: Spring::at(s.r) }
+    }
+    pub fn set_target(&mut self, s: Shape) {
+        self.w.target = s.w;
+        self.h.target = s.h;
+        self.r.target = s.r;
+    }
+    pub fn step(&mut self, dt: f32) {
+        self.w.step(dt);
+        self.h.step(dt);
+        self.r.step(dt);
+    }
+    pub fn settled(&self) -> bool {
+        self.w.settled() && self.h.settled() && self.r.settled()
+    }
+    pub fn shape(&self) -> Shape {
+        Shape { w: self.w.value.max(1.0), h: self.h.value.max(1.0), r: self.r.value.max(0.0) }
+    }
+    /// 0..1: how close the current shape is to the target (content fades in with it).
+    pub fn closeness(&self, from: Shape) -> f32 {
+        let span = (self.w.target - from.w).abs() + (self.h.target - from.h).abs();
+        if span < 1e-3 {
+            return 1.0;
+        }
+        let left = (self.w.target - self.w.value).abs() + (self.h.target - self.h.value).abs();
+        (1.0 - left / span).clamp(0.0, 1.0)
+    }
+}
+
+// ---------------------------------------------------------------- island state machine
+
+/// Island state (UI thread). Hover expansion collapses on mouse leave; pipe commands are sticky.
+#[derive(Clone, Debug)]
+pub struct Island {
+    pub mode: Mode,
+    pub morph: Morph,
+    /// Shape when the current transition started (for content fade).
+    pub from: Shape,
+    /// Expanded because the mouse is over it (not because of a command).
+    pub hover_expanded: bool,
+    pub hovering: bool,
+}
+
+impl Default for Island {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Island {
+    pub fn new() -> Self {
+        let s = Mode::Collapsed.shape();
+        Self { mode: Mode::Collapsed, morph: Morph::new(s), from: s, hover_expanded: false, hovering: false }
+    }
+
+    /// Switch mode. Returns true when an animation has to run.
+    pub fn set_mode(&mut self, m: Mode) -> bool {
+        if m == self.mode {
+            return false;
+        }
+        self.mode = m;
+        self.from = self.morph.shape();
+        self.morph.set_target(m.shape());
+        !self.morph.settled()
+    }
+
+    pub fn apply(&mut self, c: Command) -> bool {
+        match c {
+            Command::Expand => {
+                self.hover_expanded = false;
+                self.set_mode(Mode::Expanded)
+            }
+            Command::Collapse => {
+                self.hover_expanded = false;
+                self.set_mode(Mode::Collapsed)
+            }
+            Command::Alert => {
+                self.hover_expanded = false;
+                self.set_mode(Mode::Alert)
+            }
+            Command::State | Command::Quit | Command::Ping => false,
+        }
+    }
+
+    pub fn mouse_enter(&mut self) -> bool {
+        self.hovering = true;
+        if self.mode == Mode::Collapsed {
+            self.hover_expanded = true;
+            return self.set_mode(Mode::Expanded);
+        }
+        false
+    }
+
+    pub fn mouse_leave(&mut self) -> bool {
+        self.hovering = false;
+        if self.mode == Mode::Expanded && self.hover_expanded {
+            self.hover_expanded = false;
+            return self.set_mode(Mode::Collapsed);
+        }
+        false
+    }
+
+    pub fn animating(&self) -> bool {
+        !self.morph.settled()
+    }
+}
+
+// ---------------------------------------------------------------- debug pipe protocol
+
+pub const PIPE_NAME: &str = r"\\.\pipe\shima-debug";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    State,
+    Expand,
+    Collapse,
+    Alert,
+    Quit,
+    Ping,
+}
+
+impl Command {
+    pub fn parse(line: &str) -> Option<Self> {
+        match line.trim().to_ascii_lowercase().as_str() {
+            "state" => Some(Self::State),
+            "expand" => Some(Self::Expand),
+            "collapse" => Some(Self::Collapse),
+            "alert" => Some(Self::Alert),
+            "quit" => Some(Self::Quit),
+            "ping" => Some(Self::Ping),
+            _ => None,
+        }
+    }
+    /// Stable code passed through `PostMessage` wParam.
+    pub fn code(self) -> usize {
+        self as usize
+    }
+    pub fn from_code(c: usize) -> Option<Self> {
+        [Self::State, Self::Expand, Self::Collapse, Self::Alert, Self::Quit, Self::Ping].get(c).copied()
+    }
+}
+
+/// What `state` answers. Filled by the UI thread, read by the pipe thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub mode: &'static str,
+    pub animating: bool,
+    pub hovering: bool,
+    /// Window rect, physical px (left, top, right, bottom).
+    pub window: (i32, i32, i32, i32),
+    /// Current shape rect, physical px, screen coordinates.
+    pub shape: (i32, i32, i32, i32),
+    pub dpi: u32,
+    pub frames_rendered_total: u64,
+    /// Frames since the island last settled (0 = nothing drawn while idle).
+    pub frames_since_idle: u64,
+    /// Frames drawn because the clock's minute changed.
+    pub clock_frames: u64,
+    pub animations_started: u64,
+    /// Duration and frame count of the last animation that settled.
+    pub last_anim_ms: u32,
+    pub last_anim_frames: u64,
+    pub pid: u32,
+    pub renderer: &'static str,
+}
+
+impl Snapshot {
+    pub fn to_json(&self) -> String {
+        let r = |t: (i32, i32, i32, i32)| {
+            format!("{{\"left\":{},\"top\":{},\"right\":{},\"bottom\":{}}}", t.0, t.1, t.2, t.3)
+        };
+        format!(
+            "{{\"mode\":\"{}\",\"animating\":{},\"hovering\":{},\"window_rect\":{},\"shape_rect\":{},\"dpi\":{},\"frames_rendered_total\":{},\"frames_since_idle\":{},\"clock_frames\":{},\"animations_started\":{},\"last_anim_ms\":{},\"last_anim_frames\":{},\"pid\":{},\"renderer\":\"{}\"}}",
+            self.mode,
+            self.animating,
+            self.hovering,
+            r(self.window),
+            r(self.shape),
+            self.dpi,
+            self.frames_rendered_total,
+            self.frames_since_idle,
+            self.clock_frames,
+            self.animations_started,
+            self.last_anim_ms,
+            self.last_anim_frames,
+            self.pid,
+            self.renderer
+        )
+    }
+}
+
+/// Reply for a non-`state` command.
+pub fn ack_json(c: Command) -> String {
+    format!("{{\"ok\":true,\"cmd\":\"{c:?}\"}}").to_ascii_lowercase()
+}
+
+pub fn error_json(msg: &str) -> String {
+    let esc: String = msg.chars().filter(|c| *c != '"' && *c != '\\' && !c.is_control()).collect();
+    format!("{{\"ok\":false,\"error\":\"{esc}\"}}")
+}
+
+/// "HH:MM".
+pub fn clock_text(hour: u16, minute: u16) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+/// Milliseconds until the next minute boundary (+50 ms slack so the minute has turned).
+pub fn ms_to_next_minute(second: u16, millis: u16) -> u32 {
+    let elapsed = second as u32 * 1000 + millis as u32;
+    60_000u32.saturating_sub(elapsed.min(59_999)) + 50
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_settles_with_small_overshoot() {
+        let mut s = Spring::at(0.0);
+        s.target = 100.0;
+        let mut peak = 0.0f32;
+        let mut t = 0.0;
+        while !s.settled() && t < 3.0 {
+            s.step(1.0 / 60.0);
+            peak = peak.max(s.value);
+            t += 1.0 / 60.0;
+        }
+        assert!(s.settled(), "settles");
+        assert_eq!(s.value, 100.0);
+        assert!(t < 1.0, "settles under 1 s, took {t}");
+        assert!(peak > 100.0 && peak < 110.0, "overshoot within room, peak {peak}");
+        assert!(peak - 100.0 < OVERSHOOT_ROOM * 100.0);
+    }
+
+    #[test]
+    fn spring_is_frame_rate_independent() {
+        let run = |fps: f32| {
+            let mut s = Spring::at(0.0);
+            s.target = 1.0;
+            let mut t = 0.0;
+            while t < 0.2 {
+                s.step(1.0 / fps);
+                t += 1.0 / fps;
+            }
+            s.value
+        };
+        assert!((run(60.0) - run(144.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn settled_island_does_not_animate() {
+        let mut i = Island::new();
+        assert!(!i.animating());
+        assert!(!i.set_mode(Mode::Collapsed));
+        assert!(i.set_mode(Mode::Expanded));
+        for _ in 0..120 {
+            i.morph.step(1.0 / 60.0);
+        }
+        assert!(!i.animating());
+        assert_eq!(i.morph.shape(), Mode::Expanded.shape());
+    }
+
+    #[test]
+    fn hover_expands_and_leave_collapses_only_hover_expansion() {
+        let mut i = Island::new();
+        assert!(i.mouse_enter());
+        assert_eq!(i.mode, Mode::Expanded);
+        i.morph.step(0.05);
+        assert!(i.mouse_leave());
+        assert_eq!(i.mode, Mode::Collapsed);
+        // pipe expand is sticky
+        i.apply(Command::Expand);
+        i.mouse_enter();
+        assert!(!i.mouse_leave());
+        assert_eq!(i.mode, Mode::Expanded);
+        // alert is not replaced by hover
+        i.apply(Command::Alert);
+        i.mouse_enter();
+        assert_eq!(i.mode, Mode::Alert);
+    }
+
+    #[test]
+    fn canvas_holds_overshoot() {
+        let (w, h) = canvas_dips();
+        let e = Mode::Expanded.shape();
+        assert!(w >= e.w * 1.1);
+        assert!(h >= TOP_MARGIN + e.h * 1.1);
+        assert_eq!(canvas_px(96), (w as i32, h as i32));
+        assert_eq!(canvas_px(144).0, (w * 1.5).ceil() as i32);
+    }
+
+    #[test]
+    fn shape_hit_test_excludes_corners() {
+        let s = Mode::Collapsed.shape();
+        let (l, t, r, b) = shape_rect_dips(s);
+        assert!(shape_contains(s, (l + r) / 2.0, (t + b) / 2.0));
+        assert!(!shape_contains(s, l + 0.5, t + 0.5), "rounded corner is outside");
+        assert!(!shape_contains(s, l - 1.0, t + 10.0));
+        assert!(!shape_contains(s, (l + r) / 2.0, b + 1.0));
+    }
+
+    #[test]
+    fn window_is_top_centre() {
+        assert_eq!(window_origin(0, 0, 2560, 480), (1040, 0));
+        assert_eq!(window_origin(-1920, 0, 0, 480), (-1200, 0));
+    }
+
+    #[test]
+    fn commands_round_trip() {
+        for c in ["state", "expand", "collapse", "alert", "quit", "ping"] {
+            let cmd = Command::parse(c).unwrap();
+            assert_eq!(Command::from_code(cmd.code()), Some(cmd));
+        }
+        assert_eq!(Command::parse(" EXPAND\r\n"), Some(Command::Expand));
+        assert_eq!(Command::parse("rm -rf"), None);
+        assert_eq!(ack_json(Command::Expand), "{\"ok\":true,\"cmd\":\"expand\"}");
+        assert_eq!(error_json("bad \"x\""), "{\"ok\":false,\"error\":\"bad x\"}");
+    }
+
+    #[test]
+    fn snapshot_json_has_contract_fields() {
+        let s = Snapshot { mode: "collapsed", dpi: 144, frames_rendered_total: 3, ..Default::default() };
+        let j = s.to_json();
+        for k in ["\"mode\":\"collapsed\"", "\"window_rect\":{", "\"dpi\":144", "\"frames_rendered_total\":3", "\"frames_since_idle\":0"] {
+            assert!(j.contains(k), "{k} in {j}");
+        }
+    }
+
+    #[test]
+    fn clock_helpers() {
+        assert_eq!(clock_text(9, 5), "09:05");
+        assert_eq!(ms_to_next_minute(0, 0), 60_050);
+        assert_eq!(ms_to_next_minute(59, 900), 150);
+    }
+
+    #[test]
+    fn closeness_goes_zero_to_one() {
+        let mut i = Island::new();
+        i.set_mode(Mode::Expanded);
+        assert!(i.morph.closeness(i.from) < 0.01);
+        for _ in 0..120 {
+            i.morph.step(1.0 / 60.0);
+        }
+        assert_eq!(i.morph.closeness(i.from), 1.0);
+    }
+}

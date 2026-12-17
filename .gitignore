@@ -1,0 +1,24 @@
+/target
+**/tests/snapshots/**/*.diff.png
+**/tests/snapshots/**/*.new.png
+**/tests/snapshots/**/*.old.png
+/.pc-captures
+# Signing material never lives in the repo (key: ~/.config/shima/signing + Bitwarden).
+*.pem
+*.key
+*.pfx
+target/
+node_modules/
+dist/
+artifacts/
+__pycache__/
+.pc-captures/
+test-results/
+playwright-report/
+*.log
+.vite/
+tests/snapshots/*.diff.png
+tests/snapshots/*.new.png
+tests/snapshots/*.old.png
+src-tauri/target/
+src-tauri/gen/schemas

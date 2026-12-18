@@ -1,13 +1,13 @@
 //! View schema v1 (`"shima": "view/1"`): what a plugin sends with `ui/update` (a full snapshot)
 //! and the alert it sends with `alert/raise`. Closed component set, semantic tones only.
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 pub const VIEW_SCHEMA: &str = "view/1";
 pub const ALERT_SCHEMA: &str = "alert/1";
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct View {
     pub shima: String,
     #[serde(default)]
@@ -24,7 +24,7 @@ pub struct View {
 }
 
 /// Closed pill content of one plugin; only the owner's is shown.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Pill {
     /// 0-100; 0 never owns the pill (the clock does).
     #[serde(default)]
@@ -41,7 +41,7 @@ pub struct Pill {
     pub action: Option<Action>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Page {
     pub id: String,
     pub title: String,
@@ -54,14 +54,14 @@ pub struct Page {
 }
 
 /// Decorative icon inside another component (the component carries the accessible name).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct IconRef {
     pub glyph: String,
     #[serde(default)]
     pub tone: Tone,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tone {
     #[default]
@@ -75,7 +75,7 @@ pub enum Tone {
     Accent,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextStyle {
     Caption,
@@ -87,7 +87,7 @@ pub enum TextStyle {
     Display,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Weight {
     #[default]
@@ -97,7 +97,7 @@ pub enum Weight {
     Bold,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {
     #[default]
@@ -114,7 +114,7 @@ pub struct Node {
     pub kind: Kind,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Kind {
     Text(Text),
@@ -146,6 +146,17 @@ const KNOWN: [&str; 17] = [
 impl<'de> Deserialize<'de> for Node {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Node::from_value(Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Plugins written in Rust (the `shima-plugin` SDK) send the same types they are validated as.
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut v = serde_json::to_value(&self.kind).map_err(serde::ser::Error::custom)?;
+        if let (Some(id), Some(m)) = (&self.id, v.as_object_mut()) {
+            m.insert("id".into(), id.clone().into());
+        }
+        v.serialize(s)
     }
 }
 
@@ -233,7 +244,7 @@ fn one() -> u8 {
     1
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Text {
     pub text: String,
     #[serde(default)]
@@ -250,7 +261,7 @@ pub struct Text {
     pub max_chars: Option<u16>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Icon {
     pub glyph: String,
     #[serde(default)]
@@ -267,7 +278,7 @@ impl Icon {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Badge {
     pub text: String,
     #[serde(default)]
@@ -276,7 +287,7 @@ pub struct Badge {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Dot {
     pub tone: Tone,
     #[serde(default)]
@@ -285,7 +296,7 @@ pub struct Dot {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Progress {
     /// 0..=1; `null`/absent = indeterminate.
     #[serde(default)]
@@ -298,7 +309,7 @@ pub struct Progress {
     pub segments: Option<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Ring {
     pub value: f32,
     #[serde(default)]
@@ -309,7 +320,7 @@ pub struct Ring {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeFormat {
     #[default]
@@ -320,7 +331,7 @@ pub enum TimeFormat {
 }
 
 /// Rendered and advanced by the host: plugins never publish once per second.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Time {
     #[serde(default)]
     pub since: Option<String>,
@@ -334,7 +345,7 @@ pub struct Time {
     pub style: TextStyle,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Row {
     pub title: String,
     #[serde(default)]
@@ -349,12 +360,12 @@ pub struct Row {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Kv {
     pub items: Vec<KvItem>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct KvItem {
     pub k: String,
     pub v: String,
@@ -364,7 +375,7 @@ pub struct KvItem {
     pub accessory: Option<Box<Node>>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonStyle {
     #[default]
@@ -373,7 +384,7 @@ pub enum ButtonStyle {
     Danger,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Button {
     #[serde(default)]
     pub text: Option<String>,
@@ -386,7 +397,7 @@ pub struct Button {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct NowPlaying {
     pub title: String,
     #[serde(default)]
@@ -410,7 +421,7 @@ pub struct NowPlaying {
     pub next: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageShape {
     Square,
@@ -420,7 +431,7 @@ pub enum ImageShape {
 }
 
 /// Local bytes only (`data:` base64 or `plugin://` file); the host never fetches URLs.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Image {
     pub src: String,
     #[serde(default = "Image::default_size")]
@@ -437,14 +448,14 @@ impl Image {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Empty {
     pub text: String,
     #[serde(default)]
     pub icon: Option<IconRef>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Dir {
     #[default]
     #[serde(rename = "v")]
@@ -453,7 +464,7 @@ pub enum Dir {
     H,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gap {
     Xs,
@@ -463,7 +474,7 @@ pub enum Gap {
     L,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Stack {
     #[serde(default)]
     pub dir: Dir,
@@ -474,7 +485,7 @@ pub struct Stack {
     pub children: Vec<Node>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Section {
     #[serde(default)]
     pub title: Option<String>,
@@ -483,17 +494,17 @@ pub struct Section {
     pub children: Vec<Node>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Spacer {
     #[serde(default)]
     pub size: Option<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Divider {}
 
 /// What a click does. Always user-initiated; the host validates and performs it.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     OpenUrl { url: String },
@@ -504,7 +515,7 @@ pub enum Action {
     Host { verb: HostVerb },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostVerb {
     Dismiss,
@@ -512,7 +523,7 @@ pub enum HostVerb {
     Snooze,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Info,
@@ -521,7 +532,7 @@ pub enum Severity {
 }
 
 /// `alert/raise` params.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct AlertSpec {
     #[serde(default)]
     pub shima: Option<String>,
@@ -546,7 +557,7 @@ pub struct AlertSpec {
     pub actions: Vec<AlertAction>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct AlertAction {
     pub id: String,
     pub text: String,

@@ -48,3 +48,10 @@ architecture (and the tab row of the expanded view) only; no PixelPerch code is 
   date algorithm (http://howardhinnant.github.io/date_algorithms.html).
 - Icon names and codepoints in `crates/shima-core/src/icons.rs` come from Microsoft's Segoe Fluent
   Icons documentation. The font itself ships with Windows 11 and is not distributed by Shima.
+- The plugin protocol (`crates/shima-core/src/{protocol,session,supervise}.rs`,
+  `docs/plugin-protocol.md`) follows public specifications: JSON-RPC 2.0, the MCP stdio transport
+  and lifecycle (line framing, `initialize`/`initialized`, `ping`), LSP's `$/cancelRequest` /
+  `-32800` and the "5 crashes in 180 s" restart rule the LSP spec attributes to VS Code. The
+  command-line quoting in `crates/shima/src/host/mod.rs` implements Microsoft's documented MSVCRT
+  argument rules. fly-island (GPL-3.0) was read for ideas only (full snapshots, 256 KiB lines);
+  none of its code is included.

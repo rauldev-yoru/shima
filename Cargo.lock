@@ -2709,6 +2709,7 @@ dependencies = [
 name = "shima"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde_json",
  "shima-core",
  "windows",
@@ -2724,6 +2725,22 @@ dependencies = [
  "base64",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "shima-example-hello"
+version = "0.1.0"
+dependencies = [
+ "shima-plugin",
+]
+
+[[package]]
+name = "shima-plugin"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shima-core",
 ]
 
 [[package]]

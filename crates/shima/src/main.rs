@@ -1,13 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")] // no console window on Windows
 
-//! `shima.exe [--d3d warp|hw]`       resident island (DirectComposition + Direct2D on a WARP
-//!                                   D3D11 device; `--d3d hw` or `SHIMA_D3D=hw` uses the GPU)
+//! `shima.exe [--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]`
+//!                                   resident island (DirectComposition + Direct2D on a WARP
+//!                                   D3D11 device; `--d3d hw` or `SHIMA_D3D=hw` uses the GPU),
+//!                                   hosting the plugins in the given folders
 //! `shima.exe --selftest <dir>`      render the island states and the component/surface fixture
 //!                                   matrix to PNG offscreen, with checks in `selftest.json`
 //! `shima.exe --identity-check <out.json>`  package identity + notification access report
+//! `shima.exe --plugin-check <dir>`  protocol conformance run of one plugin (any OS)
 //! `shima.exe --settings`            start `shima-settings.exe` (egui, separate process)
 
-use shima::model::D3dDriver;
+use shima::model::{D3dDriver, IslandArgs};
 
 /// Settings live in their own exe next to this one, so the resident island never loads egui.
 fn settings() -> i32 {
@@ -22,13 +25,13 @@ fn settings() -> i32 {
 }
 
 #[cfg(windows)]
-fn island(driver: D3dDriver) -> i32 {
-    shima::island::run(driver)
+fn island(driver: D3dDriver, args: IslandArgs) -> i32 {
+    shima::island::run(driver, &args)
 }
 
 #[cfg(not(windows))]
-fn island(driver: D3dDriver) -> i32 {
-    eprintln!("the island is Windows-only (requested D3D driver: {driver:?}); on this OS use `cargo test`");
+fn island(driver: D3dDriver, args: IslandArgs) -> i32 {
+    eprintln!("the island is Windows-only (requested D3D driver: {driver:?}, {} plugin(s)); on this OS use `cargo test` or --plugin-check", args.plugins.len());
     2
 }
 
@@ -46,19 +49,23 @@ fn main() {
             let out = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| "identity-check.json".into());
             shima::identity::run(&out)
         }
-        None | Some("--d3d") => {
+        Some("--plugin-check") => match args.get(1) {
+            Some(dir) => shima::check::run(std::path::Path::new(dir)),
+            None => {
+                eprintln!("usage: shima --plugin-check <plugin dir>");
+                2
+            }
+        },
+        _ => {
             let env = std::env::var(D3dDriver::ENV).ok();
-            match D3dDriver::select(args.get(1).map(String::as_str), env.as_deref()) {
-                Ok(driver) => island(driver),
+            let parsed = IslandArgs::parse(&args).and_then(|a| Ok((D3dDriver::select(a.d3d.as_deref(), env.as_deref())?, a)));
+            match parsed {
+                Ok((driver, a)) => island(driver, a),
                 Err(e) => {
                     eprintln!("{e}");
                     2
                 }
             }
-        }
-        Some(other) => {
-            eprintln!("unknown argument {other}; use --d3d, --selftest <dir>, --identity-check <out> or --settings");
-            2
         }
     };
     std::process::exit(code);

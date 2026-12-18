@@ -2,8 +2,10 @@
 
 Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR Apache-2.0.
 
-> **Status: early (F2a).** Not usable yet: the island runs and the component renderer is tested
-> offscreen, but plugins are not wired in. Design and progress live outside this repo for now.
+> **Status: early (F2b).** Not usable yet: the island runs, the component renderer is tested
+> offscreen and the plugin host runs plugins (protocol, Job Objects, supervision), but the island
+> does not paint plugin views yet and plugins load only from `--plugin` folders (no consent UI).
+> Design and progress live outside this repo for now.
 
 ## Workspace
 
@@ -12,20 +14,25 @@ Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR 
 | `crates/shima-core` | Portable core, no Windows code: view schema `view/1` (13 components + 4 layout primitives), strict validation with caps, layout in DIPs behind a `TextMeasure` trait, diff by node id, rate limits, alert queue, pill arbitration, host-advanced time. Selftest fixtures (`fixtures/*.json`). All unit-tested on Linux. |
 | `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, debug pipe, `--selftest`, `--identity-check`. Does not link egui. |
 | `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe; still the template app, kittest snapshots). |
+| `crates/shima-plugin` | Rust SDK for plugins: stdio loop of protocol v1 (handshake, ping, cancel, shutdown), typed views/alerts from `shima-core`, no async runtime. |
+| `examples/hello`, `examples/hello-py` | Example plugins: Rust on the SDK (`--crash-after` / `--hang-after` exercise supervision) and about 90 lines of stdlib Python without SDK (both take `--crash-after` / `--hang-after`; hello-py also `--flood` and `--spam`). |
 
-The plugin SDK crate (`shima-plugin`) and the plugin protocol arrive with the host in F2b.
+Plugins: spec in [`docs/plugin-protocol.md`](docs/plugin-protocol.md) (JSON-RPC 2.0 over stdio, one
+message per line), JSON Schemas in `schemas/`.
 
 ## Modes
 
 | Command | What |
 |---|---|
-| `shima.exe [--d3d warp\|hw]` | Resident island: topmost `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` popup, Direct2D into a DirectComposition swap chain, top-centre of the primary monitor, per-monitor-v2 DPI. Hover expands (TrackMouseEvent on our own window, no global hooks); a window region follows the shape so the rest is click-through. Idle draws nothing. The D3D11 device is WARP (software) by default: for a pill-sized surface it measured ~6 MB private idle vs ~57 MB with the GPU driver, at a similar CPU cost per frame. `--d3d hw` (or `SHIMA_D3D=hw`) uses the GPU; the flag wins over the variable. A lost device (driver update, TDR) is recreated on the next frame. |
+| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing) that hosts each `--plugin` folder as a supervised process: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § What the host does. |
+| `shima.exe --plugin-check <dir>` | Protocol conformance run of one plugin (handshake, view, alert, ping, cancel, unknown method, shutdown, version mismatch): `PASS/FAIL` lines + `RESULT`. Any OS. |
 | `shima.exe --selftest <dir>` | Offscreen PNGs via a WIC bitmap (no window): the F0 island states plus every `shima-core` fixture (one per component and per surface: pill with owner / `+N` / clock / minimal, expanded pages incl. stale and "plugin stopped", warn/crit banners) at 96 and 144 DPI. `selftest.json` records per case: painted pixels outside the shape, content outside its layout slots (unclipped second pass), texts that overflow the height the layout gave them, minimum text contrast (>= 4.5:1) and characters no installed UI font has. Exit 0 = PASS. |
 | `shima.exe --identity-check <out.json>` | Package identity, notification access and toast count (no notification text). |
 | `shima.exe --settings` | Starts `shima-settings.exe` from the same folder. |
 
 Debug pipe `\\.\pipe\shima-debug` (DACL: current user only, remote clients rejected, first
-instance = single-instance guard, 2 s I/O timeout per client). One line per connection: `state` → JSON (`mode`,
+instance = single-instance guard, 2 s I/O timeout per client). One line per connection: `plugins` → JSON array (`id`, `state` Starting/Running/Restarting/Stopping/Stopped/Failed,
+`pid`, `restarts`, `last_backoff_ms`, `last_error`, `view_rev`, `alerts`); `state` → JSON (`mode`,
 `window_rect`, `shape_rect`, `dpi`, `frames_rendered_total`, `frames_since_idle`, `clock_frames`,
 `last_anim_ms`, `last_anim_frames`, `pid`, `renderer` = `d2d-dcomp-warp|hw`, …); `expand` / `collapse` /
 `alert` / `quit` / `ping` → ack.
@@ -53,6 +60,10 @@ crates/shima-core/src/validate.rs   caps: 32 KiB, 200 nodes, depth 4, 3 pages, 1
 crates/shima-core/src/layout.rs     pill / expanded page / banner -> display list in DIPs (TextMeasure trait)
 crates/shima-core/src/diff.rs       snapshot store (rev) + dirty set by node id
 crates/shima-core/src/alerts.rs     dedupe, severity, ttl/sticky, cooldown, mutes, quiet hours, order, caps
+crates/shima-core/src/protocol.rs   protocol v1: NDJSON framing (256 KiB cap), JSON-RPC decode/encode, initialize types, error codes
+crates/shima-core/src/session.rs    host side of one connection: handshake, ping after silence, timeouts, cancel, shutdown (injected clock)
+crates/shima-core/src/manifest.rs   shima-plugin.json parse + validation (entry, interpreters, permissions, schemes, limits)
+crates/shima-core/src/supervise.rs  restart backoff 1 s -> 60 s, Failed after 5 crashes in 180 s
 crates/shima-core/src/{pill,rate,time,theme,icons,fixtures}.rs
 crates/shima-core/fixtures/        one JSON per component/surface + scenes/ shared by scene-cases.json
 crates/shima/src/model.rs           island modes (shapes from shima-core layout), spring, hover state machine, pipe protocol, D3D driver choice
@@ -61,14 +72,24 @@ crates/shima/src/island/render.rs   D3D11 (WARP default, hw on request) + D2D de
 crates/shima/src/island/paint.rs    component painter (Direct2D/DirectWrite, Segoe Fluent Icons, WIC images) + DirectWrite TextMeasure
 crates/shima/src/island/selftest.rs --selftest (F0 states + fixture matrix, checks, PNG)
 crates/shima/src/island/pipe.rs     debug pipe
+crates/shima/src/host/mod.rs        plugin host: slots, session events -> views/alerts, supervision, shutdown, `plugins` JSON
+crates/shima/src/host/spawn_win.rs  CreateProcessW + STARTUPINFOEX (JOB_LIST, HANDLE_LIST), Job limits, one IOCP thread
+crates/shima/src/host/spawn_std.rs  std::process stand-in (Linux tests with real child processes)
+crates/shima/src/host/log.rs        rotating plugin log (1 MiB x 3)
+crates/shima/src/check.rs           --plugin-check conformance runner
+crates/shima-plugin/src/lib.rs      Rust SDK
+tools/pc_plugins.ps1                PC check of the host (run by ./dev.sh pc-plugins)
 tools/measure_island.ps1            PC measurement: idle and animation RAM/CPU, WARP (default) vs hardware
 tools/test_pc.py                    path guard tests of tools/pc.py (run by ./dev.sh test)
 ```
 
-Build (server only, never on the PC): `./dev.sh test`, `./dev.sh clippy`, `./dev.sh build-win`
+Build (server only, never on the PC): `./dev.sh test`, `./dev.sh clippy`, `./dev.sh build-win`,
+`./dev.sh plugin-check` (conformance of both examples)
 (wrap heavy builds: `systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=512M nice -n 19 env CARGO_BUILD_JOBS=4 ./dev.sh ...`).
 On the PC: `./dev.sh pc-selftest` (offscreen PNG matrix, fetched into `.pc-captures/selftest-<ts>/`)
-and `./dev.sh pc-measure [warp|hw|both]` (island RAM/CPU per D3D driver; default `warp`, started
+`./dev.sh pc-plugins` (island with hello, a crash-looping hello, a hanging hello and hello-py
+for ~30 s: asserts Running / Failed after backoff / hang killed / clean quit from the pipe's
+`plugins`) and `./dev.sh pc-measure [warp|hw|both]` (island RAM/CPU per D3D driver; default `warp`, started
 without flags to prove the default; the island is always closed afterwards, killed if `quit`
 fails). Every command ends with
 `RESULT PASS|FAIL`. `./dev.sh pc-show` launches the settings window (egui), not the island.

@@ -1,9 +1,11 @@
-//! Portable island core: modes, shape targets, spring animation, debug-pipe protocol.
+//! Portable island core: modes, shape targets, spring animation, debug-pipe protocol, command
+//! line.
 //!
 //! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
 //! island (`crate::island`) only turns these numbers into a window region and Direct2D drawing.
 
 use shima_core::layout::{BANNER_H, BANNER_W, PAGE_MIN_H, PAGE_R, PAGE_W, PILL_H, PILL_W};
+use std::path::PathBuf;
 
 /// What the island shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +231,7 @@ impl Island {
                 self.hover_expanded = false;
                 self.set_mode(Mode::Alert)
             }
-            Command::State | Command::Quit | Command::Ping => false,
+            Command::State | Command::Quit | Command::Ping | Command::Plugins => false,
         }
     }
 
@@ -268,6 +270,8 @@ pub enum Command {
     Alert,
     Quit,
     Ping,
+    /// Plugin states (answered by the pipe thread, like `state`).
+    Plugins,
 }
 
 impl Command {
@@ -279,6 +283,7 @@ impl Command {
             "alert" => Some(Self::Alert),
             "quit" => Some(Self::Quit),
             "ping" => Some(Self::Ping),
+            "plugins" => Some(Self::Plugins),
             _ => None,
         }
     }
@@ -287,7 +292,7 @@ impl Command {
         self as usize
     }
     pub fn from_code(c: usize) -> Option<Self> {
-        [Self::State, Self::Expand, Self::Collapse, Self::Alert, Self::Quit, Self::Ping].get(c).copied()
+        [Self::State, Self::Expand, Self::Collapse, Self::Alert, Self::Quit, Self::Ping, Self::Plugins].get(c).copied()
     }
 }
 
@@ -375,6 +380,35 @@ impl D3dDriver {
     }
 }
 
+// ---------------------------------------------------------------- command line
+
+/// Island mode arguments: `[--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]`.
+/// Plugins load only from explicit folders until consent exists (F2c).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IslandArgs {
+    pub d3d: Option<String>,
+    pub plugins: Vec<PathBuf>,
+    /// Dev/test only: ping a silent plugin after this instead of 60 s (hang detection in tests).
+    pub ping_idle_ms: Option<i64>,
+}
+
+impl IslandArgs {
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let mut out = IslandArgs::default();
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            let mut value = || it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
+            match flag.as_str() {
+                "--d3d" => out.d3d = Some(value()?),
+                "--plugin" => out.plugins.push(value()?.into()),
+                "--dev-ping-idle-ms" => out.ping_idle_ms = Some(value()?.parse().ok().filter(|&v: &i64| v > 0).ok_or("--dev-ping-idle-ms takes a positive number")?),
+                other => return Err(format!("unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --plugin-check <dir> or --settings")),
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +420,16 @@ mod tests {
         assert_eq!(D3dDriver::select(Some("warp"), Some("hw")), Ok(D3dDriver::Warp));
         assert_eq!(D3dDriver::select(None, Some(" ")), Ok(D3dDriver::Warp));
         assert!(D3dDriver::select(Some("auto"), None).is_err());
+    }
+
+    #[test]
+    fn island_args_take_repeated_plugins_and_reject_unknown_flags() {
+        let a = |v: &[&str]| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000"]).unwrap();
+        assert_eq!(got, IslandArgs { d3d: Some("hw".into()), plugins: vec!["a".into(), "b".into()], ping_idle_ms: Some(1000) });
+        assert!(a(&["--plugin"]).is_err());
+        assert!(a(&["--dev-ping-idle-ms", "0"]).is_err());
+        assert!(a(&["--bogus"]).is_err());
     }
 
     #[test]
@@ -481,7 +525,7 @@ mod tests {
 
     #[test]
     fn commands_round_trip() {
-        for c in ["state", "expand", "collapse", "alert", "quit", "ping"] {
+        for c in ["state", "expand", "collapse", "alert", "quit", "ping", "plugins"] {
             let cmd = Command::parse(c).unwrap();
             assert_eq!(Command::from_code(cmd.code()), Some(cmd));
         }

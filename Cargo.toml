@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/shima-core", "crates/shima", "crates/shima-settings"]
-default-members = ["crates/shima-core", "crates/shima", "crates/shima-settings"]
+members = ["crates/shima-core", "crates/shima", "crates/shima-settings", "crates/shima-plugin", "examples/hello"]
+default-members = ["crates/shima-core", "crates/shima", "crates/shima-settings", "crates/shima-plugin", "examples/hello"]
 
 [workspace.package]
 version = "0.1.0"

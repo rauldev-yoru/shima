@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rauldev-yoru/shima/schemas/shima-plugin.schema.json",
+  "title": "Shima plugin manifest (shima-plugin.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "shimaApi", "entry"],
+  "properties": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9.-]{0,63}$"},
+    "name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S", "description": "1-64 characters, not only whitespace"},
+    "description": {"type": "string", "maxLength": 1024, "description": "at most 1024 characters"},
+    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+].*)?$"},
+    "shimaApi": {"type": "integer", "minimum": 1, "maximum": 1},
+    "minShimaVersion": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+].*)?$"},
+    "entry": {
+      "oneOf": [
+        {"$ref": "#/$defs/exe"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["command"],
+          "properties": {
+            "command": {"oneOf": [{"enum": ["python", "node", "uv"]}, {"$ref": "#/$defs/exe"}]},
+            "args": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 1024, "pattern": "^[^\\u0000]*$"}}
+          }
+        }
+      ]
+    },
+    "activation": {"enum": ["startup", "onDemand"], "default": "startup"},
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "alerts",
+          "secrets",
+          "secrets.write",
+          "notifications.read",
+          "media",
+          "openUrl",
+          "clipboard.write",
+          "network",
+          "files.read",
+          "files.write"
+        ]
+      }
+    },
+    "uriSchemes": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$",
+        "not": {
+          "pattern": "^([Hh][Tt][Tt][Pp][Ss]?|[Ff][Ii][Ll][Ee]|[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]|[Dd][Aa][Tt][Aa]|[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]|[Ss][Hh][Ee][Ll][Ll]|[Ss][Ee][Aa][Rr][Cc][Hh](-[Mm][Ss])?|[Mm][Ss]-.*)$"
+        }
+      }
+    },
+    "limits": {
+      "description": "Job Object limits for the whole plugin (all its processes together): memoryMB 16-1024 (default 256), cpuPercent 1-50 (default 10), processes 1-16 (default 8)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memoryMB": {"type": "integer", "minimum": 16, "maximum": 1024, "default": 256},
+        "cpuPercent": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+        "processes": {"type": "integer", "minimum": 1, "maximum": 16, "default": 8}
+      }
+    }
+  },
+  "$defs": {
+    "exe": {
+      "type": "string",
+      "description": "Relative .exe path inside the plugin folder, / or \\ separated, no '..', '.', drive or empty segment",
+      "pattern": "^(?![/\\\\])(?!.*(^|[/\\\\])\\.{1,2}([/\\\\]|$))(?!.*[/\\\\]{2})[^:]*\\.[Ee][Xx][Ee]$"
+    }
+  }
+}

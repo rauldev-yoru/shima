@@ -1,0 +1,12 @@
+{
+  "id": "hello",
+  "name": "Hello",
+  "description": "Example plugin built with the shima-plugin SDK: a counter view and one alert.",
+  "version": "0.1.0",
+  "shimaApi": 1,
+  "entry": "hello.exe",
+  "activation": "startup",
+  "permissions": [
+    "alerts"
+  ]
+}

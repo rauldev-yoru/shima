@@ -33,13 +33,13 @@ const DENIED_SCHEMES: [&str; 9] = ["file", "javascript", "data", "vbscript", "sh
 /// start new ones.
 const URI_FORBIDDEN: &str = "\"\\<>^`{|}";
 
-/// URI schemes `open_uri` may use: the plugin manifest's list (from F2b on), or `None` = any
-/// well-formed scheme outside [`DENIED_SCHEMES`] (until manifests exist).
+/// URI schemes `open_uri` may use: the plugin manifest's `uriSchemes`, or `None` = any scheme
+/// [`scheme_allowed`] accepts (built-in content without a manifest, fixtures).
 pub type Schemes<'a> = Option<&'a [&'a str]>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invalid {
-    TooLarge(usize),
+    TooLarge { size: usize, cap: usize },
     Json(String),
     Schema(String),
     TooManyNodes,
@@ -60,7 +60,7 @@ pub enum Invalid {
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Invalid::TooLarge(n) => write!(f, "payload is {n} bytes (cap {MAX_VIEW_BYTES})"),
+            Invalid::TooLarge { size, cap } => write!(f, "payload is {size} bytes (cap {cap})"),
             Invalid::Json(e) => write!(f, "invalid JSON: {e}"),
             Invalid::Schema(s) => write!(f, "unsupported schema {s:?} (expected {VIEW_SCHEMA})"),
             Invalid::TooManyNodes => write!(f, "more than {MAX_NODES} nodes"),
@@ -90,7 +90,7 @@ pub struct Validated {
 /// Parse and validate a `ui/update` snapshot.
 pub fn parse_view(bytes: &[u8], schemes: Schemes) -> Result<Validated, Invalid> {
     if bytes.len() > MAX_VIEW_BYTES {
-        return Err(Invalid::TooLarge(bytes.len()));
+        return Err(Invalid::TooLarge { size: bytes.len(), cap: MAX_VIEW_BYTES });
     }
     let mut view: View = serde_json::from_slice(bytes).map_err(|e| Invalid::Json(e.to_string()))?;
     if view.shima != VIEW_SCHEMA {
@@ -104,7 +104,7 @@ pub fn parse_view(bytes: &[u8], schemes: Schemes) -> Result<Validated, Invalid> 
 /// Parse and validate an `alert/raise` payload.
 pub fn parse_alert(bytes: &[u8], schemes: Schemes) -> Result<AlertSpec, Invalid> {
     if bytes.len() > MAX_ALERT_BYTES {
-        return Err(Invalid::TooLarge(bytes.len()));
+        return Err(Invalid::TooLarge { size: bytes.len(), cap: MAX_ALERT_BYTES });
     }
     let a: AlertSpec = serde_json::from_slice(bytes).map_err(|e| Invalid::Json(e.to_string()))?;
     if a.shima.as_deref().is_some_and(|s| s != ALERT_SCHEMA) {
@@ -156,6 +156,14 @@ fn inline_kind(n: &Node) -> bool {
     matches!(n.kind, Kind::Badge(_) | Kind::Time(_) | Kind::Dot(_) | Kind::Text(_))
 }
 
+/// A well-formed URI scheme outside [`DENIED_SCHEMES`] and `ms-*`: what `open_uri` may use and
+/// what a plugin manifest may declare.
+pub fn scheme_allowed(scheme: &str) -> bool {
+    let s = scheme.to_ascii_lowercase();
+    let well_formed = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    well_formed && !s.starts_with("ms-") && !DENIED_SCHEMES.contains(&s.as_str())
+}
+
 fn action(at: &str, a: &Action, pages: Option<&[String]>, schemes: Schemes) -> Result<(), Invalid> {
     let bad = || Err(Invalid::BadAction(at.into()));
     let unsafe_chars = |s: &str| s.chars().any(|c| c.is_control() || c.is_whitespace() || URI_FORBIDDEN.contains(c));
@@ -167,12 +175,9 @@ fn action(at: &str, a: &Action, pages: Option<&[String]>, schemes: Schemes) -> R
             }
         }
         Action::OpenUri { uri } => {
-            let scheme = uri.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
-            let well_formed = scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-            let denied = scheme.starts_with("ms-") || DENIED_SCHEMES.contains(&scheme.as_str());
-            let declared = schemes.is_none_or(|list| list.iter().any(|s| s.eq_ignore_ascii_case(&scheme)));
-            if uri.len() > MAX_URI_BYTES || unsafe_chars(uri) || !well_formed || denied || !declared {
+            let scheme = uri.split_once(':').map(|(s, _)| s).unwrap_or_default();
+            let declared = schemes.is_none_or(|list| list.iter().any(|s| s.eq_ignore_ascii_case(scheme)));
+            if uri.len() > MAX_URI_BYTES || unsafe_chars(uri) || !scheme_allowed(scheme) || !declared {
                 return bad();
             }
         }
@@ -525,7 +530,7 @@ mod tests {
     #[test]
     fn size_node_and_depth_caps() {
         let big = "x".repeat(MAX_VIEW_BYTES);
-        assert!(matches!(check(view(json!([text(&big)]))), Err(Invalid::TooLarge(_))));
+        assert!(matches!(check(view(json!([text(&big)]))), Err(Invalid::TooLarge { cap: MAX_VIEW_BYTES, .. })));
         let many: Vec<_> = (0..=MAX_NODES).map(|_| text("a")).collect();
         assert_eq!(check(view(json!(many))), Err(Invalid::TooManyNodes));
         let mut deep = text("leaf");

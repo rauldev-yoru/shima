@@ -1,0 +1,17 @@
+{
+  "id": "hello-py",
+  "name": "Hello (Python)",
+  "description": "Example plugin in plain Python (stdlib only, no SDK).",
+  "version": "0.1.0",
+  "shimaApi": 1,
+  "entry": {
+    "command": "python",
+    "args": [
+      "main.py"
+    ]
+  },
+  "activation": "startup",
+  "permissions": [
+    "alerts"
+  ]
+}

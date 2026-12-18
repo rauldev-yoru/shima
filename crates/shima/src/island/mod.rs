@@ -7,13 +7,20 @@
 //! * Hover via WM_MOUSEMOVE + TrackMouseEvent(TME_LEAVE) on our own window only.
 //! * Idle renders nothing: the message loop blocks in GetMessage; a frame loop (paced by
 //!   DwmFlush) runs only while a spring animates. The clock redraws once per minute.
+//! * Hosts the plugins given with `--plugin`: their reader/Job threads fill the host's [`Inbox`]
+//!   and post ONE `WM_APP_PLUGIN` per batch; each message drains a bounded batch and a
+//!   low-priority timer continues a backlog, so input, paint and timers keep their turn. A
+//!   one-shot timer covers protocol deadlines, so idle plugins cost the island nothing. Views
+//!   and alerts are kept in the host's model; the island paints them from F2d on.
 
 pub mod paint;
 pub mod pipe;
 pub mod render;
 pub mod selftest;
 
-use crate::model::{canvas_px, shape_rect_dips, window_origin, Command, D3dDriver, Island, Snapshot};
+use crate::host::spawn_win::WinBackend;
+use crate::host::{Clock, Host, Inbox, Options};
+use crate::model::{canvas_px, shape_rect_dips, window_origin, Command, D3dDriver, Island, IslandArgs, Mode, Snapshot};
 use render::{Fonts, GpuTarget, Scene};
 use shima_core::time;
 use std::cell::RefCell;
@@ -30,7 +37,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLOCK_TIMER: usize = 1;
+const PLUGIN_TIMER: usize = 2;
+/// Continues draining a plugin backlog; WM_TIMER comes after input and paint.
+const PLUGIN_DRAIN_TIMER: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APP_PLUGIN: u32 = WM_APP + 2;
 
 struct App {
     hwnd: HWND,
@@ -57,6 +68,13 @@ struct App {
     last_anim_ms: u32,
     last_anim_frames: u64,
     snap: Arc<Mutex<Snapshot>>,
+    host: Host<WinBackend>,
+    inbox: Inbox,
+    /// Monotonic + wall time for the plugin host.
+    ticks: Clock,
+    /// The pipe's `plugins` answer, refreshed after every plugin event or timer.
+    plugins_json: Arc<Mutex<String>>,
+    quitting: bool,
 }
 
 thread_local! {
@@ -190,6 +208,10 @@ impl App {
 
     /// Call after a state change: start the frame loop (or draw once if nothing animates).
     fn changed(&mut self, animate: bool) {
+        if self.island.mode == Mode::Expanded {
+            self.host.demand(self.ticks.now());
+            self.after_plugins();
+        }
         if animate {
             self.animations += 1;
             self.last_tick = Instant::now();
@@ -244,6 +266,51 @@ impl App {
         self.region = None;
         self.render();
         self.publish();
+    }
+
+    /// After plugin work: re-arm the one-shot timer for the next protocol deadline, refresh the
+    /// pipe's view of the plugins, and finish a pending quit once no plugin process is left.
+    fn after_plugins(&mut self) {
+        let now = self.ticks.now();
+        unsafe {
+            match self.host.next_deadline(now) {
+                Some(t) => {
+                    SetTimer(Some(self.hwnd), PLUGIN_TIMER, (t - now.mono).clamp(1, i32::MAX as i64) as u32, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), PLUGIN_TIMER);
+                }
+            }
+        }
+        if let Ok(mut j) = self.plugins_json.lock() {
+            *j = self.host.status_json();
+        }
+        if self.quitting && self.host.all_stopped() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    /// One bounded batch of plugin events; a backlog continues on the drain timer.
+    fn drain_plugins(&mut self) {
+        let more = self.inbox.drain(&mut self.host, &self.ticks);
+        unsafe {
+            if more {
+                SetTimer(Some(self.hwnd), PLUGIN_DRAIN_TIMER, USER_TIMER_MINIMUM, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), PLUGIN_DRAIN_TIMER);
+            }
+        }
+        self.after_plugins();
+    }
+
+    /// `quit`: plugins get `shutdown`, then EOF, then their Job is killed; the window goes once
+    /// none is left (at most shutdown 2 s + exit grace 3 s).
+    fn quit(&mut self) {
+        self.quitting = true;
+        self.host.shutdown(self.ticks.now());
+        self.after_plugins();
     }
 
     fn arm_clock(&self, ms: u32) {
@@ -305,11 +372,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_APP_PLUGIN => {
+            with_app(|a| a.drain_plugins());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == PLUGIN_DRAIN_TIMER => {
+            with_app(|a| a.drain_plugins());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == PLUGIN_TIMER => {
+            with_app(|a| {
+                a.host.on_timer(a.ticks.now());
+                a.after_plugins();
+            });
+            LRESULT(0)
+        }
         pipe::WM_APP_CMD => {
             match Command::from_code(wp.0) {
-                Some(Command::Quit) => unsafe {
-                    let _ = DestroyWindow(hwnd);
-                },
+                Some(Command::Quit) => {
+                    with_app(|a| a.quit());
+                }
                 Some(c) => {
                     with_app(|a| {
                         let anim = a.island.apply(c);
@@ -336,9 +418,9 @@ fn animating() -> bool {
     APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.island.animating())).unwrap_or(false))
 }
 
-/// Island mode (the default when shima.exe starts without arguments). Returns the exit code.
-pub fn run(driver: D3dDriver) -> i32 {
-    match run_inner(driver) {
+/// Island mode (the default when shima.exe starts without a subcommand). Returns the exit code.
+pub fn run(driver: D3dDriver, args: &IslandArgs) -> i32 {
+    match run_inner(driver, args) {
         Ok(()) => 0,
         Err(e) => {
             log(&format!("island failed: {e}"));
@@ -347,7 +429,7 @@ pub fn run(driver: D3dDriver) -> i32 {
     }
 }
 
-fn run_inner(driver: D3dDriver) -> Result<()> {
+fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -393,6 +475,23 @@ fn run_inner(driver: D3dDriver) -> Result<()> {
     };
     let gpu = GpuTarget::new(hwnd, canvas.0, canvas.1, driver)?;
     let snap = Arc::new(Mutex::new(Snapshot::default()));
+    let hw = hwnd.0 as isize;
+    let (inbox, sink) = Inbox::new(move || unsafe {
+        let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_APP_PLUGIN, WPARAM(0), LPARAM(0));
+    });
+    let backend = WinBackend::new(sink.clone()).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
+    let mut opts = Options::default();
+    if let Some(ms) = args.ping_idle_ms {
+        opts.timeouts.ping_idle_ms = ms;
+    }
+    let mut host = Host::new(backend, sink, opts);
+    let ticks = Clock::default();
+    for dir in &args.plugins {
+        if let Err(e) = host.add(dir, ticks.now()) {
+            log(&format!("plugin {}: {e}", dir.display()));
+        }
+    }
+    let plugins_json = Arc::new(Mutex::new(host.status_json()));
     let (clock, next) = now_clock();
     let app = App {
         hwnd,
@@ -417,6 +516,11 @@ fn run_inner(driver: D3dDriver) -> Result<()> {
         last_anim_ms: 0,
         last_anim_frames: 0,
         snap: snap.clone(),
+        host,
+        inbox,
+        ticks,
+        plugins_json: plugins_json.clone(),
+        quitting: false,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
@@ -425,6 +529,7 @@ fn run_inner(driver: D3dDriver) -> Result<()> {
         a.frames_since_idle = 0;
         a.publish();
         a.arm_clock(next);
+        a.after_plugins();
     });
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -433,7 +538,7 @@ fn run_inner(driver: D3dDriver) -> Result<()> {
     let (ph, hw) = (pipe_handle.0 as isize, hwnd.0 as isize);
     std::thread::Builder::new()
         .name("shima-debug-pipe".into())
-        .spawn(move || pipe::serve(ph, hw, snap))
+        .spawn(move || pipe::serve(ph, hw, snap, plugins_json))
         .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
 
     message_loop();

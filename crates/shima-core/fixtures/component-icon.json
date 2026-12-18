@@ -1,0 +1,71 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "icon",
+     "title": "Íconos",
+     "icon": {
+      "glyph": "FavoriteStar"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "align": "center",
+       "children": [
+        {
+         "type": "icon",
+         "glyph": "Robot",
+         "size": 16,
+         "label": "Robot"
+        },
+        {
+         "type": "icon",
+         "glyph": "Warning",
+         "size": 20,
+         "tone": "warn",
+         "label": "Advertencia"
+        },
+        {
+         "type": "icon",
+         "glyph": "StatusCircleErrorX",
+         "size": 24,
+         "tone": "crit",
+         "label": "Error"
+        },
+        {
+         "type": "icon",
+         "glyph": "Completed",
+         "size": 32,
+         "tone": "ok",
+         "label": "Completado"
+        },
+        {
+         "type": "icon",
+         "glyph": "Info",
+         "size": 24,
+         "tone": "info",
+         "label": "Info"
+        },
+        {
+         "type": "icon",
+         "glyph": "NoSuchGlyph",
+         "size": 24,
+         "tone": "accent",
+         "label": "Desconocido (Puzzle)"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

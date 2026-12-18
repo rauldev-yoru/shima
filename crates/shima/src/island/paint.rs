@@ -1,0 +1,362 @@
+//! Paints a `shima_core::layout::Frame` with Direct2D/DirectWrite and measures text for the core
+//! layout with the same DirectWrite formats, so what the layout reserved is what gets drawn.
+//! Icons are Segoe Fluent Icons glyphs (a Windows 11 system font; never bundled).
+
+use super::render::wide;
+use shima_core::layout::{Font, Frame, Measured, Prim, Rect, TextMeasure};
+use shima_core::theme::{Rgba, Theme};
+use shima_core::validate::{decode_image_src, MAX_IMAGE_PX};
+use shima_core::view::{Align, ImageShape, Weight};
+use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use windows::core::{Error, Interface, Result, PCWSTR};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows_numerics::{Matrix3x2, Vector2};
+
+pub const TEXT_FAMILY: &str = "Segoe UI";
+/// Always present on Windows 11 (the only target); unknown names already map to `Puzzle`.
+pub const ICON_FAMILY: &str = "Segoe Fluent Icons";
+const LOCALE: &str = "es-pe";
+
+pub fn color(c: Rgba) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+fn d2d(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+}
+
+fn dwrite_weight(w: Weight) -> DWRITE_FONT_WEIGHT {
+    match w {
+        Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+        Weight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+        Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        Weight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+    }
+}
+
+/// First regular face of `family` in `fonts`, if installed.
+pub fn find_font(fonts: &IDWriteFontCollection, family: &str) -> Option<IDWriteFont> {
+    let name = wide(family);
+    let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
+    unsafe {
+        fonts.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists).ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        fonts
+            .GetFontFamily(index)
+            .and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL))
+            .ok()
+    }
+}
+
+struct Format {
+    format: IDWriteTextFormat,
+    ellipsis: IDWriteInlineObject,
+}
+
+/// Decoded images of one render target. D2D bitmaps belong to the target that made them, so a
+/// new target (another offscreen pass, a recreated device) starts an empty cache.
+struct Bitmaps {
+    rt: ID2D1RenderTarget,
+    /// Hash of `src` -> bitmap (`None` = undecodable, so it isn't retried every frame).
+    by_src: HashMap<u64, Option<ID2D1Bitmap>>,
+}
+
+const MAX_CACHED_IMAGES: usize = 64;
+
+pub struct Painter {
+    dw: IDWriteFactory,
+    pub fonts: IDWriteFontCollection,
+    formats: RefCell<HashMap<(u32, Weight, bool), Format>>,
+    wic: IWICImagingFactory,
+    bitmaps: RefCell<Option<Bitmaps>>,
+    /// Keyed so a plugin can't craft `src` collisions.
+    src_hasher: RandomState,
+    /// Round caps of ring arcs: a factory resource, made once per factory.
+    round_caps: RefCell<Option<(ID2D1Factory, ID2D1StrokeStyle)>>,
+}
+
+impl Painter {
+    /// `wic` decodes `image` components (COM must be initialised on this thread).
+    pub fn new(wic: IWICImagingFactory) -> Result<Self> {
+        unsafe {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut fonts = None;
+            dw.GetSystemFontCollection(&mut fonts, false)?;
+            let fonts = fonts.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            Ok(Self {
+                dw,
+                fonts,
+                formats: RefCell::new(HashMap::new()),
+                wic,
+                bitmaps: RefCell::new(None),
+                src_hasher: RandomState::new(),
+                round_caps: RefCell::new(None),
+            })
+        }
+    }
+
+    fn format(&self, size: f32, weight: Weight, icon: bool) -> Result<(IDWriteTextFormat, IDWriteInlineObject)> {
+        let key = (size.to_bits(), weight, icon);
+        if let Some(f) = self.formats.borrow().get(&key) {
+            return Ok((f.format.clone(), f.ellipsis.clone()));
+        }
+        let family = wide(if icon { ICON_FAMILY } else { TEXT_FAMILY });
+        let locale = wide(LOCALE);
+        unsafe {
+            let format = self.dw.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                dwrite_weight(weight),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                PCWSTR(locale.as_ptr()),
+            )?;
+            if icon {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            }
+            let ellipsis = self.dw.CreateEllipsisTrimmingSign(&format)?;
+            self.formats.borrow_mut().insert(key, Format { format: format.clone(), ellipsis: ellipsis.clone() });
+            Ok((format, ellipsis))
+        }
+    }
+
+    /// Text layout trimmed with an ellipsis at the box edge (and at the last line when wrapping).
+    pub fn text_layout(&self, text: &str, font: Font, w: f32, h: f32, wrap: bool, align: Align) -> Result<IDWriteTextLayout> {
+        let (format, ellipsis) = self.format(font.size, font.weight, false)?;
+        let s: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let l = self.dw.CreateTextLayout(&s, &format, w.max(1.0), h.max(1.0))?;
+            l.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
+            l.SetTextAlignment(match align {
+                Align::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::End => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            l.SetTrimming(&trimming, &ellipsis)?;
+            Ok(l)
+        }
+    }
+
+    /// Metrics of `text` in one unbounded line (`wrap = false`) or wrapped at `w`.
+    pub fn metrics(&self, text: &str, font: Font, w: f32, wrap: bool) -> Result<DWRITE_TEXT_METRICS> {
+        let w = if wrap { w } else { 1.0e6 };
+        let l = self.text_layout(text, font, w, 1.0e6, wrap, Align::Start)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { l.GetMetrics(&mut m)? };
+        Ok(m)
+    }
+
+    /// Paint `frame` with its top-left corner at `origin` (DIPs). `shape` also paints the island
+    /// body and clips the content to it; without it only the content is drawn, unclipped (the
+    /// selftest uses that to catch content escaping its slots).
+    pub fn draw(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, frame: &Frame, theme: &Theme, origin: (f32, f32), shape: bool) -> Result<()> {
+        let (ox, oy) = origin;
+        let body = D2D_RECT_F { left: ox, top: oy, right: ox + frame.w, bottom: oy + frame.h };
+        unsafe {
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            if shape {
+                let rr = D2D1_ROUNDED_RECT { rect: body, radiusX: frame.radius, radiusY: frame.radius };
+                brush.SetColor(&color(theme.bg));
+                rt.FillRoundedRectangle(&rr, brush);
+                let inner = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: body.left + 0.5, top: body.top + 0.5, right: body.right - 0.5, bottom: body.bottom - 0.5 },
+                    radiusX: frame.radius - 0.5,
+                    radiusY: frame.radius - 0.5,
+                };
+                brush.SetColor(&color(theme.rim));
+                rt.DrawRoundedRectangle(&inner, brush, 1.0, None);
+                rt.PushAxisAlignedClip(&body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            rt.SetTransform(&Matrix3x2::translation(ox, oy));
+        }
+        let result = frame.prims.iter().try_for_each(|p| self.prim(rt, brush, p, theme));
+        unsafe {
+            rt.SetTransform(&Matrix3x2::identity());
+            if shape {
+                rt.PopAxisAlignedClip();
+            }
+        }
+        result
+    }
+
+    fn prim(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, p: &Prim, theme: &Theme) -> Result<()> {
+        unsafe {
+            match p {
+                Prim::Fill { rect, radius, color: c } => {
+                    brush.SetColor(&color(*c));
+                    if *radius > 0.0 {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: d2d(*rect), radiusX: *radius, radiusY: *radius }, brush);
+                    } else {
+                        rt.FillRectangle(&d2d(*rect), brush);
+                    }
+                }
+                Prim::Circle { cx, cy, r, color: c } => {
+                    brush.SetColor(&color(*c));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: *cx, Y: *cy }, radiusX: *r, radiusY: *r }, brush);
+                }
+                Prim::Arc { cx, cy, r, width, from, sweep, color: c } => {
+                    brush.SetColor(&color(*c));
+                    if *sweep >= 0.999 {
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: *cx, Y: *cy }, radiusX: *r, radiusY: *r }, brush, *width, None);
+                    } else {
+                        self.arc(rt, brush, (*cx, *cy, *r, *width), *from, *sweep)?;
+                    }
+                }
+                Prim::Text { rect, text, font, align, max_lines, color: c, .. } => {
+                    let l = self.text_layout(text, *font, rect.w, rect.h, *max_lines > 1, *align)?;
+                    brush.SetColor(&color(*c));
+                    rt.DrawTextLayout(Vector2 { X: rect.x, Y: rect.y }, &l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+                Prim::Glyph { rect, cp, size, color: c, .. } => {
+                    let (format, _) = self.format(*size, Weight::Regular, true)?;
+                    let ch: Vec<u16> = char::from_u32(*cp).map(|c| c.encode_utf16(&mut [0; 2]).to_vec()).unwrap_or_default();
+                    brush.SetColor(&color(*c));
+                    rt.DrawText(&ch, &format, &d2d(*rect), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                Prim::Image { rect, src, shape } => {
+                    if self.image(rt, src, *rect, *shape).is_err() {
+                        // Undecodable or not loaded (plugin:// files arrive with the plugin host).
+                        brush.SetColor(&color(theme.fill(shima_core::view::Tone::Neutral)));
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: d2d(*rect), radiusX: 4.0, radiusY: 4.0 }, brush);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Clockwise arc from `from` for `sweep` turns, starting at 12 o'clock, round caps.
+    fn arc(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, (cx, cy, r, width): (f32, f32, f32, f32), from: f32, sweep: f32) -> Result<()> {
+        let tau = std::f32::consts::TAU;
+        let at = |turns: f32| {
+            let a = turns * tau - tau / 4.0;
+            Vector2 { X: cx + r * a.cos(), Y: cy + r * a.sin() }
+        };
+        unsafe {
+            let factory = rt.GetFactory()?;
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(at(from), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: at(from + sweep),
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if sweep > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            rt.DrawGeometry(&path, brush, width, &self.round_caps(&factory)?);
+        }
+        Ok(())
+    }
+
+    fn round_caps(&self, factory: &ID2D1Factory) -> Result<ID2D1StrokeStyle> {
+        let mut cached = self.round_caps.borrow_mut();
+        if let Some((f, style)) = cached.as_ref()
+            && f.as_raw() == factory.as_raw()
+        {
+            return Ok(style.clone());
+        }
+        let round = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
+        let style = unsafe { factory.CreateStrokeStyle(&round, None)? };
+        *cached = Some((factory.clone(), style.clone()));
+        Ok(style)
+    }
+
+    /// Bitmap of an image `src` for `rt`, decoded once per target (see [`Bitmaps`]).
+    fn bitmap(&self, rt: &ID2D1RenderTarget, src: &str) -> Option<ID2D1Bitmap> {
+        let key = self.src_hasher.hash_one(src);
+        let mut cache = self.bitmaps.borrow_mut();
+        if cache.as_ref().is_none_or(|c| c.rt.as_raw() != rt.as_raw()) {
+            *cache = Some(Bitmaps { rt: rt.clone(), by_src: HashMap::new() });
+        }
+        let c = cache.as_mut()?;
+        if let Some(b) = c.by_src.get(&key) {
+            return b.clone();
+        }
+        if c.by_src.len() >= MAX_CACHED_IMAGES {
+            c.by_src.clear();
+        }
+        let b = self.decode(rt, src).ok();
+        c.by_src.insert(key, b.clone());
+        b
+    }
+
+    /// PNG/JPEG bytes from the view (validated: [`decode_image_src`] only passes those two),
+    /// decoded by Windows' own codec for that container. Sniffing (CreateDecoderFromStream) would
+    /// let any installed third-party codec parse plugin-supplied bytes.
+    fn decode(&self, rt: &ID2D1RenderTarget, src: &str) -> Result<ID2D1Bitmap> {
+        let bytes = decode_image_src(src).ok().flatten().ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        let container = if bytes.starts_with(b"\x89PNG") { &GUID_ContainerFormatPng } else { &GUID_ContainerFormatJpeg };
+        unsafe {
+            let stream = self.wic.CreateStream()?;
+            stream.InitializeFromMemory(&bytes)?;
+            let decoder = self.wic.CreateDecoder(container, &GUID_VendorMicrosoftBuiltIn)?;
+            decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand)?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut w, mut h) = (0u32, 0u32);
+            frame.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
+                return Err(Error::from_hresult(E_FAIL));
+            }
+            let conv = self.wic.CreateFormatConverter()?;
+            conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            rt.CreateBitmapFromWicBitmap(&conv, None)
+        }
+    }
+
+    /// Paint a decoded image through a bitmap brush so the rounded/circle shapes clip it.
+    fn image(&self, rt: &ID2D1RenderTarget, src: &str, rect: Rect, shape: ImageShape) -> Result<()> {
+        let bmp = self.bitmap(rt, src).ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        unsafe {
+            let size = bmp.GetSize();
+            let bb = rt.CreateBitmapBrush(&bmp, None, None)?;
+            bb.SetTransform(&Matrix3x2 { M11: rect.w / size.width, M12: 0.0, M21: 0.0, M22: rect.h / size.height, M31: rect.x, M32: rect.y });
+            match shape {
+                ImageShape::Square => rt.FillRectangle(&d2d(rect), &bb),
+                ImageShape::Rounded => {
+                    let r = rect.w * 0.2;
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: d2d(rect), radiusX: r, radiusY: r }, &bb)
+                }
+                ImageShape::Circle => {
+                    let c = Vector2 { X: rect.x + rect.w / 2.0, Y: rect.y + rect.h / 2.0 };
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: rect.w / 2.0, radiusY: rect.h / 2.0 }, &bb)
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TextMeasure for Painter {
+    fn measure(&self, text: &str, font: Font, max_w: f32, max_lines: u8) -> Measured {
+        let wrap = max_lines > 1;
+        match self.metrics(text, font, max_w, wrap) {
+            Ok(m) => {
+                let lines = m.lineCount.max(1);
+                let visible = lines.min(max_lines.max(1) as u32);
+                let line_h = m.height / lines as f32;
+                Measured { w: m.width.min(max_w), h: line_h * visible as f32, truncated: m.width > max_w + 0.01 || lines > visible }
+            }
+            Err(_) => {
+                let w = text.chars().count() as f32 * font.size * 0.6;
+                Measured { w: w.min(max_w), h: (font.size * 1.33).ceil(), truncated: w > max_w }
+            }
+        }
+    }
+}

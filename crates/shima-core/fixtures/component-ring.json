@@ -1,0 +1,55 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "ring",
+     "title": "Anillos",
+     "icon": {
+      "glyph": "CPU"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "children": [
+        {
+         "type": "ring",
+         "value": 0,
+         "text": "0%",
+         "label": "Vacío"
+        },
+        {
+         "type": "ring",
+         "value": 0.53,
+         "text": "53%",
+         "label": "RAM"
+        },
+        {
+         "type": "ring",
+         "value": 0.61,
+         "text": "4,1 GB",
+         "tone": "accent",
+         "label": "VRAM"
+        },
+        {
+         "type": "ring",
+         "value": 1,
+         "text": "100%",
+         "tone": "crit",
+         "label": "Disco"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

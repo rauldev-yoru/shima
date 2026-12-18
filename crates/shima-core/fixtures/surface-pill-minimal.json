@@ -1,0 +1,19 @@
+{
+ "surface": "pill",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "rec",
+   "rev": 1,
+   "pill": {
+    "relevance": 90,
+    "minimal": {
+     "type": "dot",
+     "tone": "crit",
+     "label": "Grabando"
+    }
+   }
+  }
+ ]
+}

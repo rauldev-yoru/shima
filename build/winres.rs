@@ -1,15 +1,15 @@
-//! Windows release hygiene: embed VERSIONINFO + an application manifest into the exe.
-//!
-//! Every field comes from Cargo.toml (`CARGO_PKG_*`), so a renamed project (tools/new-app.py)
-//! inherits correct metadata without touching this file. No-op unless the *target* is Windows,
-//! so Linux builds and tests never need a resource compiler. Under `cargo xwin` on Linux,
-//! winresource runs the system `llvm-rc` (override with `RC_PATH`); on a Windows host it finds
-//! `rc.exe` from the Windows SDK.
-use std::env;
+// Shared by the exe crates' build.rs (`include!`): embed VERSIONINFO + an application manifest.
+//
+// Every field comes from the crate's Cargo.toml (`CARGO_PKG_*`). No-op unless the *target* is
+// Windows, so Linux builds and tests never need a resource compiler. Under `cargo xwin` on Linux,
+// winresource runs the system `llvm-rc` (override with `RC_PATH`).
 
-fn main() {
+/// `extra` is inserted inside `<assembly>` (e.g. the `<msix>` identity element).
+fn embed_windows_resources(extra: &str) {
+    use std::env;
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=../../build/winres.rs");
     println!("cargo:rerun-if-env-changed=RC_PATH");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -27,24 +27,17 @@ fn main() {
         .collect::<Vec<_>>()
         .join(", ");
     let license = env::var("CARGO_PKG_LICENSE").unwrap_or_default();
-    // The bin target has the package's name (kept that way by tools/new-app.py).
     let exe = format!("{name}.exe");
+    let manifest = MANIFEST.replace("<!--EXTRA-->", extra);
 
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", &name)
-        .set(
-            "FileDescription",
-            if description.is_empty() {
-                &name
-            } else {
-                &description
-            },
-        )
+    res.set("ProductName", "shima")
+        .set("FileDescription", if description.is_empty() { &name } else { &description })
         .set("ProductVersion", &version)
         .set("FileVersion", &version)
         .set("InternalName", &name)
         .set("OriginalFilename", &exe)
-        .set_manifest(MANIFEST);
+        .set_manifest(&manifest);
     if !authors.is_empty() {
         res.set("CompanyName", &authors);
         let copyright = if license.is_empty() {
@@ -60,10 +53,8 @@ fn main() {
     }
 }
 
-/// asInvoker (never elevates), Windows 10/11 compatibility GUID, long paths and
-/// per-monitor-v2 DPI awareness. winit also requests PerMonitorV2 at runtime
-/// (SetProcessDpiAwarenessContext); with the manifest already declaring it that call is a
-/// harmless no-op, and the awareness is in place before any window or DLL code runs.
+/// asInvoker (never elevates), Windows 10/11 compatibility GUID, long paths and per-monitor-v2
+/// DPI awareness, declared before any window or DLL code runs.
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -86,10 +77,6 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>
-  <!-- Package identity from the sparse package in package/content/AppxManifest.xml
-       (Identity Name, Publisher and Application Id must match exactly). Without that package
-       registered, Windows ignores this element and the exe runs without identity. -->
-  <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="CN=Shima Dev (rauldev-yoru)"
-        packageName="Shima.Identity" applicationId="Shima"/>
+<!--EXTRA-->
 </assembly>
 "#;

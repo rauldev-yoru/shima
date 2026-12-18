@@ -1,0 +1,70 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "text",
+     "title": "Texto",
+     "icon": {
+      "glyph": "Edit"
+     },
+     "body": [
+      {
+       "type": "text",
+       "text": "Display 26",
+       "style": "display",
+       "weight": "semibold"
+      },
+      {
+       "type": "text",
+       "text": "Título 18 · headline abajo",
+       "style": "title"
+      },
+      {
+       "type": "text",
+       "text": "Headline 15 en tono acento",
+       "style": "headline",
+       "tone": "accent"
+      },
+      {
+       "type": "text",
+       "text": "Cuerpo 13: un texto largo en español que no entra en una sola línea y tiene que cortarse con elipsis al final de la segunda línea sin desbordar el espacio asignado.",
+       "max_lines": 2
+      },
+      {
+       "type": "text",
+       "text": "Footnote 12 secundario",
+       "style": "footnote",
+       "tone": "secondary"
+      },
+      {
+       "type": "text",
+       "text": "日本語のテキストも正しく表示される — キャプション",
+       "style": "caption",
+       "tone": "tertiary"
+      },
+      {
+       "type": "text",
+       "text": "Centro",
+       "align": "center",
+       "tone": "ok"
+      },
+      {
+       "type": "text",
+       "text": "Fin",
+       "align": "end",
+       "tone": "crit",
+       "weight": "bold"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

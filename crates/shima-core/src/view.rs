@@ -1,0 +1,555 @@
+//! View schema v1 (`"shima": "view/1"`): what a plugin sends with `ui/update` (a full snapshot)
+//! and the alert it sends with `alert/raise`. Closed component set, semantic tones only.
+
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+pub const VIEW_SCHEMA: &str = "view/1";
+pub const ALERT_SCHEMA: &str = "alert/1";
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct View {
+    pub shima: String,
+    #[serde(default)]
+    pub plugin: String,
+    pub rev: u64,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub stale_after_s: Option<u32>,
+    #[serde(default)]
+    pub pill: Option<Pill>,
+    #[serde(default)]
+    pub pages: Vec<Page>,
+}
+
+/// Closed pill content of one plugin; only the owner's is shown.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Pill {
+    /// 0-100; 0 never owns the pill (the clock does).
+    #[serde(default)]
+    pub relevance: u8,
+    #[serde(default)]
+    pub leading: Option<Node>,
+    #[serde(default)]
+    pub center: Option<Node>,
+    #[serde(default)]
+    pub trailing: Option<Node>,
+    #[serde(default)]
+    pub minimal: Option<Node>,
+    #[serde(default)]
+    pub action: Option<Action>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Page {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+    #[serde(default)]
+    pub attention: bool,
+    #[serde(default)]
+    pub body: Vec<Node>,
+}
+
+/// Decorative icon inside another component (the component carries the accessible name).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct IconRef {
+    pub glyph: String,
+    #[serde(default)]
+    pub tone: Tone,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    #[default]
+    Neutral,
+    Secondary,
+    Tertiary,
+    Ok,
+    Info,
+    Warn,
+    Crit,
+    Accent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStyle {
+    Caption,
+    Footnote,
+    #[default]
+    Body,
+    Headline,
+    Title,
+    Display,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// One node of the tree. `fallback` (any node) replaces a type this host doesn't know; without
+/// it the unknown node is dropped by validation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub id: Option<String>,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Kind {
+    Text(Text),
+    Icon(Icon),
+    Badge(Badge),
+    Dot(Dot),
+    Progress(Progress),
+    Ring(Ring),
+    Time(Time),
+    Row(Row),
+    Kv(Kv),
+    Button(Button),
+    NowPlaying(NowPlaying),
+    Image(Image),
+    Empty(Empty),
+    Stack(Stack),
+    Section(Section),
+    Spacer(Spacer),
+    Divider(Divider),
+    #[serde(skip)]
+    Unknown(String),
+}
+
+const KNOWN: [&str; 17] = [
+    "text", "icon", "badge", "dot", "progress", "ring", "time", "row", "kv", "button", "now_playing",
+    "image", "empty", "stack", "section", "spacer", "divider",
+];
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Node::from_value(Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Positional id of a node without an explicit `id`: `<page>/<i>` for body nodes, then one
+/// segment per level. Diff and layout both build ids with it, so dirty ids match `NodeBox` ids.
+pub fn node_path(parent: &str, seg: impl std::fmt::Display) -> String {
+    format!("{parent}/{seg}")
+}
+
+impl Node {
+    fn from_value(mut v: Value) -> Result<Node, serde_json::Error> {
+        let id = v.get("id").and_then(Value::as_str).map(str::to_owned);
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if KNOWN.contains(&ty.as_str()) {
+            return Ok(Node { id, kind: Kind::deserialize(v)? });
+        }
+        match v.get_mut("fallback").map(Value::take) {
+            Some(fb) => {
+                let mut n = Node::from_value(fb)?;
+                n.id = n.id.or(id);
+                Ok(n)
+            }
+            None => Ok(Node { id, kind: Kind::Unknown(ty) }),
+        }
+    }
+
+    pub fn type_name(&self) -> &str {
+        match &self.kind {
+            Kind::Text(_) => "text",
+            Kind::Icon(_) => "icon",
+            Kind::Badge(_) => "badge",
+            Kind::Dot(_) => "dot",
+            Kind::Progress(_) => "progress",
+            Kind::Ring(_) => "ring",
+            Kind::Time(_) => "time",
+            Kind::Row(_) => "row",
+            Kind::Kv(_) => "kv",
+            Kind::Button(_) => "button",
+            Kind::NowPlaying(_) => "now_playing",
+            Kind::Image(_) => "image",
+            Kind::Empty(_) => "empty",
+            Kind::Stack(_) => "stack",
+            Kind::Section(_) => "section",
+            Kind::Spacer(_) => "spacer",
+            Kind::Divider(_) => "divider",
+            Kind::Unknown(t) => t,
+        }
+    }
+
+    /// Accessible name: explicit `label`/`alt`, else the visible text.
+    pub fn label(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Text(t) => Some(&t.text),
+            Kind::Icon(i) => i.label.as_deref(),
+            Kind::Badge(b) => b.label.as_deref().or(Some(&b.text)),
+            Kind::Dot(d) => d.label.as_deref(),
+            Kind::Progress(p) => p.label.as_deref(),
+            Kind::Ring(r) => r.label.as_deref(),
+            Kind::Row(r) => r.label.as_deref().or(Some(&r.title)),
+            Kind::Button(b) => b.label.as_deref().or(b.text.as_deref()),
+            Kind::NowPlaying(n) => Some(&n.title),
+            Kind::Image(i) => i.alt.as_deref(),
+            Kind::Empty(e) => Some(&e.text),
+            Kind::Section(s) => s.title.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Child nodes with their [`node_path`] segment.
+    pub fn children(&self) -> Vec<(String, &Node)> {
+        fn indexed(v: &[Node]) -> Vec<(String, &Node)> {
+            v.iter().enumerate().map(|(i, n)| (i.to_string(), n)).collect()
+        }
+        match &self.kind {
+            Kind::Stack(s) => indexed(&s.children),
+            Kind::Section(s) => s.trailing.as_deref().map(|t| ("trailing".to_owned(), t)).into_iter().chain(indexed(&s.children)).collect(),
+            Kind::Row(r) => indexed(&r.accessories),
+            Kind::Kv(k) => k.items.iter().enumerate().filter_map(|(i, it)| it.accessory.as_deref().map(|a| (i.to_string(), a))).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn one() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Text {
+    pub text: String,
+    #[serde(default)]
+    pub style: TextStyle,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default)]
+    pub weight: Weight,
+    #[serde(default = "one")]
+    pub max_lines: u8,
+    #[serde(default)]
+    pub align: Align,
+    #[serde(default)]
+    pub max_chars: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Icon {
+    pub glyph: String,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default = "Icon::default_size")]
+    pub size: u8,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl Icon {
+    fn default_size() -> u8 {
+        16
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Badge {
+    pub text: String,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Dot {
+    pub tone: Tone,
+    #[serde(default)]
+    pub pulse: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Progress {
+    /// 0..=1; `null`/absent = indeterminate.
+    #[serde(default)]
+    pub value: Option<f32>,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub segments: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Ring {
+    pub value: f32,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeFormat {
+    #[default]
+    Relative,
+    Elapsed,
+    Countdown,
+    Clock,
+}
+
+/// Rendered and advanced by the host: plugins never publish once per second.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Time {
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub format: TimeFormat,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default)]
+    pub style: TextStyle,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Row {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+    #[serde(default)]
+    pub accessories: Vec<Node>,
+    #[serde(default)]
+    pub action: Option<Action>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Kv {
+    pub items: Vec<KvItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct KvItem {
+    pub k: String,
+    pub v: String,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default)]
+    pub accessory: Option<Box<Node>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonStyle {
+    #[default]
+    Neutral,
+    Primary,
+    Danger,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Button {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+    pub action: Action,
+    #[serde(default)]
+    pub style: ButtonStyle,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct NowPlaying {
+    pub title: String,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub art: Option<Image>,
+    #[serde(default)]
+    pub position_s: Option<f64>,
+    #[serde(default)]
+    pub duration_s: Option<f64>,
+    #[serde(default)]
+    pub playing: bool,
+    #[serde(default)]
+    pub lyric_line: Option<String>,
+    /// `command` ids sent back to the plugin by the transport buttons.
+    #[serde(default)]
+    pub prev: Option<String>,
+    #[serde(default)]
+    pub toggle: Option<String>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageShape {
+    Square,
+    #[default]
+    Rounded,
+    Circle,
+}
+
+/// Local bytes only (`data:` base64 or `plugin://` file); the host never fetches URLs.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Image {
+    pub src: String,
+    #[serde(default = "Image::default_size")]
+    pub size: u8,
+    #[serde(default)]
+    pub shape: ImageShape,
+    #[serde(default)]
+    pub alt: Option<String>,
+}
+
+impl Image {
+    fn default_size() -> u8 {
+        32
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Empty {
+    pub text: String,
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum Dir {
+    #[default]
+    #[serde(rename = "v")]
+    V,
+    #[serde(rename = "h")]
+    H,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    Xs,
+    #[default]
+    S,
+    M,
+    L,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Stack {
+    #[serde(default)]
+    pub dir: Dir,
+    #[serde(default)]
+    pub gap: Gap,
+    #[serde(default)]
+    pub align: Align,
+    pub children: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Section {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub trailing: Option<Box<Node>>,
+    pub children: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Spacer {
+    #[serde(default)]
+    pub size: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Divider {}
+
+/// What a click does. Always user-initiated; the host validates and performs it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Action {
+    OpenUrl { url: String },
+    OpenUri { uri: String },
+    Copy { text_to_copy: String },
+    Command { id: String },
+    OpenPage { page: String },
+    Host { verb: HostVerb },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostVerb {
+    Dismiss,
+    Mute,
+    Snooze,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warn,
+    Crit,
+}
+
+/// `alert/raise` params.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct AlertSpec {
+    #[serde(default)]
+    pub shima: Option<String>,
+    pub key: String,
+    pub severity: Severity,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub ttl_s: Option<u32>,
+    #[serde(default)]
+    pub sticky: Option<bool>,
+    #[serde(default)]
+    pub cooldown_s: Option<u32>,
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<AlertAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct AlertAction {
+    pub id: String,
+    pub text: String,
+    #[serde(flatten)]
+    pub action: Action,
+}

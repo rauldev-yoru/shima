@@ -1,0 +1,33 @@
+[package]
+name = "shima-settings"
+description = "Shima settings"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Renderer: wgpu (pure Rust; DX12/Vulkan on Windows, Vulkan on Linux). `accesskit` exposes the
+# widget tree as UIA on Windows, which is how windows-sosa-mcp drives the app.
+# Disabled vs eframe defaults: `system_fonts` (keeps the font set identical on Linux/Windows so
+# the kittest snapshot and the Windows capture match), `web_screen_reader`.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "wgpu",
+    "x11",
+    "wayland",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }
+
+[build-dependencies]
+winresource.workspace = true

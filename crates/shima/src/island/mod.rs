@@ -8,12 +8,14 @@
 //! * Idle renders nothing: the message loop blocks in GetMessage; a frame loop (paced by
 //!   DwmFlush) runs only while a spring animates. The clock redraws once per minute.
 
+pub mod paint;
 pub mod pipe;
 pub mod render;
 pub mod selftest;
 
-use crate::model::{canvas_px, clock_text, ms_to_next_minute, shape_rect_dips, window_origin, Command, Island, Snapshot};
+use crate::model::{canvas_px, shape_rect_dips, window_origin, Command, D3dDriver, Island, Snapshot};
 use render::{Fonts, GpuTarget, Scene};
+use shima_core::time;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -33,7 +35,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 struct App {
     hwnd: HWND,
     island: Island,
-    gpu: GpuTarget,
+    driver: D3dDriver,
+    /// `None` after a lost device until the next frame recreates it.
+    gpu: Option<GpuTarget>,
+    /// One log line per GPU incident, not one per frame while it lasts.
+    gpu_error_logged: bool,
     fonts: Fonts,
     dpi: u32,
     origin: (i32, i32),
@@ -68,9 +74,12 @@ fn primary_monitor() -> (RECT, u32) {
     }
 }
 
+/// "HH:MM" now, and ms until it changes (+50 ms slack so the minute has turned).
 fn now_clock() -> (String, u32) {
     let t = unsafe { GetLocalTime() };
-    (clock_text(t.wHour, t.wMinute), ms_to_next_minute(t.wSecond, t.wMilliseconds))
+    let n = |v: u16| i64::from(v);
+    let local = time::civil_ms(n(t.wYear), n(t.wMonth), n(t.wDay), n(t.wHour), n(t.wMinute), n(t.wSecond), n(t.wMilliseconds));
+    (time::clock_text(local, 0), (time::next_minute(local) - local + 50) as u32)
 }
 
 impl App {
@@ -94,10 +103,42 @@ impl App {
         }
     }
 
+    fn gpu_error(&mut self, msg: String) {
+        if !self.gpu_error_logged {
+            log(&msg);
+            self.gpu_error_logged = true;
+        }
+    }
+
+    /// Draw one frame. A lost device is released and recreated (DComp allows one target per
+    /// window, so the old one goes first) and the frame drawn again once.
     fn render(&mut self) {
         let scene = self.scene();
-        if let Err(e) = self.gpu.render(self.dpi as f32, &self.fonts, &scene) {
-            log(&format!("render failed: {e}"));
+        for attempt in 0..2 {
+            if self.gpu.is_none() {
+                match GpuTarget::new(self.hwnd, self.canvas.0, self.canvas.1, self.driver) {
+                    Ok(g) => self.gpu = Some(g),
+                    Err(e) => {
+                        self.gpu_error(format!("GPU target recreation failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            let Some(gpu) = self.gpu.as_mut() else { break };
+            match gpu.render(self.dpi as f32, &self.fonts, &scene) {
+                Ok(()) => {
+                    self.gpu_error_logged = false;
+                    break;
+                }
+                Err(e) if attempt == 0 && render::device_lost(&e) => {
+                    self.gpu = None;
+                    self.gpu_error(format!("device lost, recreating: {e}"));
+                }
+                Err(e) => {
+                    self.gpu_error(format!("render failed: {e}"));
+                    break;
+                }
+            }
         }
         self.frames_total += 1;
         self.frames_since_idle += 1;
@@ -139,7 +180,10 @@ impl App {
                 last_anim_ms: self.last_anim_ms,
                 last_anim_frames: self.last_anim_frames,
                 pid: std::process::id(),
-                renderer: if self.gpu.warp { "d2d-dcomp-warp" } else { "d2d-dcomp-hw" },
+                renderer: match self.driver {
+                    D3dDriver::Warp => "d2d-dcomp-warp",
+                    D3dDriver::Hardware => "d2d-dcomp-hw",
+                },
             };
         }
     }
@@ -190,8 +234,12 @@ impl App {
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
-        if let Err(e) = self.gpu.resize(self.canvas.0, self.canvas.1) {
-            log(&format!("resize failed: {e}"));
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Err(e) = gpu.resize(self.canvas.0, self.canvas.1)
+        {
+            // Lost device or not, a fresh target at the new size is the way back.
+            self.gpu = None;
+            self.gpu_error(format!("resize failed, recreating: {e}"));
         }
         self.region = None;
         self.render();
@@ -289,8 +337,8 @@ fn animating() -> bool {
 }
 
 /// Island mode (the default when shima.exe starts without arguments). Returns the exit code.
-pub fn run() -> i32 {
-    match run_inner() {
+pub fn run(driver: D3dDriver) -> i32 {
+    match run_inner(driver) {
         Ok(()) => 0,
         Err(e) => {
             log(&format!("island failed: {e}"));
@@ -299,7 +347,7 @@ pub fn run() -> i32 {
     }
 }
 
-fn run_inner() -> Result<()> {
+fn run_inner(driver: D3dDriver) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -343,13 +391,15 @@ fn run_inner() -> Result<()> {
             None,
         )?
     };
-    let gpu = GpuTarget::new(hwnd, canvas.0, canvas.1)?;
+    let gpu = GpuTarget::new(hwnd, canvas.0, canvas.1, driver)?;
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let (clock, next) = now_clock();
     let app = App {
         hwnd,
         island: Island::new(),
-        gpu,
+        driver,
+        gpu: Some(gpu),
+        gpu_error_logged: false,
         fonts: Fonts::new()?,
         dpi,
         origin,

@@ -1,0 +1,36 @@
+{
+ "surface": "banner",
+ "now": "2026-12-17T14:40:51-05:00",
+ "alerts": [
+  {
+   "plugin": "homelab",
+   "rank": 0,
+   "alert": {
+    "key": "disk:root",
+    "severity": "warn",
+    "title": "Disco / al 91 %",
+    "body": "quedan 80 GB libres",
+    "cooldown_s": 600
+   }
+  },
+  {
+   "plugin": "homelab",
+   "rank": 0,
+   "alert": {
+    "key": "svc:backup",
+    "severity": "warn",
+    "title": "backup.service falló",
+    "cooldown_s": 600
+   }
+  },
+  {
+   "plugin": "other",
+   "rank": 1,
+   "alert": {
+    "key": "n",
+    "severity": "info",
+    "title": "info"
+   }
+  }
+ ]
+}

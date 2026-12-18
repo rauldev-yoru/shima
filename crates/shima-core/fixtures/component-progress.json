@@ -1,0 +1,52 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "progress",
+     "title": "Progreso",
+     "icon": {
+      "glyph": "Processing"
+     },
+     "body": [
+      {
+       "type": "progress",
+       "value": 0,
+       "label": "Cero"
+      },
+      {
+       "type": "progress",
+       "value": 0.5,
+       "tone": "ok",
+       "label": "Mitad"
+      },
+      {
+       "type": "progress",
+       "value": 1,
+       "tone": "warn",
+       "label": "Completo"
+      },
+      {
+       "type": "progress",
+       "value": null,
+       "label": "Indeterminado"
+      },
+      {
+       "type": "progress",
+       "value": 0.6,
+       "segments": 5,
+       "tone": "info",
+       "label": "Segmentos"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

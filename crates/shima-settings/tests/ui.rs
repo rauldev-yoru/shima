@@ -7,8 +7,8 @@
 use eframe::{egui_wgpu, wgpu};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, HarnessBuilder};
-use shima::egui::accesskit::Toggled;
-use shima::{AppState, SystemInfo, WnlApp, egui, labels};
+use shima_settings::egui::accesskit::Toggled;
+use shima_settings::{AppState, SystemInfo, WnlApp, egui, labels};
 
 const SIZE: egui::Vec2 = egui::vec2(420.0, 300.0);
 
@@ -104,9 +104,9 @@ fn theme_toggle() {
     h.snapshot("light");
 }
 /// Same steps the Windows UIA check does (invoke "+", set "Name", invoke "Greet", toggle
-/// "Dark mode"), with the system info RAUL-PC reports, so `parity_light.png` can be diffed
-/// pixel-by-pixel against the client area of the Windows `capture_window` (see REPORT.md).
-/// Values are RAUL-PC's (24 logical CPUs, 3 monitors reported by SM_CMONITORS).
+/// "Dark mode"), with the system info the reference test PC reports, so `parity_light.png` can be
+/// diffed pixel-by-pixel against the client area of the Windows `capture_window` (see REPORT.md).
+/// Values are that PC's (24 logical CPUs, 3 monitors reported by SM_CMONITORS).
 #[test]
 fn windows_parity() {
     let system = SystemInfo {

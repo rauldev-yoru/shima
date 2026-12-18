@@ -1,0 +1,59 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "badge",
+     "title": "Badges",
+     "icon": {
+      "glyph": "Flag"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "children": [
+        {
+         "type": "badge",
+         "text": "2",
+         "tone": "warn"
+        },
+        {
+         "type": "badge",
+         "text": "OK",
+         "tone": "ok"
+        },
+        {
+         "type": "badge",
+         "text": "NEW",
+         "tone": "info"
+        },
+        {
+         "type": "badge",
+         "text": "9+",
+         "tone": "crit"
+        },
+        {
+         "type": "badge",
+         "text": "Beta",
+         "tone": "accent"
+        },
+        {
+         "type": "badge",
+         "text": "—",
+         "tone": "neutral"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

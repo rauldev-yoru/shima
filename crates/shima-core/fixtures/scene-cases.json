@@ -1,0 +1,6 @@
+[
+ {"name": "surface-page-agents", "scene": "two-views", "surface": "page", "active": 0},
+ {"name": "surface-page-homelab", "scene": "two-views", "surface": "page", "active": 1},
+ {"name": "surface-page-stale", "scene": "two-views", "surface": "page", "active": 1, "stale": true},
+ {"name": "surface-pill-owner", "scene": "two-views", "surface": "pill"}
+]

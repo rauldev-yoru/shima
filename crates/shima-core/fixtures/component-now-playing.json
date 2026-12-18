@@ -1,0 +1,46 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "music",
+     "title": "Música",
+     "icon": {
+      "glyph": "MusicNote"
+     },
+     "body": [
+      {
+       "type": "now_playing",
+       "title": "テストの曲",
+       "artist": "アーティスト",
+       "art": {
+        "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+        "alt": "Carátula"
+       },
+       "position_s": 83,
+       "duration_s": 204,
+       "playing": true,
+       "lyric_line": "歌詞の一行がここに出る",
+       "prev": "prev",
+       "toggle": "toggle",
+       "next": "next"
+      },
+      {
+       "type": "now_playing",
+       "title": "Sin carátula ni duración",
+       "artist": "Artista",
+       "playing": false,
+       "toggle": "toggle"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

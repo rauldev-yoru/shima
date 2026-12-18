@@ -1,0 +1,65 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "dot",
+     "title": "Puntos",
+     "icon": {
+      "glyph": "Info"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "children": [
+        {
+         "type": "dot",
+         "tone": "ok",
+         "label": "ok",
+         "pulse": false
+        },
+        {
+         "type": "dot",
+         "tone": "info",
+         "label": "info",
+         "pulse": false
+        },
+        {
+         "type": "dot",
+         "tone": "warn",
+         "label": "warn",
+         "pulse": false
+        },
+        {
+         "type": "dot",
+         "tone": "crit",
+         "label": "crit",
+         "pulse": true
+        },
+        {
+         "type": "dot",
+         "tone": "accent",
+         "label": "accent",
+         "pulse": false
+        },
+        {
+         "type": "dot",
+         "tone": "neutral",
+         "label": "neutral",
+         "pulse": false
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

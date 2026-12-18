@@ -1,0 +1,63 @@
+[package]
+name = "shima"
+description = "Native notch for Windows"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "shima"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shima"
+path = "src/main.rs"
+
+[dependencies]
+shima-core = { path = "../shima-core", features = ["fixtures"] }
+
+[target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Foundation",
+    "Foundation_Collections",
+    "UI",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "UI_ViewManagement",
+] }
+windows-numerics = "0.3"
+# Async WinRT types (IAsyncOperation, AsyncStatus) live here since windows 0.61; same version
+# as the one windows 0.62 depends on.
+windows-future = { version = "0.3", default-features = false, features = ["std"] }
+
+[build-dependencies]
+winresource.workspace = true

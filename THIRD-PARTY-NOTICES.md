@@ -5,10 +5,13 @@
 Source: https://github.com/lucacadalora/oyenza-studio (crate `poni`).
 
 Shima's island follows the approach of `poni` and re-implements it in its own code:
-a topmost, non-activating tool window; Direct2D on a Direct3D 11 device (hardware with a WARP
-fallback) drawing into a premultiplied flip-model swap chain shown through DirectComposition;
+a topmost, non-activating tool window; Direct2D on a Direct3D 11 device (poni: hardware with a
+WARP fallback; Shima: WARP by default, hardware on request) drawing into a premultiplied
+flip-model swap chain shown through DirectComposition;
 frames produced only while something changes; and a `--selftest` mode that renders the island's
-states to PNG. Files: `src/island/render.rs`, `src/island/selftest.rs`, `src/island/mod.rs`.
+states to PNG. The F2a renderer keeps its ideas of a page as "computed height + draw", host
+tokens for colour/type and zero frames while idle (one-shot timers for the next visible change).
+Files: `crates/shima/src/island/{render,paint,selftest,mod}.rs`, `crates/shima-core/src/layout.rs`.
 
 ```
 MIT License
@@ -37,4 +40,11 @@ SOFTWARE.
 ## PixelPerch (MIT)
 
 Source: https://github.com/Rover1218/PixelPerch. Read as a reference for the island
-architecture only; no PixelPerch code is included in this F0 spike.
+architecture (and the tab row of the expanded view) only; no PixelPerch code is included.
+
+## Other references (no code copied)
+
+- `days_from_civil` in `crates/shima-core/src/time.rs` implements Howard Hinnant's public-domain
+  date algorithm (http://howardhinnant.github.io/date_algorithms.html).
+- Icon names and codepoints in `crates/shima-core/src/icons.rs` come from Microsoft's Segoe Fluent
+  Icons documentation. The font itself ships with Windows 11 and is not distributed by Shima.

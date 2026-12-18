@@ -1,22 +1,12 @@
-//! shima: native notch for Windows 11.
-//!
-//! * [`model`]: portable (core) island model (modes, shapes, spring, debug-pipe protocol), tested on Linux.
-//! * `island` (Windows only): the resident DirectComposition + Direct2D window and `--selftest`.
-//! * The egui app below ([`WnlApp`]) is only for the future `--settings` process (generated from
-//!   the win-native-lab gui-egui template); island mode never initialises egui.
-//!
-//! Settings-app notes (template):
+//! shima-settings: the on-demand settings window (egui), a separate process so the resident
+//! island never links egui. Still the win-native-lab gui-egui template app; F2c renders the
+//! plugin settings here.
 //!
 //! * [`AppState`] holds all state and the pure logic (counter, greeting, theme).
 //! * [`AppState::ui`] draws the whole UI into any `egui::Ui`: eframe calls it from
 //!   [`WnlApp`], tests call it from an `egui_kittest::Harness`.
 //! * [`SystemInfo`] is injected, so tests can use a fixed value and snapshots are stable.
 
-pub mod model;
-#[cfg(windows)]
-pub mod identity;
-#[cfg(windows)]
-pub mod island;
 pub mod launch;
 pub mod sysinfo;
 

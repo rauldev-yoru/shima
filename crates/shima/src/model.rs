@@ -3,6 +3,8 @@
 //! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
 //! island (`crate::island`) only turns these numbers into a window region and Direct2D drawing.
 
+use shima_core::layout::{BANNER_H, BANNER_W, PAGE_MIN_H, PAGE_R, PAGE_W, PILL_H, PILL_W};
+
 /// What the island shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -23,12 +25,12 @@ impl Mode {
         }
     }
 
-    /// Target shape in DIPs (width, height, corner radius).
+    /// Target shape in DIPs (width, height, corner radius), from the core layout's surfaces.
     pub fn shape(self) -> Shape {
         match self {
-            Mode::Collapsed => Shape { w: 180.0, h: 34.0, r: 17.0 },
-            Mode::Expanded => Shape { w: 380.0, h: 132.0, r: 26.0 },
-            Mode::Alert => Shape { w: 340.0, h: 48.0, r: 24.0 },
+            Mode::Collapsed => Shape { w: PILL_W, h: PILL_H, r: PILL_H / 2.0 },
+            Mode::Expanded => Shape { w: PAGE_W, h: PAGE_MIN_H, r: PAGE_R },
+            Mode::Alert => Shape { w: BANNER_W, h: BANNER_H, r: BANNER_H / 2.0 },
         }
     }
 }
@@ -348,20 +350,43 @@ pub fn error_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":\"{esc}\"}}")
 }
 
-/// "HH:MM".
-pub fn clock_text(hour: u16, minute: u16) -> String {
-    format!("{hour:02}:{minute:02}")
+// ---------------------------------------------------------------- D3D driver
+
+/// Direct3D 11 device type for the island's swap chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum D3dDriver {
+    /// Software rasteriser, the default: for a pill-sized surface it costs far less RAM than a GPU
+    /// driver (measured ~6 MB vs ~57 MB private idle) at a similar CPU cost per frame.
+    Warp,
+    Hardware,
 }
 
-/// Milliseconds until the next minute boundary (+50 ms slack so the minute has turned).
-pub fn ms_to_next_minute(second: u16, millis: u16) -> u32 {
-    let elapsed = second as u32 * 1000 + millis as u32;
-    60_000u32.saturating_sub(elapsed.min(59_999)) + 50
+impl D3dDriver {
+    pub const ENV: &str = "SHIMA_D3D";
+
+    /// `--d3d <v>` wins over `SHIMA_D3D`; unset or empty = [`D3dDriver::Warp`].
+    pub fn select(arg: Option<&str>, env: Option<&str>) -> Result<Self, String> {
+        let v = arg.or(env.filter(|e| !e.trim().is_empty())).map(|s| s.trim().to_ascii_lowercase());
+        match v.as_deref() {
+            None | Some("warp") => Ok(Self::Warp),
+            Some("hw" | "hardware") => Ok(Self::Hardware),
+            Some(other) => Err(format!("unknown D3D driver {other:?} (use warp or hw)")),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d3d_driver_defaults_to_warp_and_flag_beats_env() {
+        assert_eq!(D3dDriver::select(None, None), Ok(D3dDriver::Warp));
+        assert_eq!(D3dDriver::select(None, Some("HW")), Ok(D3dDriver::Hardware));
+        assert_eq!(D3dDriver::select(Some("warp"), Some("hw")), Ok(D3dDriver::Warp));
+        assert_eq!(D3dDriver::select(None, Some(" ")), Ok(D3dDriver::Warp));
+        assert!(D3dDriver::select(Some("auto"), None).is_err());
+    }
 
     #[test]
     fn spring_settles_with_small_overshoot() {
@@ -473,13 +498,6 @@ mod tests {
         for k in ["\"mode\":\"collapsed\"", "\"window_rect\":{", "\"dpi\":144", "\"frames_rendered_total\":3", "\"frames_since_idle\":0"] {
             assert!(j.contains(k), "{k} in {j}");
         }
-    }
-
-    #[test]
-    fn clock_helpers() {
-        assert_eq!(clock_text(9, 5), "09:05");
-        assert_eq!(ms_to_next_minute(0, 0), 60_050);
-        assert_eq!(ms_to_next_minute(59, 900), 150);
     }
 
     #[test]

@@ -1,8 +1,30 @@
+<#
+.SYNOPSIS
+  Shima N2 measurement: RAM/CPU of the resident island on a WARP (default) vs a hardware D3D11 device.
+
+.DESCRIPTION
+  For each driver: starts `shima.exe` (WARP: no flag, so the run also proves the default;
+  hardware: `--d3d hw`; the window is WS_EX_NOACTIVATE, so it never takes the foreground), waits
+  for the debug pipe and checks it is this process answering, lets it settle 10 s, samples
+  -IdleSeconds of idle, then runs -Cycles expand/collapse animations sampling every 50 ms (peak
+  private bytes / working set), and quits it through the pipe. Whatever happens, the island it
+  started is closed (quit, then killed after 5 s). Prints `SAMPLE`/`RESULT {json}` lines per
+  driver and a summary table. Read-only probes only: no input injection, nothing outside the
+  exe's dir. -Captures adds the F0 checks (click-through hit test + screen captures of the shape
+  rect only).
+
+  Run on the PC after pushing the exe and this script into the same folder, e.g.
+    & "$env:USERPROFILE\Projects\wnl-dev\shima\measure_island.ps1" -Driver both
+#>
+param(
+  [ValidateSet('hw', 'warp', 'both')][string]$Driver = 'warp',
+  [string]$Exe = $(if ($env:SHIMA_EXE) { $env:SHIMA_EXE } else { Join-Path $PSScriptRoot 'shima.exe' }),
+  [int]$IdleSeconds = 60,
+  [int]$Cycles = 5,
+  [switch]$Captures
+)
 $ErrorActionPreference = 'Stop'
-$exe = 'C:\Users\raulr\Projects\wnl-dev\shima\shima.exe'
-$proc = Get-Process | Where-Object { $_.Path -eq $exe } | Select-Object -First 1
-if (-not $proc) { 'NO_PROCESS'; exit 1 }
-$shimaPid = $proc.Id
+if (-not (Test-Path $Exe)) { "NO_EXE $Exe"; exit 1 }
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -15,17 +37,26 @@ public static class ShimaProbe {
   public static uint FgPid() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
 }
 '@
+
 function Q($c) {
   $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-debug', [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }
-function S($tag) {
-  $p = Get-Process -Id $shimaPid
-  [pscustomobject]@{ tag = $tag; t = (Get-Date).ToString('HH:mm:ss.fff'); cpu_ms = [math]::Round($p.TotalProcessorTime.TotalMilliseconds, 1);
-    private_mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 2); ws_mb = [math]::Round($p.WorkingSet64 / 1MB, 2);
-    handles = $p.HandleCount; threads = $p.Threads.Count; state = (Q 'state') } | ConvertTo-Json -Compress
+
+function Snap($proc) {
+  $proc.Refresh()
+  [pscustomobject]@{
+    t = (Get-Date).ToString('HH:mm:ss.fff')
+    cpu_ms = [math]::Round($proc.TotalProcessorTime.TotalMilliseconds, 1)
+    private_mb = [math]::Round($proc.PrivateMemorySize64 / 1MB, 2)
+    ws_mb = [math]::Round($proc.WorkingSet64 / 1MB, 2)
+    handles = $proc.HandleCount
+    threads = $proc.Threads.Count
+    state = (Q 'state') | ConvertFrom-Json
+  }
 }
+
 function Cap($tag) {
   $st = (Q 'state') | ConvertFrom-Json
   $r = $st.shape_rect; $cw = [int]($r.right - $r.left); $ch = [int]($r.bottom - $r.top)
@@ -34,42 +65,110 @@ function Cap($tag) {
   $ms = New-Object IO.MemoryStream; $bmp.Save($ms, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
   "CAP|$tag|$($st.mode)|$($r.left),$($r.top),$($r.right),$($r.bottom)|" + [Convert]::ToBase64String($ms.ToArray())
 }
-$fg0 = [ShimaProbe]::FgPid()
-$age = ((Get-Date) - $proc.StartTime).TotalSeconds
-"AGE_S=$([math]::Round($age,1))"
-if ($age -lt 10) { Start-Sleep -Milliseconds ([int]((10 - $age) * 1000)) }
-if (-not $env:SHIMA_SKIP_IDLE) {
-  "SAMPLE " + (S 'idle_start')
-  Start-Sleep -Seconds 60
-  "SAMPLE " + (S 'idle_end_60s')
-}
-# click-through probe (read-only WindowFromPoint, no input): inside window rect but outside the
-# shape vs. shape centre
-$st = (Q 'state') | ConvertFrom-Json
-$wr = $st.window_rect; $sr = $st.shape_rect
-$outside = [ShimaProbe]::PidAt($wr.left + 5, $wr.bottom - 5)
-$inside = [ShimaProbe]::PidAt([int](($sr.left + $sr.right) / 2), [int](($sr.top + $sr.bottom) / 2))
-"HITTEST outside_is_shima=$($outside -eq $shimaPid) inside_is_shima=$($inside -eq $shimaPid)"
-Cap 'collapsed'
-foreach ($cmd in 'expand', 'alert', 'collapse') {
-  $a = S "before_$cmd"
-  "SAMPLE " + $a
-  "CMD " + (Q $cmd)
-  Start-Sleep -Milliseconds 1500
-  "SAMPLE " + (S "after_$cmd")
-  if ($cmd -eq 'expand') {
-    $st = (Q 'state') | ConvertFrom-Json; $wr = $st.window_rect; $sr = $st.shape_rect
-    $inside2 = [ShimaProbe]::PidAt($sr.left + 40, $sr.bottom - 20)
-    "HITTEST expanded_lower_left_is_shima=$($inside2 -eq $shimaPid)"
+
+# Peak private bytes / working set while `cmd` animates (polled every 50 ms for 1.2 s).
+function Animate($proc, $cmd, $peak) {
+  [void](Q $cmd)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt 1200) {
+    $proc.Refresh()
+    $peak.private_mb = [math]::Max($peak.private_mb, [math]::Round($proc.PrivateMemorySize64 / 1MB, 2))
+    $peak.ws_mb = [math]::Max($peak.ws_mb, [math]::Round($proc.WorkingSet64 / 1MB, 2))
+    Start-Sleep -Milliseconds 50
   }
-  Cap $cmd
 }
-Start-Sleep -Seconds 10
-"SAMPLE " + (S 'idle_after_anim_10s')
-$fg1 = [ShimaProbe]::FgPid()
-"FOREGROUND shima_ever_foreground=$(($fg0 -eq $shimaPid) -or ($fg1 -eq $shimaPid))"
+
+function Measure-Driver($d) {
+  foreach ($old in @(Get-Process | Where-Object { $_.Path -eq $Exe })) {
+    Write-Host "STOP_PREVIOUS pid=$($old.Id)"
+    try { if (((Q 'state') | ConvertFrom-Json).pid -eq $old.Id) { [void](Q 'quit') } } catch { }
+    if (-not $old.WaitForExit(5000)) { $old.Kill(); [void]$old.WaitForExit(3000) }
+  }
+  $fg0 = [ShimaProbe]::FgPid()
+  $start = @{ FilePath = $Exe; WorkingDirectory = (Split-Path $Exe); PassThru = $true }
+  if ($d -eq 'hw') { $start.ArgumentList = @('--d3d', 'hw') }
+  $proc = Start-Process @start
+  $ours = $false
+  try {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
+    while (-not $up -and $sw.ElapsedMilliseconds -lt 15000) {
+      try { [void](Q 'ping'); $up = $true } catch { Start-Sleep -Milliseconds 100 }
+    }
+    if (-not $up) { Write-Host "NO_PIPE driver=$d exited=$($proc.HasExited)"; return $null }
+    # Single-instance pipe: another shima may own it; never drive (or quit) that one.
+    $ours = (((Q 'state') | ConvertFrom-Json).pid -eq $proc.Id)
+    if (-not $ours) { Write-Host "PIPE_NOT_OURS driver=$d"; return $null }
+    Write-Host "STARTED driver=$d pid=$($proc.Id) pipe_ms=$($sw.ElapsedMilliseconds)"
+    Start-Sleep -Seconds 10
+
+    $i0 = Snap $proc; Write-Host ("SAMPLE idle_start " + ($i0 | ConvertTo-Json -Compress))
+    Start-Sleep -Seconds $IdleSeconds
+    $i1 = Snap $proc; Write-Host ("SAMPLE idle_end " + ($i1 | ConvertTo-Json -Compress))
+
+    if ($Captures) {
+      $st = (Q 'state') | ConvertFrom-Json; $wr = $st.window_rect; $sr = $st.shape_rect
+      $outside = [ShimaProbe]::PidAt($wr.left + 5, $wr.bottom - 5)
+      $inside = [ShimaProbe]::PidAt([int](($sr.left + $sr.right) / 2), [int](($sr.top + $sr.bottom) / 2))
+      Write-Host "HITTEST outside_is_shima=$($outside -eq $proc.Id) inside_is_shima=$($inside -eq $proc.Id)"
+      Write-Host (Cap "collapsed-$d")
+    }
+
+    $peak = @{ private_mb = $i1.private_mb; ws_mb = $i1.ws_mb }
+    $a0 = Snap $proc
+    for ($c = 0; $c -lt $Cycles; $c++) {
+      Animate $proc 'expand' $peak
+      if ($Captures -and $c -eq 0) { Write-Host (Cap "expanded-$d") }
+      Animate $proc 'collapse' $peak
+    }
+    $a1 = Snap $proc; Write-Host ("SAMPLE anim_end " + ($a1 | ConvertTo-Json -Compress))
+    Start-Sleep -Seconds 5
+    $i2 = Snap $proc; Write-Host ("SAMPLE idle_after_anim " + ($i2 | ConvertTo-Json -Compress))
+    $fg1 = [ShimaProbe]::FgPid()
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [void](Q 'quit')
+    $exited = $proc.WaitForExit(10000)
+    $quitMs = $sw.ElapsedMilliseconds
+    $frames = $a1.state.frames_rendered_total - $a0.state.frames_rendered_total
+    $animCpu = [math]::Round($a1.cpu_ms - $a0.cpu_ms, 1)
+    [pscustomobject]@{
+      driver = $d
+      renderer = $i1.state.renderer
+      idle_seconds = $IdleSeconds
+      idle_cpu_ms = [math]::Round($i1.cpu_ms - $i0.cpu_ms, 1)
+      idle_frames = $i1.state.frames_rendered_total - $i0.state.frames_rendered_total
+      idle_animations = $i1.state.animations_started - $i0.state.animations_started
+      idle_private_mb = $i1.private_mb
+      idle_ws_mb = $i1.ws_mb
+      anim_cycles = $Cycles
+      anim_cpu_ms = $animCpu
+      anim_frames = $frames
+      anim_cpu_ms_per_frame = $(if ($frames -gt 0) { [math]::Round($animCpu / $frames, 3) } else { $null })
+      anim_peak_private_mb = $peak.private_mb
+      anim_peak_ws_mb = $peak.ws_mb
+      last_anim_ms = $a1.state.last_anim_ms
+      after_anim_private_mb = $i2.private_mb
+      handles = $i2.handles
+      threads = $i2.threads
+      took_foreground = ($fg0 -eq $proc.Id) -or ($fg1 -eq $proc.Id)
+      quit_ms = $quitMs
+      exited = $exited
+    }
+  } finally {
+    # Never leave the island on Raul's screen: quit it if the pipe is ours, else kill it.
+    if (-not $proc.HasExited) {
+      if ($ours) { try { [void](Q 'quit') } catch { } }
+      if (-not $proc.WaitForExit(5000)) { Write-Host "KILLED pid=$($proc.Id)"; $proc.Kill() }
+    }
+  }
+}
+
+$drivers = if ($Driver -eq 'both') { @('hw', 'warp') } else { @($Driver) }
+$results = @()
+foreach ($d in $drivers) {
+  $r = Measure-Driver $d
+  if ($r) { "RESULT " + ($r | ConvertTo-Json -Compress); $results += $r }
+}
 "REFRESH_HZ " + ((Get-CimInstance Win32_VideoController | ForEach-Object { $_.CurrentRefreshRate }) -join ',')
-$sw = [Diagnostics.Stopwatch]::StartNew()
-"CMD " + (Q 'quit')
-while ((Get-Process -Id $shimaPid -ErrorAction SilentlyContinue) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
-"QUIT exit_ms=$($sw.ElapsedMilliseconds) still_running=$([bool](Get-Process -Id $shimaPid -ErrorAction SilentlyContinue))"
+$results | Format-Table driver, renderer, idle_private_mb, idle_ws_mb, idle_cpu_ms, idle_frames, anim_peak_private_mb, anim_peak_ws_mb, anim_cpu_ms_per_frame, took_foreground -AutoSize | Out-String -Width 200
+if ($results.Count -ne $drivers.Count) { exit 1 }

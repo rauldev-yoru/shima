@@ -1,0 +1,54 @@
+{
+ "surface": "banner",
+ "now": "2026-12-17T14:40:51-05:00",
+ "alerts": [
+  {
+   "plugin": "homelab",
+   "alert": {
+    "key": "disk:root",
+    "severity": "warn",
+    "title": "Disco / al 91 %",
+    "body": "quedan 80 GB libres",
+    "cooldown_s": 600
+   }
+  },
+  {
+   "plugin": "homelab",
+   "alert": {
+    "shima": "alert/1",
+    "key": "oom:user:demo-job-42.scope",
+    "severity": "crit",
+    "since": "2026-12-17T14:35:00-05:00",
+    "sticky": true,
+    "cooldown_s": 600,
+    "icon": {
+     "glyph": "StatusCircleErrorX",
+     "tone": "crit"
+    },
+    "title": "OOM mató demo-job-42.scope",
+    "body": "scope user · kernel",
+    "label": "Alerta crítica: el kernel mató demo-job-42.scope por falta de memoria",
+    "actions": [
+     {
+      "id": "open",
+      "text": "Abrir hub",
+      "kind": "open_url",
+      "url": "https://example.org/"
+     },
+     {
+      "id": "copy",
+      "text": "Copiar unidad",
+      "kind": "copy",
+      "text_to_copy": "demo-job-42.scope"
+     },
+     {
+      "id": "mute",
+      "text": "Silenciar",
+      "kind": "host",
+      "verb": "mute"
+     }
+    ]
+   }
+  }
+ ]
+}

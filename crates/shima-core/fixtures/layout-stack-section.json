@@ -1,0 +1,87 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "layout",
+     "title": "Layout",
+     "icon": {
+      "glyph": "Settings"
+     },
+     "body": [
+      {
+       "type": "section",
+       "id": "s1",
+       "title": "Sección con trailing",
+       "trailing": {
+        "type": "badge",
+        "text": "3",
+        "tone": "info"
+       },
+       "children": [
+        {
+         "type": "text",
+         "text": "Hijo 1 de la sección"
+        },
+        {
+         "type": "divider"
+        },
+        {
+         "type": "text",
+         "text": "Hijo 2 tras un divider",
+         "tone": "secondary"
+        }
+       ]
+      },
+      {
+       "type": "spacer",
+       "size": 4
+      },
+      {
+       "type": "stack",
+       "dir": "h",
+       "gap": "m",
+       "align": "end",
+       "children": [
+        {
+         "type": "text",
+         "text": "Columna A",
+         "style": "headline"
+        },
+        {
+         "type": "stack",
+         "children": [
+          {
+           "type": "text",
+           "text": "B arriba"
+          },
+          {
+           "type": "text",
+           "text": "B abajo",
+           "tone": "secondary"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "type": "chart",
+       "fallback": {
+        "type": "text",
+        "text": "Fallback de un tipo desconocido",
+        "tone": "tertiary",
+        "style": "caption"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

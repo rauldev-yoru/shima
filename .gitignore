@@ -22,3 +22,6 @@ tests/snapshots/*.new.png
 tests/snapshots/*.old.png
 src-tauri/target/
 src-tauri/gen/schemas
+
+# Machine-specific dev-loop values (peer, PC root) for tools/pc.py
+/.pc.env

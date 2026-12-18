@@ -4,6 +4,10 @@
 Commands (all print a final `[pc] ...` line with timings):
   pc.py exec  '<powershell>'                 run PowerShell on the PC, stream output
   pc.py push  <file|dir>... --to <subdir>    copy files into <PC_ROOT>\\\\<subdir> (one tar over enishi)
+  pc.py fetch <subdir\\\\path> --out <dir> [--remove]
+                                             copy a file/folder under PC_ROOT back (tar.exe over
+                                             enishi); --remove deletes it on the PC afterwards
+                                             (only <app>\\\\<folder> or deeper)
   pc.py run   <subdir>\\\\<exe> [args...]       run an exe in the PC's user session, wait, show output
   pc.py launch <subdir>\\\\<exe> [args...] [--replace] [--wait-window S] [--activate]
                                              start a GUI app detached from the exec session, visible
@@ -20,13 +24,14 @@ Commands (all print a final `[pc] ...` line with timings):
   pc.py capture <pid> | --hwnd N --out x.png  PrintWindow PNG of the app's main window -> local file
   pc.py ps                                   list processes whose image lives under PC_ROOT
 
-PC_ROOT defaults to C:\\\\Users\\\\raulr\\\\Projects\\\\wnl-dev. Measured 2026-12-15: a freshly
-pushed unsigned exe starts in ~30 ms there, but is held ~11 s by the antivirus on D:\\\\dev.
+PC_ROOT and PEER come from WNL_PC_ROOT / WNL_PEER (environment or the untracked `.pc.env` at the
+repo root, `KEY=value` lines). Measured 2026-12-15 with PC_ROOT = %USERPROFILE%\\\\Projects\\\\wnl-dev:
+a freshly pushed unsigned exe starts in ~30 ms there, but is held ~11 s by the antivirus on D:\\\\dev.
 Builds never run on the PC: cross-compile on the server (cargo xwin) and push the artifact.
 
 `launch` uses WMI `Win32_Process.Create`: the new process is a child of WmiPrvSE, so it is
 outside enishi's exec job object (whatever its breakaway flags) and survives the exec. Measured
-2026-12-15 on RAUL-PC: it lands in the interactive session (SessionId 1, same as the user) with a
+2026-12-15 on the dev PC: it lands in the interactive session (SessionId 1, same as the user) with a
 visible top-level window. A plain `Start-Process` child also survived with enishi 0.1.x (the job
 allows breakaway; the child reported IsProcessInJob=False), but that depends on enishi's job
 flags, so WMI is the default. `stop` and `launch --replace` only match exact PIDs or the exact
@@ -47,14 +52,27 @@ import argparse
 import base64
 import hashlib
 import io
+import ntpath
 import os
 import subprocess
 import sys
 import tarfile
 import time
 
-PEER = os.environ.get("WNL_PEER", "windows-home")
-PC_ROOT = os.environ.get("WNL_PC_ROOT", r"C:\Users\raulr\Projects\wnl-dev")
+def _load_local_env():
+    """Machine-specific values (peer name, PC root) stay out of the public repo: `.pc.env`."""
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".pc.env")
+    if os.path.exists(f):
+        with open(f, encoding="utf-8") as fh:
+            for line in fh:
+                k, sep, v = line.strip().partition("=")
+                if sep and not k.startswith("#"):
+                    os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_local_env()
+PEER = os.environ.get("WNL_PEER", "")
+PC_ROOT = os.environ.get("WNL_PC_ROOT", "")
 TAR = r"C:\Windows\System32\tar.exe"
 
 
@@ -88,7 +106,7 @@ def cmd_exec(a):
 def make_tar(paths, prefix):
     """Uncompressed tar of `paths`, every member under `prefix/` (tar.exe creates the dirs, so no
     separate mkdir round trip). Uncompressed is faster here: 13.7 MB raw 0.14 s vs gzip -6
-    0.43 s + 0.09 s transfer (measured over the tailnet to RAUL-PC)."""
+    0.43 s + 0.09 s transfer (measured over the tailnet to the dev PC)."""
     buf = io.BytesIO()
     prefix = prefix.replace("\\", "/").strip("/")
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
@@ -105,7 +123,7 @@ def tar_to_pc(data):
 
 
 def cmd_push(a):
-    dest = win_join(PC_ROOT, a.to)
+    dest = pc_path(a.to)
     t = time.time()
     data = make_tar(a.paths, a.to)
     r = tar_to_pc(data)
@@ -116,7 +134,7 @@ def cmd_push(a):
 
 
 def cmd_run(a):
-    exe = win_join(PC_ROOT, a.exe)
+    exe = pc_path(a.exe)
     cwd = exe.rsplit("\\", 1)[0]
     t = time.time()
     r = enishi(["--raw", "--timeout", str(a.timeout), "--cwd", cwd, "--", exe, *a.args],
@@ -131,11 +149,21 @@ def ps_quote(s):
 
 
 def pc_path(rel):
-    """Absolute PC path for a path relative to PC_ROOT (absolute paths must be under PC_ROOT)."""
-    p = rel if (len(rel) > 1 and rel[1] == ":") else win_join(PC_ROOT, rel)
-    if not p.lower().startswith(PC_ROOT.lower().rstrip("\\") + "\\"):
-        sys.exit(f"[pc] refusing path outside PC_ROOT: {p}")
+    """Absolute, normalized PC path strictly under PC_ROOT (relative paths are joined to it).
+    Windows resolves `.`/`..` and trims trailing dots/spaces of a segment before any API sees the
+    path, so the check runs on the normalized form and refuses segments it would rewrite."""
+    raw = rel if (len(rel) > 1 and rel[1] == ":") else win_join(PC_ROOT, rel)
+    p, root = ntpath.normpath(raw.replace("/", "\\")), ntpath.normpath(PC_ROOT)
+    inside = ntpath.normcase(p).startswith(ntpath.normcase(root) + "\\")
+    segs = p[len(root) + 1:].split("\\") if inside else []
+    if not inside or any(not s or s[-1] in ". " or any(c in ':*?"<>|' for c in s) for s in segs):
+        sys.exit(f"[pc] refusing path (outside PC_ROOT or not normalized): {raw}")
     return p
+
+
+def removable(p):
+    """`fetch --remove` only deletes `<app>\\<folder>` or deeper, never an app dir or PC_ROOT."""
+    return len(ntpath.relpath(p, ntpath.normpath(PC_ROOT)).split("\\")) >= 2
 
 
 def ps_capture(script, timeout=120):
@@ -360,6 +388,32 @@ if ($hwnd -eq 0) {{ "ERROR=no visible window after {a.wait_window} s"; exit 6 }}
     return 0 if ok else (rc or 1)
 
 
+def cmd_fetch(a):
+    """tar.exe on the PC streams `<path>` (relative to PC_ROOT) back; extracted into `--out`."""
+    src = pc_path(a.path)
+    if a.remove and not removable(src):
+        sys.exit("[pc] --remove needs <app>\\<folder>")
+    parent, name = src.rsplit("\\", 1)
+    t = time.time()
+    r = enishi(["--raw", "--timeout", "300", "--cwd", parent, "--", TAR, "-cf", "-", name], timeout=330,
+               capture=True)
+    if r.returncode != 0:
+        sys.stderr.buffer.write(r.stderr)
+        print(f"[pc] fetch {a.path} FAIL exit={r.returncode} {time.time() - t:.2f}s")
+        return r.returncode
+    os.makedirs(a.out, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+        tf.extractall(a.out, filter="data")
+    removed = ""
+    if a.remove:
+        rc, _, err = ps_capture(f"Remove-Item -LiteralPath {ps_quote(src)} -Recurse -Force")
+        sys.stderr.write(err)
+        removed = f" removed={'yes' if rc == 0 else 'FAIL'}"
+    print(f"[pc] fetch {a.path} -> {os.path.join(os.path.abspath(a.out), name)} "
+          f"{len(r.stdout) / 1e6:.1f} MB{removed} exit=0 {time.time() - t:.2f}s")
+    return 0
+
+
 def cmd_stop(a):
     grace = "0" if a.force else "5000"
     if a.target.isdigit():
@@ -434,6 +488,11 @@ def main():
     s.add_argument("paths", nargs="+")
     s.add_argument("--to", required=True, help="subdir under PC_ROOT")
     s.set_defaults(fn=cmd_push)
+    f = sub.add_parser("fetch", help="copy a file or folder under PC_ROOT back to the server")
+    f.add_argument("path", help="path relative to PC_ROOT, e.g. shima\\selftest")
+    f.add_argument("--out", required=True, help="local dir to extract into")
+    f.add_argument("--remove", action="store_true", help="delete it on the PC after fetching")
+    f.set_defaults(fn=cmd_fetch)
     r = sub.add_parser("run")
     r.add_argument("exe", help="path relative to PC_ROOT, e.g. cli-native\\wnl-cli.exe")
     r.add_argument("args", nargs=argparse.REMAINDER)
@@ -469,6 +528,8 @@ def main():
     pp = sub.add_parser("ps", help="list processes running from PC_ROOT")
     pp.set_defaults(fn=cmd_ps)
     a = p.parse_args()
+    if not PEER or not PC_ROOT:
+        sys.exit("[pc] set WNL_PEER and WNL_PC_ROOT (environment or .pc.env at the repo root)")
     sys.exit(a.fn(a))
 
 

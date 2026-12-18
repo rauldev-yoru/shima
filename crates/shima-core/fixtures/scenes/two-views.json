@@ -1,0 +1,254 @@
+{
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "homelab",
+   "rev": 42,
+   "locale": "es-PE",
+   "pill": {
+    "relevance": 70,
+    "leading": {
+     "type": "icon",
+     "glyph": "Robot",
+     "tone": "warn",
+     "label": "Agentes"
+    },
+    "center": {
+     "type": "text",
+     "text": "2 esperan",
+     "style": "caption",
+     "max_chars": 18
+    },
+    "trailing": {
+     "type": "badge",
+     "text": "2",
+     "tone": "warn",
+     "label": "2 agentes esperando"
+    },
+    "minimal": {
+     "type": "icon",
+     "glyph": "Robot",
+     "tone": "warn",
+     "label": "Agentes esperando"
+    },
+    "action": {
+     "kind": "open_page",
+     "page": "agentes"
+    }
+   },
+   "pages": [
+    {
+     "id": "agentes",
+     "title": "Agentes",
+     "icon": {
+      "glyph": "Robot"
+     },
+     "attention": true,
+     "body": [
+      {
+       "type": "section",
+       "id": "sec-wait",
+       "title": "Esperando",
+       "children": [
+        {
+         "type": "row",
+         "id": "agent:default:1",
+         "icon": {
+          "glyph": "StatusCircleExclamation",
+          "tone": "warn"
+         },
+         "title": "Agente · default",
+         "subtitle": "Espera aprobación",
+         "accessories": [
+          {
+           "type": "time",
+           "since": "2026-12-17T14:39:51-05:00",
+           "format": "relative"
+          }
+         ],
+         "action": {
+          "kind": "open_uri",
+          "uri": "demo://open/1"
+         },
+         "label": "Agente default espera aprobación desde hace 1 minuto"
+        },
+        {
+         "type": "row",
+         "id": "editor:1",
+         "icon": {
+          "glyph": "Code",
+          "tone": "warn"
+         },
+         "title": "Editor · proyecto #27",
+         "subtitle": "Pide permiso: bash",
+         "accessories": [
+          {
+           "type": "badge",
+           "text": "1",
+           "tone": "warn"
+          }
+         ],
+         "action": {
+          "kind": "open_url",
+          "url": "https://example.org/#/editor"
+         }
+        }
+       ]
+      },
+      {
+       "type": "section",
+       "id": "sec-run",
+       "title": "Corriendo",
+       "children": [
+        {
+         "type": "row",
+         "id": "agent:reviewer:2",
+         "icon": {
+          "glyph": "Processing",
+          "tone": "accent"
+         },
+         "title": "Agente · revisor",
+         "subtitle": "cli",
+         "accessories": [
+          {
+           "type": "time",
+           "since": "2026-12-17T14:39:40-05:00",
+           "format": "elapsed"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "homelab",
+     "title": "Homelab",
+     "icon": {
+      "glyph": "CPU"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "id": "gauges",
+       "children": [
+        {
+         "type": "ring",
+         "id": "ram",
+         "value": 0.53,
+         "label": "RAM",
+         "text": "53%"
+        },
+        {
+         "type": "ring",
+         "id": "vram",
+         "value": 0.61,
+         "label": "VRAM",
+         "text": "4,1 GB",
+         "tone": "accent"
+        },
+        {
+         "type": "ring",
+         "id": "swap",
+         "value": 0.42,
+         "label": "Swap",
+         "text": "42%"
+        }
+       ]
+      },
+      {
+       "type": "kv",
+       "id": "facts",
+       "items": [
+        {
+         "k": "Servicios",
+         "v": "25 ok"
+        },
+        {
+         "k": "Units fallidas",
+         "v": "backup.service",
+         "tone": "warn"
+        },
+        {
+         "k": "Modelo cargado",
+         "v": "modelo · 3,9 GB",
+         "accessory": {
+          "type": "time",
+          "until": "2026-12-17T14:44:30-05:00",
+          "format": "countdown"
+         }
+        }
+       ]
+      },
+      {
+       "type": "button",
+       "id": "open-hub",
+       "text": "Abrir panel",
+       "icon": {
+        "glyph": "OpenInNewWindow"
+       },
+       "action": {
+        "kind": "open_url",
+        "url": "https://example.org/"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "shima": "view/1",
+   "plugin": "music",
+   "rev": 3,
+   "pill": {
+    "relevance": 40,
+    "leading": {
+     "type": "image",
+     "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+     "size": 24,
+     "shape": "rounded",
+     "alt": "Carátula"
+    },
+    "center": {
+     "type": "now_playing",
+     "title": "テストの曲",
+     "artist": "アーティスト",
+     "playing": true
+    },
+    "trailing": {
+     "type": "ring",
+     "value": 0.4,
+     "label": "Progreso"
+    }
+   },
+   "pages": [
+    {
+     "id": "music",
+     "title": "Música",
+     "icon": {
+      "glyph": "MusicNote"
+     },
+     "body": [
+      {
+       "type": "now_playing",
+       "title": "テストの曲",
+       "artist": "アーティスト",
+       "art": {
+        "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+        "alt": "Carátula"
+       },
+       "position_s": 83,
+       "duration_s": 204,
+       "playing": true,
+       "prev": "prev",
+       "toggle": "toggle",
+       "next": "next"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

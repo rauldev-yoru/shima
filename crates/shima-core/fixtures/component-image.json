@@ -1,0 +1,58 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "image",
+     "title": "Imágenes",
+     "icon": {
+      "glyph": "Photo"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "align": "center",
+       "children": [
+        {
+         "type": "image",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+         "size": 16,
+         "shape": "square",
+         "alt": "16"
+        },
+        {
+         "type": "image",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+         "size": 32,
+         "shape": "rounded",
+         "alt": "32"
+        },
+        {
+         "type": "image",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+         "size": 48,
+         "shape": "circle",
+         "alt": "48"
+        },
+        {
+         "type": "image",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAATElEQVR42u3OMQ0AIAwAMOQgYiK4EYE6RKBkNxIwsY8mFdCWI0rEniWakJCQkJCQkJCQkJDQZ6FYWeKeXkJISEhISEhISEhISOiz0ANr7OPE+r18uQAAAABJRU5ErkJggg==",
+         "size": 64,
+         "shape": "rounded",
+         "alt": "64"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

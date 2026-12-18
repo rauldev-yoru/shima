@@ -1,0 +1,67 @@
+{
+ "surface": "page",
+ "now": "2026-12-17T14:40:51-05:00",
+ "views": [
+  {
+   "shima": "view/1",
+   "plugin": "demo",
+   "rev": 1,
+   "locale": "es-PE",
+   "pages": [
+    {
+     "id": "button",
+     "title": "Botones",
+     "icon": {
+      "glyph": "Accept"
+     },
+     "body": [
+      {
+       "type": "stack",
+       "dir": "h",
+       "children": [
+        {
+         "type": "button",
+         "id": "b1",
+         "text": "Abrir",
+         "icon": {
+          "glyph": "OpenInNewWindow"
+         },
+         "style": "primary",
+         "action": {
+          "kind": "open_url",
+          "url": "https://example.org/"
+         }
+        },
+        {
+         "type": "button",
+         "id": "b2",
+         "text": "Copiar",
+         "icon": {
+          "glyph": "Copy"
+         },
+         "action": {
+          "kind": "copy",
+          "text_to_copy": "demo"
+         }
+        },
+        {
+         "type": "button",
+         "id": "b3",
+         "icon": {
+          "glyph": "Delete"
+         },
+         "style": "danger",
+         "label": "Borrar",
+         "action": {
+          "kind": "command",
+          "id": "del"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

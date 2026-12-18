@@ -1,0 +1,17 @@
+[package]
+name = "shima-core"
+description = "Shima portable core: view schema, layout, alert queue"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Selftest fixtures (JSON, compiled in) for the island's `--selftest` matrix.
+fixtures = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"

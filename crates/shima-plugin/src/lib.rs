@@ -1,6 +1,7 @@
-//! Rust SDK for Shima plugins: the stdio loop of protocol v1 (handshake, ping, cancel, shutdown)
-//! with typed views and alerts from `shima-core`. No async runtime: one thread reads stdin, the
-//! plugin's own code runs on the caller's thread between timer ticks.
+//! Rust SDK for Shima plugins: the stdio loop of protocol v1 (handshake, ping, cancel, shutdown,
+//! `settings/changed`) with typed views and alerts from `shima-core` and helpers for
+//! `secrets/get` / `secrets/set`. No async runtime: one thread reads stdin, the plugin's own code
+//! runs on the caller's thread between timer ticks.
 //!
 //! ```no_run
 //! use shima_plugin::{Host, Plugin, InitializeParams};
@@ -13,10 +14,11 @@
 //! std::process::exit(shima_plugin::run("demo", "0.1.0", P));
 //! ```
 
+pub use serde_json::Value;
 pub use shima_core::protocol::{InitializeParams, RpcError};
 pub use shima_core::view;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use shima_core::protocol::{self as p, Code, Frame, Incoming, Info, InitializeResult, Msg};
 use shima_core::view::{AlertSpec, VIEW_SCHEMA, View};
 use std::collections::VecDeque;
@@ -32,6 +34,14 @@ pub trait Plugin {
     fn tick(&mut self, host: &mut Host) -> Option<Duration>;
     /// The host is stopping the plugin; the process exits when stdin closes right after.
     fn shutdown(&mut self, _host: &mut Host) {}
+    /// `true` = the plugin applies [`Plugin::settings_changed`] live (capability
+    /// `settingsHotReload`); `false` = the host restarts it when its settings change.
+    fn hot_reload(&self) -> bool {
+        false
+    }
+    /// New settings (same shape as `InitializeParams::settings`: values plus `muted`); only
+    /// called when [`Plugin::hot_reload`] is true. A secret may have changed too.
+    fn settings_changed(&mut self, _host: &mut Host, _settings: &Value) {}
 }
 
 /// The plugin's handle to Shima.
@@ -111,6 +121,18 @@ impl Host {
         Ok(r.get("accepted").and_then(Value::as_bool).unwrap_or(false))
     }
 
+    /// `secrets/get`: the value the user stored for a `writeOnly` setting of the manifest
+    /// (`Ok(None)` when unset). Needs the `secrets` permission.
+    pub fn get_secret(&mut self, key: &str) -> Result<Option<String>, RpcError> {
+        let r = self.call("secrets/get", json!({ "key": key }))?;
+        Ok(r.get("value").and_then(Value::as_str).map(String::from))
+    }
+
+    /// `secrets/set` (e.g. a refreshed token); `None` deletes it. Needs `secrets.write`.
+    pub fn set_secret(&mut self, key: &str, value: Option<&str>) -> Result<(), RpcError> {
+        self.call("secrets/set", json!({ "key": key, "value": value })).map(|_| ())
+    }
+
     pub fn clear(&mut self, key: &str) {
         send(&p::notification("alert/clear", json!({ "key": key })));
     }
@@ -167,12 +189,13 @@ impl Host {
 enum Step {
     Continue,
     Start(InitializeParams),
+    Settings(Value),
     /// Answered after the plugin's own cleanup.
     Shutdown(Value),
 }
 
 /// Answer one host message (requests the SDK owns, `MethodNotFound` for the rest).
-fn handle(line: &[u8], name: &str, version: &str) -> Step {
+fn handle(line: &[u8], name: &str, version: &str, hot_reload: bool) -> Step {
     let msg = match p::parse(line) {
         Ok(m) => m,
         Err((id, e)) => {
@@ -180,16 +203,23 @@ fn handle(line: &[u8], name: &str, version: &str) -> Step {
             return Step::Continue;
         }
     };
-    // Notifications (`initialized`, `$/cancel` of a request already answered: the loop answers in
-    // order) and stray responses need nothing.
-    let Msg::Request { id, method, params } = msg else { return Step::Continue };
+    // Other notifications (`initialized`, `$/cancel` of a request already answered: the loop
+    // answers in order) and stray responses need nothing.
+    let (id, method, params) = match msg {
+        Msg::Request { id, method, params } => (id, method, params),
+        Msg::Notification { method, mut params } if method == "settings/changed" => return Step::Settings(params["settings"].take()),
+        _ => return Step::Continue,
+    };
     let (result, step) = match method.as_str() {
         "ping" => (Ok(json!({})), Step::Continue),
         "shutdown" => return Step::Shutdown(id),
         "initialize" => match serde_json::from_value::<InitializeParams>(params) {
             Ok(init) if init.protocol_version == p::PROTOCOL_VERSION => {
-                let r =
-                    InitializeResult { protocol_version: p::PROTOCOL_VERSION, capabilities: json!({}), plugin_info: Info { name: name.into(), version: version.into() } };
+                let r = InitializeResult {
+                    protocol_version: p::PROTOCOL_VERSION,
+                    capabilities: json!({ "settingsHotReload": hot_reload }),
+                    plugin_info: Info { name: name.into(), version: version.into() },
+                };
                 (Ok(json!(r)), Step::Start(init))
             }
             Ok(init) => (Err(p::version_mismatch(init.protocol_version.into())), Step::Continue),
@@ -221,8 +251,13 @@ pub fn run<P: Plugin>(name: &str, version: &str, mut plugin: P) -> i32 {
         match input {
             Incoming::Eof => return 0,
             Incoming::Frame(Frame::Oversize) => host.log("warn", "host line over the size cap dropped"),
-            Incoming::Frame(Frame::Line(l)) => match handle(&l, name, version) {
+            Incoming::Frame(Frame::Line(l)) => match handle(&l, name, version, plugin.hot_reload()) {
                 Step::Continue => {}
+                Step::Settings(s) => {
+                    if started {
+                        plugin.settings_changed(&mut host, &s);
+                    }
+                }
                 // A repeated `initialize` is answered but starts nothing.
                 Step::Start(init) => {
                     if !std::mem::replace(&mut started, true) && wait_initialized(&mut host) {

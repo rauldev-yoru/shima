@@ -1,17 +1,19 @@
 <#
 .SYNOPSIS
   Shima F2b plugin-host check on the PC: runs the island with six plugins and reports what the
-  debug pipe says about them, then quits it and checks that no plugin process is left.
+  control pipe says about them, then quits it and checks that no plugin process is left.
 
 .DESCRIPTION
   Expects shima.exe and plugins\{hello,hello-crashy,hello-hang,hello-py,hello-flood,hello-spam}
-  next to this script (pushed by `./dev.sh pc-plugins`). Starts the island with `--plugin` for each and
+  next to this script (pushed by `./dev.sh pc-plugins`). Starts the island (SHIMA_DEV=1) with `--plugin` for each and
   `--dev-ping-idle-ms 1000` (so a hung plugin is detected in ~16 s instead of ~75 s), polls
   `plugins` once per second (timing each pipe answer and reading the island's private memory
   while hello-flood fills its stdin and hello-spam floods `log`) until the crash-looping one is
   Failed and the hung, flooding and spamming ones were restarted (or -MaxSeconds), runs
   `--plugin-check plugins\hello` with the Windows exe (killed with its tree after 30 s), quits the island
-  through the pipe and lists any recorded plugin pid still alive. Prints parseable lines:
+  through the pipe and lists any recorded plugin pid still alive. SHIMA_DATA_DIR points at a
+  throwaway <script dir>\plugins-run (removed in the finally), so the user's real Shima data
+  (installed plugins, consent, settings, secrets, logs) is never touched. Prints parseable lines:
   STARTED, POLL t_ms=<n> pipe_ms=<n> private_kb=<n> <json>, CHECK <line>, QUIT, LEFT, FOREGROUND. Whatever happens, the island
   it started and the plugin processes it saw are gone at the end (quit, then killed).
 #>
@@ -23,6 +25,11 @@ $ErrorActionPreference = 'Stop'
 $script = [Diagnostics.Stopwatch]::StartNew()
 $root = Split-Path $Exe
 $names = @('hello', 'hello-crashy', 'hello-hang', 'hello-py', 'hello-flood', 'hello-spam')
+$data = Join-Path $root 'plugins-run'
+if (Test-Path $data) { Remove-Item $data -Recurse -Force }
+$env:SHIMA_DATA_DIR = $data
+# --plugin loads folders without consent: shima.exe refuses it outside dev runs.
+$env:SHIMA_DEV = '1'
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class ShimaFg {
@@ -33,7 +40,7 @@ public static class ShimaFg {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-debug', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }
@@ -108,4 +115,5 @@ try {
   foreach ($id in $seen.Keys) {
     if (Ours $id) { "KILLED plugin pid=$id"; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   }
+  Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
 }

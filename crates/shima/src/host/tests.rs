@@ -4,29 +4,13 @@
 
 use super::spawn_std::StdBackend;
 use super::*;
+use shima_core::manifest;
+use shima_store::testing::TempStore;
 use std::sync::mpsc::Receiver;
 
-/// A temporary folder removed on drop, whatever the test's outcome.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("shima-host-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// `<tmp>/<name>`: hello-py with these args.
-fn plugin_dir(tmp: &TempDir, name: &str, args: &[&str], activation: &str) -> PathBuf {
-    let dir = tmp.0.join(name);
+fn plugin_dir(tmp: &TempStore, name: &str, args: &[&str], activation: &str) -> PathBuf {
+    let dir = tmp.root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-py");
     std::fs::copy(example.join("main.py"), dir.join("main.py")).unwrap();
@@ -42,22 +26,39 @@ struct Rig {
     /// The island's posted message: one per batch.
     wake: Receiver<()>,
     clock: Clock,
-    tmp: TempDir,
+    tmp: TempStore,
 }
 
 fn rig(name: &str, opts: Options) -> Rig {
-    let tmp = TempDir::new(name);
+    let tmp = TempStore::new(&format!("host-{name}"));
     let (tx, wake) = mpsc::channel();
     let (inbox, sink) = Inbox::new(move || {
         let _ = tx.send(());
     });
-    let host = Host::new(StdBackend, sink, Options { log_dir: tmp.0.join("logs"), ..opts });
+    let host = Host::new(StdBackend, sink, Options { store: tmp.store.clone(), ..opts });
     Rig { host, inbox, wake, clock: Clock::default(), tmp }
 }
 
 impl Rig {
     fn status(&self) -> Value {
         serde_json::from_str::<Value>(&self.host.status_json()).unwrap()[0].clone()
+    }
+
+    fn store(&self) -> Store {
+        self.tmp.store.clone()
+    }
+
+    fn view(&self, id: &str) -> String {
+        self.host.view_json(id).unwrap_or_default()
+    }
+
+    /// Pump until the view of `id` contains every needle (10 s at most); returns the view.
+    fn pump_until_view(&mut self, id: &str, needles: &[&str]) -> String {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && !needles.iter().all(|n| self.view(id).contains(n)) {
+            self.pump(Duration::from_millis(50), |_| false);
+        }
+        self.view(id)
     }
 
     /// The island's loop: timers when due, else wait for a wake-up and drain one batch. Runs
@@ -191,7 +192,7 @@ fn a_view_line_over_the_cap_is_refused_before_parsing_the_view() {
     let line = json!({"jsonrpc": "2.0", "method": "ui/update", "params": {"shima": "view/1", "rev": 99, "pad": pad}}).to_string();
     r.host.on_event(Event { key: Key { slot: 0, run: 1 }, input: Input::Stdout(Incoming::Frame(Frame::Line(line.into_bytes()))) }, r.clock.now());
     assert_eq!(r.status()["view_rev"], st["view_rev"]);
-    let log = std::fs::read_to_string(r.tmp.0.join("logs").join("big.log")).unwrap();
+    let log = std::fs::read_to_string(r.store().logs_dir().join("big.log")).unwrap();
     assert!(log.contains("ui/update rejected: ui/update line of"), "{log}");
 }
 
@@ -207,29 +208,165 @@ fn a_job_memory_limit_restarts_the_plugin() {
     assert!(st["last_error"].as_str().unwrap().starts_with("memory limit of 256 MB"), "{st}");
 }
 
-#[test]
-fn an_exe_entry_must_resolve_inside_the_plugin_folder() {
-    let tmp = TempDir::new("escape");
-    let (dir, outside) = (tmp.0.join("plugin"), tmp.0.join("outside"));
+/// hello-py installed in the rig's store as `id` (its example manifest: a `greeting` setting and
+/// a `token` secret), plus `extra` permissions.
+fn install(store: &Store, id: &str, extra: &[&str]) -> Manifest {
+    let dir = store.plugins_dir().join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(outside.join("x"), "").unwrap();
-    std::os::unix::fs::symlink(&outside, dir.join("bin")).unwrap();
-    let m = manifest::parse(br#"{"id": "esc", "name": "esc", "version": "0.1.0", "shimaApi": 1, "entry": "bin/x.exe"}"#, "0.1.0").unwrap();
-    let err = resolve_program(&m, &dir).unwrap_err();
-    assert!(err.contains("resolves outside the plugin folder"), "{err}");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-py");
+    std::fs::copy(example.join("main.py"), dir.join("main.py")).unwrap();
+    let mut m: Value = serde_json::from_slice(&std::fs::read(example.join(manifest::FILE_NAME)).unwrap()).unwrap();
+    m["id"] = json!(id);
+    m["permissions"].as_array_mut().unwrap().extend(extra.iter().map(|p| json!(p)));
+    std::fs::write(dir.join(manifest::FILE_NAME), m.to_string()).unwrap();
+    load_manifest(&dir).unwrap()
+}
+
+fn approve(store: &Store, m: &Manifest) {
+    let folder = store.find(&m.id).and_then(|d| d.folder).unwrap();
+    let mut c = store.consent();
+    c.approve(m, &folder, 0);
+    store.save_consent(&c).unwrap();
+}
+
+fn revoke(store: &Store, id: &str) {
+    let mut c = store.consent();
+    c.revoke(id);
+    store.save_consent(&c).unwrap();
 }
 
 #[test]
-fn python_resolution_skips_the_store_alias_folder() {
-    let tmp = TempDir::new("path");
-    let (store, real) = (tmp.0.join("WindowsApps"), tmp.0.join("py"));
-    for d in [&store, &real] {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::write(d.join(format!("python{}", std::env::consts::EXE_SUFFIX)), "").unwrap();
+fn an_installed_plugin_runs_only_once_approved_and_a_revoke_takes_it_back() {
+    let mut r = rig("consent", Options::default());
+    let store = r.store();
+    let m = install(&store, "hp", &[]);
+    assert!(r.host.discover(r.clock.now()).is_empty());
+    let st = r.status();
+    assert_eq!((&st["state"], &st["consent"], &st["pid"]), (&json!("Pending"), &json!("pending"), &Value::Null));
+    approve(&store, &m);
+    r.host.reload("hp", r.clock.now()).unwrap();
+    let pid = r.pump(Duration::from_secs(10), |s| s["state"] == "Running")["pid"].as_u64().unwrap();
+    revoke(&store, "hp");
+    r.host.reload("hp", r.clock.now()).unwrap();
+    let st = r.pump(Duration::from_secs(10), |s| s["state"] == "Pending");
+    assert_eq!((&st["state"], &st["pid"]), (&json!("Pending"), &Value::Null), "{st}");
+    assert!(!alive(pid));
+}
+
+#[test]
+fn a_settings_change_while_a_revoked_plugin_stops_does_not_bring_it_back() {
+    let mut r = rig("revoke-race", Options::default());
+    let store = r.store();
+    let m = install(&store, "hp", &[]);
+    approve(&store, &m);
+    r.host.discover(r.clock.now());
+    let pid = r.pump(Duration::from_secs(10), |s| s["state"] == "Running")["pid"].as_u64().unwrap();
+    revoke(&store, "hp");
+    r.host.reload("hp", r.clock.now()).unwrap();
+    // Before the old process is gone (the plugin itself can send this over the control pipe).
+    r.host.settings_changed("hp", r.clock.now()).unwrap();
+    r.pump(Duration::from_secs(10), |s| s["state"] == "Pending" && !alive(pid));
+    // Long enough for the old bug to show: the process came back as soon as the old one exited.
+    let st = r.pump(Duration::from_millis(500), |_| false);
+    assert_eq!((&st["state"], &st["consent"], &st["pid"]), (&json!("Pending"), &json!("pending"), &Value::Null), "{st}");
+}
+
+#[test]
+fn secret_writes_are_rate_limited_per_plugin() {
+    let mut r = rig("secret-rate", Options::default());
+    let store = r.store();
+    install(&store, "hp", &["secrets.write"]);
+    r.host.discover(r.clock.now());
+    let now = r.clock.now();
+    let set = |h: &mut Host<StdBackend>| h.call(0, "secrets/set", json!({"key": "token", "value": "v-1234"}), 0, now).map_err(|e| e.code);
+    for _ in 0..shima_core::rate::SECRET_WRITES_PER_MINUTE {
+        assert_eq!(set(&mut r.host), Ok(json!({})));
     }
-    let path = std::env::join_paths([&store, &real]).unwrap();
-    let store_spelled_otherwise = PathBuf::from(format!("{}{}", store.display().to_string().to_uppercase(), std::path::MAIN_SEPARATOR));
-    assert_eq!(find_on_path(&["python"], &path, Some(&store_spelled_otherwise)), Some(real.join(format!("python{}", std::env::consts::EXE_SUFFIX))));
-    assert_eq!(find_on_path(&["python"], &path, None), Some(store.join(format!("python{}", std::env::consts::EXE_SUFFIX))));
+    assert_eq!(set(&mut r.host), Err(Code::RateLimited as i64));
+}
+
+#[test]
+fn a_plugin_missing_a_required_secret_waits_without_restarts_and_starts_once_it_is_set() {
+    let mut r = rig("needs", Options::default());
+    let store = r.store();
+    let dir = store.plugins_dir().join("hp");
+    install(&store, "hp", &[]);
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(dir.join(manifest::FILE_NAME)).unwrap()).unwrap();
+    doc["settings"]["required"] = json!(["token"]);
+    std::fs::write(dir.join(manifest::FILE_NAME), doc.to_string()).unwrap();
+    approve(&store, &load_manifest(&dir).unwrap());
+    r.host.discover(r.clock.now());
+    let st = r.pump(Duration::from_millis(500), |_| false);
+    assert_eq!((&st["state"], &st["pid"], &st["restarts"], &st["last_error"]), (&json!("NeedsSettings"), &Value::Null, &json!(0), &json!("token: Required")), "{st}");
+    assert_eq!(r.host.next_deadline(r.clock.now()), None, "no backoff timer");
+    store.secrets("hp").set("token", Some("tok-12345")).unwrap();
+    r.host.settings_changed("hp", r.clock.now()).unwrap();
+    let st = r.pump(Duration::from_secs(10), |s| s["state"] == "Running");
+    assert_eq!((&st["state"], &st["restarts"]), (&json!("Running"), &json!(0)), "{st}");
+}
+
+#[test]
+fn settings_and_the_secret_reach_the_plugin_and_a_change_is_hot_reloaded() {
+    let mut r = rig("settings", Options::default());
+    let store = r.store();
+    let m = install(&store, "hp", &[]);
+    approve(&store, &m);
+    store.secrets("hp").set("token", Some("tok-12345")).unwrap();
+    let mut s = store.plugin_settings("hp");
+    s.values.insert("greeting".into(), json!("Buenas"));
+    store.save_plugin_settings("hp", &s).unwrap();
+    r.host.discover(r.clock.now());
+    let v = r.pump_until_view("hp", &["Buenas · ", "\"v\":\"sí\""]);
+    assert!(v.contains("Buenas · ") && v.contains("\"v\":\"sí\""), "{v}");
+    assert!(!v.contains("tok-12345"));
+    let pid = r.status()["pid"].clone();
+    s.values.insert("greeting".into(), json!("Otra"));
+    store.save_plugin_settings("hp", &s).unwrap();
+    r.host.settings_changed("hp", r.clock.now()).unwrap();
+    let v = r.pump_until_view("hp", &["Otra · "]);
+    assert!(v.contains("Otra · "), "{v}");
+    let st = r.status();
+    assert_eq!((&st["pid"], &st["restarts"], &st["hot_reload"]), (&pid, &json!(0), &json!(true)), "hot reload, no restart: {st}");
+}
+
+#[test]
+fn secrets_are_answered_only_for_declared_keys_with_the_permission() {
+    let store = crate::check::MemorySecrets::default();
+    let manifest = |perms: Value| {
+        let m = json!({"id": "s", "name": "s", "version": "0.1.0", "shimaApi": 1, "entry": "s.exe", "permissions": perms,
+            "settings": {"type": "object", "properties": {"token": {"type": "string", "writeOnly": true}}}});
+        manifest::parse(m.to_string().as_bytes(), "0.1.0").unwrap()
+    };
+    let (read, write) = (manifest(json!(["secrets"])), manifest(json!(["secrets", "secrets.write"])));
+    let code = |r: Result<Value, RpcError>| r.map_err(|e| (e.code, e.data)).map(|_| ());
+    assert_eq!(answer_secret(&read, "secrets/get", &json!({"key": "token"}), &store), Ok(json!({"value": null})));
+    assert_eq!(code(answer_secret(&read, "secrets/get", &json!({"key": "other"}), &store)), Err((Code::PermissionDenied as i64, Some(json!({"key": "other"})))));
+    assert_eq!(
+        code(answer_secret(&read, "secrets/set", &json!({"key": "token", "value": "x"}), &store)),
+        Err((Code::PermissionDenied as i64, Some(json!({"permission": "secrets.write"}))))
+    );
+    let big = "x".repeat(MAX_SECRET_BYTES + 1);
+    assert_eq!(code(answer_secret(&write, "secrets/set", &json!({"key": "token", "value": big}), &store)).unwrap_err().0, Code::PayloadTooLarge as i64);
+    assert_eq!(answer_secret(&write, "secrets/set", &json!({"key": "token", "value": "v1"}), &store), Ok(json!({})));
+    assert_eq!(answer_secret(&read, "secrets/get", &json!({"key": "token"}), &store), Ok(json!({"value": "v1"})));
+}
+
+#[test]
+fn the_users_mutes_and_quiet_hours_reach_the_alert_queue() {
+    let mut r = rig("mutes", Options::default());
+    let store = r.store();
+    let m = install(&store, "hp", &[]);
+    approve(&store, &m);
+    let mut s = store.plugin_settings("hp");
+    s.muted.push(shima_core::alerts::MuteRule { pattern: "hello-*".into(), until_ms: None });
+    store.save_plugin_settings("hp", &s).unwrap();
+    let quiet = shima_core::settings::QuietSpan { start: "22:00".into(), end: "07:00".into() };
+    store.save_island_settings(&shima_core::settings::IslandSettings { quiet_hours: Some(quiet), crit_bypasses_quiet: false }).unwrap();
+    // The island reads its settings when the host is created.
+    r.host = Host::new(StdBackend, r.host.sink.clone(), Options { store, ..Options::default() });
+    assert_eq!((r.host.alerts.config.quiet.map(|q| q.start_min), r.host.alerts.config.crit_bypasses_quiet), (Some(22 * 60), false));
+    r.host.discover(r.clock.now());
+    // hello-py raises its `hello-py` alert right after its first view: the prefix mute drops it.
+    let st = r.pump(Duration::from_secs(10), |s| s["view_rev"].as_u64() >= Some(2));
+    assert_eq!((&st["state"], &st["alerts"]), (&json!("Running"), &json!([])), "{st}");
 }

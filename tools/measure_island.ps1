@@ -5,7 +5,7 @@
 .DESCRIPTION
   For each driver: starts `shima.exe` (WARP: no flag, so the run also proves the default;
   hardware: `--d3d hw`; the window is WS_EX_NOACTIVATE, so it never takes the foreground), waits
-  for the debug pipe and checks it is this process answering, lets it settle 10 s, samples
+  for the control pipe and checks it is this process answering, lets it settle 10 s, samples
   -IdleSeconds of idle, then runs -Cycles expand/collapse animations sampling every 50 ms (peak
   private bytes / working set), and quits it through the pipe. Whatever happens, the island it
   started is closed (quit, then killed after 5 s). Prints `SAMPLE`/`RESULT {json}` lines per
@@ -39,7 +39,7 @@ public static class ShimaProbe {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-debug', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }

@@ -1,5 +1,5 @@
-//! Per-plugin rate limits: `ui/update` 4/s with a burst of 8 (excess coalesced, last wins) and
-//! `alert/raise` 10 per minute.
+//! Per-plugin rate limits: `ui/update` 4/s with a burst of 8 (excess coalesced, last wins),
+//! `alert/raise` 10 per minute and `secrets/set` 10 per minute.
 //!
 //! Feed [`UpdateLimiter`] a monotonic clock (GetTickCount64 / `Instant`). The buckets still rebase
 //! when the clock steps back (the alert queue feeds them Unix ms), instead of freezing until the
@@ -46,9 +46,15 @@ impl TokenBucket {
 pub const UPDATES_PER_SECOND: f64 = 4.0;
 pub const UPDATE_BURST: u32 = 8;
 pub const ALERTS_PER_MINUTE: u32 = 10;
+/// Each `secrets/set` costs a DPAPI call, a file write and a rename on the island's UI thread.
+pub const SECRET_WRITES_PER_MINUTE: u32 = 10;
 
 pub fn alert_bucket(now_ms: i64) -> TokenBucket {
     TokenBucket::new(ALERTS_PER_MINUTE as f64 / 60.0, ALERTS_PER_MINUTE, now_ms)
+}
+
+pub fn secret_write_bucket(now_ms: i64) -> TokenBucket {
+    TokenBucket::new(SECRET_WRITES_PER_MINUTE as f64 / 60.0, SECRET_WRITES_PER_MINUTE, now_ms)
 }
 
 /// Coalescing limiter for snapshots: over the limit only the newest one waits.

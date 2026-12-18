@@ -15,3 +15,5 @@ fixtures = []
 serde.workspace = true
 serde_json.workspace = true
 base64 = "0.22"
+# Consent records bind the SHA-256 of a manifest's security-relevant fields.
+sha2 = "0.10"

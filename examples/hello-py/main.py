@@ -1,8 +1,11 @@
 """Shima plugin in plain Python (stdlib only, no SDK): protocol v1 over stdio, see
-docs/plugin-protocol.md. A counter view every 2 s and one alert, cleared at the 3rd tick.
+docs/plugin-protocol.md. A counter view every 2 s and one alert, cleared at the 3rd tick; the
+`greeting` setting (hot reload) and whether the `token` secret is set are shown in the view.
 `--crash-after S` / `--hang-after S` exit with code 3 / stop answering, `--flood` sends requests
 and never reads stdin, `--spam` reads stdin normally but sends `log` notifications as fast as it
-can: they exercise supervision, the stdin write timeout and the host's input budget."""
+can: they exercise supervision, the stdin write timeout and the host's input budget.
+`--probe-control-pipe` (Windows) sends `settings-changed hello` and `quit` to the island's control
+pipe and logs the answers on stderr: a plugin must be refused there."""
 import itertools, json, queue, sys, threading, time
 
 sys.stdin.reconfigure(encoding="utf-8")
@@ -14,6 +17,8 @@ def flag(name):
 
 
 CRASH, HANG, STARTED = flag("--crash-after"), flag("--hang-after"), time.monotonic()
+SECRET_ID = 2  # id of our secrets/get request; the answer says whether the token is set
+greeting, has_token, rev = "Hola", False, 0
 out_lock = threading.Lock()  # --spam writes from a second thread: whole lines only
 
 
@@ -36,9 +41,38 @@ def spam():
         send({"method": "log", "params": {"level": "debug", "message": f"spam {n}"}})
 
 
+def probe_control_pipe():  # one command per connection; the island serves one client at a time
+    for command in ("settings-changed hello", "quit"):
+        for _ in range(100):
+            try:
+                with open(r"\\.\pipe\shima-control", "r+b", buffering=0) as pipe:
+                    pipe.write(command.encode() + b"\n")
+                    answer = pipe.readline().decode(errors="replace").strip()
+                break
+            except OSError:  # busy (another client) or not there yet
+                time.sleep(0.05)
+        else:
+            answer = "no answer"
+        print(f"PROBE {command} -> {answer}", file=sys.stderr, flush=True)
+
+
+def publish():  # every update is the whole view; rev must grow
+    global rev
+    rev += 1
+    send({"method": "ui/update", "params": view(count)})
+
+
 def view(n):
-    page = {"id": "main", "title": "Hello (Python)", "body": [{"type": "kv", "id": "count", "items": [{"k": "Contador", "v": str(n)}]}]}
-    return {"shima": "view/1", "rev": n + 1, "pill": {"relevance": 10, "center": {"type": "text", "text": f"Py · {n}"}}, "pages": [page]}
+    items = [{"k": "Contador", "v": str(n)}, {"k": "Secreto configurado", "v": "sí" if has_token else "no"}]
+    page = {"id": "main", "title": "Hello (Python)", "body": [{"type": "kv", "id": "count", "items": items}]}
+    return {"shima": "view/1", "rev": rev, "pill": {"relevance": 10, "center": {"type": "text", "text": f"{greeting} · {n}"}}, "pages": [page]}
+
+
+def settings(params):  # initialize and settings/changed carry the values (never secrets)
+    global greeting
+    greeting = params.get("settings", {}).get("greeting", greeting)
+    if SECRETS:
+        send({"id": SECRET_ID, "method": "secrets/get", "params": {"key": "token"}})
 
 
 def reader():
@@ -50,6 +84,7 @@ def reader():
 
 if "--flood" in sys.argv:  # the host's ~1 KiB answers (the method name comes back) fill our stdin until it gives up on us
     for n in itertools.count(): send({"id": n, "method": "flood/" + "x" * 1000})
+SECRETS = False  # set from initialize: the host grants the secrets capability
 inbox = queue.Queue()
 threading.Thread(target=reader, daemon=True).start()
 count, next_tick = 0, None
@@ -59,7 +94,7 @@ while True:
     except queue.Empty:  # timer tick
         misbehave()
         count += 1
-        send({"method": "ui/update", "params": view(count)})
+        publish()
         if count == 3:
             send({"method": "alert/clear", "params": {"key": "hello-py"}})
         next_tick = time.monotonic() + 2
@@ -72,19 +107,30 @@ while True:
         send({"id": None, "error": {"code": -32700, "message": "parse error"}})
         continue
     method, mid = msg.get("method"), msg.get("id")
-    if method == "initialize":
+    if method is None and mid == SECRET_ID:
+        has_token = (msg.get("result") or {}).get("value") is not None
+        publish()
+    elif method == "initialize":
         v = msg["params"]["protocolVersion"]
         if v == 1:
-            send({"id": mid, "result": {"protocolVersion": 1, "capabilities": {}, "pluginInfo": {"name": "hello-py", "version": "0.1.0"}}})
+            SECRETS = "secrets" in msg["params"].get("capabilities", {})
+            greeting = msg["params"].get("settings", {}).get("greeting", greeting)
+            send({"id": mid, "result": {"protocolVersion": 1, "capabilities": {"settingsHotReload": True}, "pluginInfo": {"name": "hello-py", "version": "0.1.0"}}})
         else:
             send({"id": mid, "error": {"code": -32602, "message": "unsupported protocol version", "data": {"supported": [1], "requested": v}}})
     elif method == "initialized":
         misbehave()
-        send({"method": "ui/update", "params": view(0)})
+        publish()
+        settings({})
         send({"id": 1, "method": "alert/raise", "params": {"key": "hello-py", "severity": "info", "title": "Hola desde Python"}})
         next_tick = time.monotonic() + 2
         if "--spam" in sys.argv:
             threading.Thread(target=spam, daemon=True).start()
+        if "--probe-control-pipe" in sys.argv:
+            threading.Thread(target=probe_control_pipe, daemon=True).start()
+    elif method == "settings/changed":
+        settings(msg["params"])
+        publish()
     elif method in ("ping", "shutdown"):
         send({"id": mid, "result": {} if method == "ping" else None})
     elif method is not None and mid is not None:  # unknown request; notifications and responses need nothing

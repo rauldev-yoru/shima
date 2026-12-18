@@ -3,7 +3,9 @@
 //! `shima.exe [--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]`
 //!                                   resident island (DirectComposition + Direct2D on a WARP
 //!                                   D3D11 device; `--d3d hw` or `SHIMA_D3D=hw` uses the GPU),
-//!                                   hosting the plugins in the given folders
+//!                                   hosting the installed plugins the user approved in
+//!                                   shima-settings; `--plugin <dir>` also loads a folder
+//!                                   WITHOUT consent: refused unless `SHIMA_DEV=1` (dev runs)
 //! `shima.exe --selftest <dir>`      render the island states and the component/surface fixture
 //!                                   matrix to PNG offscreen, with checks in `selftest.json`
 //! `shima.exe --identity-check <out.json>`  package identity + notification access report
@@ -58,7 +60,8 @@ fn main() {
         },
         _ => {
             let env = std::env::var(D3dDriver::ENV).ok();
-            let parsed = IslandArgs::parse(&args).and_then(|a| Ok((D3dDriver::select(a.d3d.as_deref(), env.as_deref())?, a)));
+            let dev = std::env::var(IslandArgs::DEV_ENV).is_ok_and(|v| v == "1");
+            let parsed = IslandArgs::parse(&args, dev).and_then(|a| Ok((D3dDriver::select(a.d3d.as_deref(), env.as_deref())?, a)));
             match parsed {
                 Ok((driver, a)) => island(driver, a),
                 Err(e) => {

@@ -1,0 +1,3 @@
+# Formatting-only commits (git blame --ignore-revs-file .git-blame-ignore-revs)
+# style: rustfmt.toml + cargo fmt --all
+c6dc4592a3448fc5496e802aed905ce949c50753

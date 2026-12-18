@@ -1,12 +1,32 @@
 {
   "id": "hello",
   "name": "Hello",
-  "description": "Example plugin built with the shima-plugin SDK: a counter view and one alert.",
+  "description": "Example plugin built with the shima-plugin SDK: a counter view, one alert, one setting and one secret.",
   "version": "0.1.0",
   "shimaApi": 1,
   "entry": "hello.exe",
   "activation": "startup",
   "permissions": [
-    "alerts"
-  ]
+    "alerts",
+    "secrets"
+  ],
+  "settings": {
+    "type": "object",
+    "properties": {
+      "greeting": {
+        "type": "string",
+        "title": "Saludo",
+        "description": "Texto que muestra la pastilla antes del contador.",
+        "default": "Hola",
+        "minLength": 1,
+        "maxLength": 24
+      },
+      "token": {
+        "type": "string",
+        "title": "Token de ejemplo",
+        "description": "Un secreto de prueba: el plugin solo muestra si está configurado.",
+        "writeOnly": true
+      }
+    }
+  }
 }

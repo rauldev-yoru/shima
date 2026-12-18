@@ -20,13 +20,15 @@ eframe = { version = "0.38", default-features = false, features = [
     "wayland",
 ] }
 
+shima-core = { path = "../shima-core" }
+shima-store = { path = "../shima-store" }
+serde_json.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
-    "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
-] }
+windows = { workspace = true, features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
+shima-store = { path = "../shima-store", features = ["test-util"] }
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }
 
 [build-dependencies]

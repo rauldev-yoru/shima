@@ -1,4 +1,4 @@
-//! Win32 helpers shared by the debug pipe and the plugins' stdin pipe: overlapped I/O with a
+//! Win32 helpers shared by the control pipe and the plugins' stdin pipe: overlapped I/O with a
 //! deadline, and a security descriptor that admits only the current user.
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, LocalFree};

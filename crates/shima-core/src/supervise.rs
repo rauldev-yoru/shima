@@ -32,7 +32,7 @@ pub struct Supervisor {
     /// Crashes since the last stable run; drives the backoff.
     consecutive: u32,
     started_ms: i64,
-    /// Restarts since the plugin was loaded (for the debug pipe).
+    /// Restarts since the plugin was loaded (for the control pipe).
     pub restarts: u32,
     pub last_backoff_ms: i64,
 }

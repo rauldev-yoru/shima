@@ -1,10 +1,14 @@
 //! Plugin manifest `shima-plugin.json` (root of the plugin folder): identity, entry point,
-//! activation, declared permissions, `open_uri` schemes and Job limits. Unknown fields are
-//! rejected, so a typo never silently drops a permission or a limit.
+//! activation, declared permissions, `open_uri` schemes, Job limits and the settings schema
+//! (whose `writeOnly` fields are the secrets the plugin may read). Unknown fields are rejected,
+//! so a typo never silently drops a permission or a limit.
 
 use crate::protocol::PROTOCOL_VERSION;
+use crate::settings::{Schema, SchemaDoc, device_name};
 use crate::validate::scheme_allowed;
 use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 pub const FILE_NAME: &str = "shima-plugin.json";
@@ -18,8 +22,9 @@ pub const MAX_COMMAND_LINE: usize = 32_767;
 const PROGRAM_RESERVE: usize = 260;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 const MAX_SCHEMES: usize = 16;
-/// Permissions a manifest may declare. F2b enforces `alerts`; the rest are stored for the consent
-/// screen (F2c) and the phases that add their methods.
+/// Permissions a manifest may declare. The host enforces `alerts`, `secrets` and `secrets.write`;
+/// the others are consented now and enforced by the phases that add their methods (`network` and
+/// `files.*` are declarative only: a native process can't be held to them).
 pub const PERMISSIONS: [&str; 10] =
     ["alerts", "secrets", "secrets.write", "notifications.read", "media", "openUrl", "clipboard.write", "network", "files.read", "files.write"];
 
@@ -54,11 +59,39 @@ pub enum Interpreter {
     Uv,
 }
 
+impl Interpreter {
+    /// The manifest's spelling. Part of the persisted consent hash: never derive it from `Debug`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Interpreter::Python => "python",
+            Interpreter::Node => "node",
+            Interpreter::Uv => "uv",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Program {
     /// `.exe` path relative to the plugin folder, `/` or `\` separated.
     Exe(String),
     Interpreter(Interpreter),
+}
+
+impl Program {
+    /// As the manifest writes it (the exe's relative path or the interpreter's name).
+    pub fn as_str(&self) -> &str {
+        match self {
+            Program::Exe(p) => p,
+            Program::Interpreter(i) => i.as_str(),
+        }
+    }
+}
+
+impl Entry {
+    /// The entry as one command line, unresolved (what the manifest asks to run).
+    pub fn display(&self) -> String {
+        command_line(self.program.as_str(), &self.args)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,16 +100,18 @@ pub struct Entry {
     pub args: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub version: String,
     pub entry: Entry,
     pub activation: Activation,
     pub permissions: Vec<String>,
     pub uri_schemes: Vec<String>,
     pub limits: Limits,
+    pub settings: Schema,
 }
 
 impl Manifest {
@@ -87,6 +122,30 @@ impl Manifest {
     /// The `open_uri` schemes views and alerts may use (`validate::Schemes`).
     pub fn schemes(&self) -> Vec<&str> {
         self.uri_schemes.iter().map(String::as_str).collect()
+    }
+
+    /// SHA-256 (hex) of what the user consents to: id, entry (program and args), permissions,
+    /// `uriSchemes`, limits and the secret keys. Name, description, version and the other
+    /// settings don't change what the plugin may do, so they don't ask for consent again. The
+    /// program's own bytes are not covered either: hashing them would ask for a new approval on
+    /// every build, so the consent dialog says that updating its files is not re-checked.
+    pub fn consent_hash(&self) -> String {
+        let sorted = |v: &[String]| {
+            let mut v = v.to_vec();
+            v.sort();
+            v
+        };
+        let l = self.limits;
+        let canonical = json!({
+            "id": self.id,
+            "program": self.entry.program.as_str().replace('\\', "/"),
+            "args": self.entry.args,
+            "permissions": sorted(&self.permissions),
+            "uriSchemes": sorted(&self.uri_schemes),
+            "limits": [l.memory_mb, l.cpu_percent, l.processes],
+            "secrets": sorted(&self.settings.secret_keys().map(String::from).collect::<Vec<_>>()),
+        });
+        Sha256::digest(canonical.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -119,6 +178,8 @@ struct Raw {
     uri_schemes: Vec<String>,
     #[serde(default)]
     limits: RawLimits,
+    #[serde(default)]
+    settings: Option<SchemaDoc>,
 }
 
 fn startup() -> Activation {
@@ -149,8 +210,27 @@ struct RawLimits {
     processes: Option<u32>,
 }
 
-/// `major.minor.patch` (a `-pre` / `+build` suffix is accepted and ignored).
+/// `^[a-z][a-z0-9.-]{0,63}$` and no Windows device name before the first `.`: plugin ids name
+/// folders, files and pipe arguments.
+pub fn id_ok(id: &str) -> bool {
+    id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+        && !id.split('.').next().is_some_and(device_name)
+}
+
+/// No control or bidirectional-override characters: the consent dialog shows the text as is, so
+/// a line break or a right-to-left override could fake rows in it.
+fn plain(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
+/// `major.minor.patch` with an optional `-pre` / `+build` suffix (ignored), at most 64 characters
+/// of `[0-9A-Za-z.+-]` (semver §9-10): the version is shown in the consent dialog.
 fn semver(s: &str) -> Option<(u64, u64, u64)> {
+    if s.len() > 64 || !s.chars().all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c)) {
+        return None;
+    }
     let core = s.split(['-', '+']).next()?;
     let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
     let v = (it.next()??, it.next()??, it.next()??);
@@ -209,17 +289,14 @@ pub fn parse(bytes: &[u8], host_version: &str) -> Result<Manifest, ManifestError
         return bad(format!("larger than {MAX_MANIFEST_BYTES} bytes"));
     }
     let r: Raw = serde_json::from_slice(bytes).map_err(|e| ManifestError(e.to_string()))?;
-    let id_ok = r.id.len() <= 64
-        && r.id.starts_with(|c: char| c.is_ascii_lowercase())
-        && r.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-');
-    if !id_ok {
+    if !id_ok(&r.id) {
         return bad(format!("id {:?} must match ^[a-z][a-z0-9.-]{{0,63}}$", r.id));
     }
-    if r.name.trim().is_empty() || r.name.chars().count() > 64 || r.description.as_ref().is_some_and(|d| d.chars().count() > MAX_DESCRIPTION_CHARS) {
-        return bad(format!("name must be 1-64 characters, not only spaces, and description at most {MAX_DESCRIPTION_CHARS}"));
+    if r.name.trim().is_empty() || r.name.chars().count() > 64 || !plain(&r.name) || r.description.as_ref().is_some_and(|d| d.chars().count() > MAX_DESCRIPTION_CHARS) {
+        return bad(format!("name must be 1-64 characters, not only spaces, without control or bidi characters, and description at most {MAX_DESCRIPTION_CHARS}"));
     }
     if semver(&r.version).is_none() {
-        return bad(format!("version {:?} is not major.minor.patch", r.version));
+        return bad(format!("version {:?} is not major.minor.patch (at most 64 characters of 0-9 A-Z a-z . + -)", r.version));
     }
     if r.shima_api == 0 || r.shima_api > PROTOCOL_VERSION {
         return bad(format!("shimaApi {} not supported (this host speaks {PROTOCOL_VERSION})", r.shima_api));
@@ -265,15 +342,23 @@ pub fn parse(bytes: &[u8], host_version: &str) -> Result<Manifest, ManifestError
     if !(16..=max.memory_mb).contains(&limits.memory_mb) || !(1..=max.cpu_percent).contains(&limits.cpu_percent) || !(1..=max.processes).contains(&limits.processes) {
         return bad(format!("limits over the caps (memoryMB 16-{}, cpuPercent 1-{}, processes 1-{})", max.memory_mb, max.cpu_percent, max.processes));
     }
+    let settings = r.settings.map(Schema::from_doc).transpose().map_err(ManifestError)?.unwrap_or_default();
+    let has = |p: &str| r.permissions.iter().any(|x| x == p);
+    // The consent screen lists secrets under the `secrets` permission: declaring one implies it.
+    if (settings.secret_keys().next().is_some() || has("secrets.write")) && !has("secrets") {
+        return bad("writeOnly settings (secrets) and secrets.write need the secrets permission".into());
+    }
     Ok(Manifest {
         id: r.id,
         name: r.name,
+        description: r.description,
         version: r.version,
         entry: Entry { program, args },
         activation: r.activation,
         permissions: r.permissions,
         uri_schemes: r.uri_schemes,
         limits,
+        settings,
     })
 }
 
@@ -288,6 +373,7 @@ mod tests {
         assert_eq!(hello.entry.program, Program::Exe("hello.exe".into()));
         assert!(hello.allows("alerts"));
         assert_eq!(hello.limits, Limits::DEFAULT);
+        assert_eq!(hello.settings.secret_keys().collect::<Vec<_>>(), ["token"]);
         let py = parse(include_bytes!("../../../examples/hello-py/shima-plugin.json"), "0.1.0").unwrap();
         assert_eq!(py.entry.program, Program::Interpreter(Interpreter::Python));
     }
@@ -303,7 +389,11 @@ mod tests {
             ("id", json!("a/b")),
             ("id", json!("Demo")),
             ("name", json!("  ")),
+            ("name", json!("Demo\nPermisos: ninguno")),
+            ("name", json!("Demo\u{202E}")),
             ("version", json!("1.0")),
+            ("version", json!(format!("1.0.0-{}", "a".repeat(60)))),
+            ("version", json!("1.0.0-beta Permisos")),
             ("shimaApi", json!(2)),
             ("minShimaVersion", json!("9.0.0")),
             ("entry", json!("../demo.exe")),
@@ -318,12 +408,60 @@ mod tests {
             ("uriSchemes", json!(["https"])),
             ("limits", json!({"memoryMB": 4096})),
             ("limits", json!({"cpuPercent": 0})),
+            ("settings", json!({"type": "object", "properties": {"token": {"type": "string", "writeOnly": true}}})),
+            ("permissions", json!(["secrets.write"])),
             ("unknownField", json!(true)),
         ] {
             let mut m = base.clone();
             m[field] = value.clone();
             assert!(parse(m.to_string().as_bytes(), "0.1.0").is_err(), "{field} = {value}");
         }
+    }
+
+    #[test]
+    fn the_consent_hash_moves_with_what_the_plugin_may_do_only() {
+        let base = json!({"id": "demo", "name": "Demo", "version": "1.0.0", "shimaApi": 1, "entry": "demo.exe", "permissions": ["alerts", "secrets"],
+            "settings": {"type": "object", "properties": {"token": {"type": "string", "writeOnly": true}, "greeting": {"type": "string"}}}});
+        let hash = |m: &serde_json::Value| parse(m.to_string().as_bytes(), "0.1.0").unwrap().consent_hash();
+        let h = hash(&base);
+        let mut same = base.clone();
+        same["version"] = json!("2.0.0");
+        same["name"] = json!("Demo 2");
+        same["permissions"] = json!(["secrets", "alerts"]);
+        same["settings"]["properties"]["greeting"]["title"] = json!("Saludo");
+        assert_eq!(hash(&same), h);
+        for (field, value) in [
+            ("entry", json!({"command": "demo.exe", "args": ["--x"]})),
+            ("permissions", json!(["alerts", "secrets", "clipboard.write"])),
+            ("uriSchemes", json!(["example"])),
+            ("limits", json!({"memoryMB": 512})),
+            ("settings", json!({"type": "object", "properties": {"apiKey": {"type": "string", "writeOnly": true}}})),
+        ] {
+            let mut m = base.clone();
+            m[field] = value;
+            assert_ne!(hash(&m), h, "{field}");
+        }
+    }
+
+    /// Every approval on disk depends on this value: a change in how the canonical JSON is built
+    /// (e.g. a dependency turning on serde_json's `preserve_order`) would send every plugin back
+    /// to "Cambió".
+    #[test]
+    fn the_consent_hash_of_hello_is_pinned() {
+        let hello = parse(include_bytes!("../../../examples/hello/shima-plugin.json"), "0.1.0").unwrap();
+        assert_eq!(hello.consent_hash(), "63835ec5283f3d0f46d2474762007870d8ce4fc4c74dfbe0189f718351888bda");
+    }
+
+    #[test]
+    fn ids_and_secret_keys_never_name_a_windows_device() {
+        for name in ["con", "PRN", "aux", "Nul", "com0", "COM9", "lpt1", "com¹", "LPT³"] {
+            assert!(device_name(name), "{name}");
+        }
+        for ok in ["console", "com10", "lpt", "nuls"] {
+            assert!(!device_name(ok), "{ok}");
+        }
+        assert!(!id_ok("nul") && !id_ok("com1.tools") && id_ok("console.tools"));
+        assert!(!crate::settings::key_ok("aux") && crate::settings::key_ok("auxToken"));
     }
 
     #[test]

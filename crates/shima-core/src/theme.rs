@@ -57,6 +57,15 @@ pub struct Theme {
     pub warn: Rgba,
     pub crit: Rgba,
     pub accent: Rgba,
+    /// Raised surfaces of the settings window (dialogs, popups) and its text inputs.
+    pub surface: Rgba,
+    pub field: Rgba,
+    /// Buttons and other controls: at rest, hovered, pressed.
+    pub control: Rgba,
+    pub control_hover: Rgba,
+    pub control_active: Rgba,
+    /// Behind a modal dialog: dark enough that the page under it can't be mistaken for part of it.
+    pub scrim: Rgba,
 }
 
 impl Theme {
@@ -72,6 +81,12 @@ impl Theme {
             warn: Rgba::hex(0xFFD60A),
             crit: Rgba::hex(0xFF6B61),
             accent: Rgba::hex(0x60CDFF),
+            surface: Rgba::hex(0x17171C),
+            field: Rgba::hex(0x1E1E24),
+            control: Rgba::hex(0x26262C),
+            control_hover: Rgba::hex(0x303036),
+            control_active: Rgba::hex(0x3A3A40),
+            scrim: Rgba::hex(0x000000).alpha(0.75),
         }
     }
 

@@ -1,6 +1,6 @@
 //! shima: native notch for Windows 11 — the resident island process.
 //!
-//! * [`model`]: portable island model (modes, shapes, spring, debug-pipe protocol, D3D driver
+//! * [`model`]: portable island model (modes, shapes, spring, control-pipe protocol, D3D driver
 //!   choice, command line), tested on Linux. Views, layout, alerts and the plugin protocol live
 //!   in `shima-core`.
 //! * [`host`]: the plugin host (processes, supervision, logs); a Job Object backend on Windows

@@ -1,7 +1,10 @@
-//! Plugin host: loads plugins from explicit folders, runs each in its own process through a
-//! [`Backend`] (Windows: Job Object per plugin; elsewhere: the `std::process` stand-in used by the
-//! tests), speaks protocol v1 through `shima_core::session`, applies `ui/update` / `alert/*`, and
-//! supervises (restart backoff, Failed after a crash loop, hang kill, ordered shutdown).
+//! Plugin host: discovers the installed plugins (`shima_store`), runs the ones the user approved
+//! (consent bound to the manifest's hash; `--plugin <dir>` loads a dev plugin without consent)
+//! each in its own process through a [`Backend`] (Windows: Job Object per plugin; elsewhere: the
+//! `std::process` stand-in used by the tests), speaks protocol v1 through `shima_core::session`,
+//! applies `ui/update` / `alert/*`, answers `secrets/*` for declared keys, hands settings over in
+//! `initialize` and `settings/changed`, and supervises (restart backoff, Failed after a crash
+//! loop, hang kill, ordered shutdown, reload when consent or settings change).
 //!
 //! Single-threaded by design: the UI thread owns the [`Host`]; per plugin two reader threads
 //! (stdout, stderr), on Windows one shared IOCP thread and one exit wait per process only push
@@ -18,17 +21,21 @@ pub mod spawn_win;
 
 use log::SharedLog;
 use serde_json::{Value, json};
-use shima_core::alerts::{AlertQueue, QueueConfig, Raise};
+use shima_core::alerts::{AlertQueue, Raise};
+use shima_core::consent::Consent;
 use shima_core::diff::ViewSlot;
 pub use shima_core::manifest::command_line;
-use shima_core::manifest::{self, Activation, Interpreter, Limits, MAX_COMMAND_LINE, Manifest, Program, command_line_units};
+use shima_core::manifest::{Activation, Limits, MAX_COMMAND_LINE, Manifest, command_line_units};
 use shima_core::protocol::{self as p, Code, Frame, Incoming, InitializeParams, RpcError};
-use shima_core::rate::UpdateLimiter;
+use shima_core::rate::{SECRET_WRITES_PER_MINUTE, TokenBucket, UpdateLimiter, secret_write_bucket};
 use shima_core::session::{Event as SessionEvent, Session, Timeouts};
+use shima_core::settings::{MAX_SECRET_BYTES, PluginSettings};
 use shima_core::supervise::{Next, Policy, Supervisor};
 use shima_core::validate::{self, Invalid, MAX_VIEW_BYTES};
 use shima_core::view::{AlertSpec, View};
-use std::ffi::OsStr;
+pub use shima_store::load_manifest;
+use shima_store::program::resolve_program;
+use shima_store::{Store, Zeroizing};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,6 +72,13 @@ pub struct Clock(Instant);
 impl Default for Clock {
     fn default() -> Self {
         Clock(Instant::now())
+    }
+}
+
+impl Now {
+    fn after(self, d: Duration) -> Now {
+        let ms = d.as_millis() as i64;
+        Now { mono: self.mono + ms, wall: self.wall + ms }
     }
 }
 
@@ -279,31 +293,8 @@ pub fn spawn_readers(
     })
 }
 
-/// First `<name>[.exe]` in the directories of `path` (names in order), never inside `skip`
-/// (compared without case or trailing separator).
-fn find_on_path(names: &[&str], path: &OsStr, skip: Option<&Path>) -> Option<PathBuf> {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
-    let skip = skip.map(norm);
-    names.iter().find_map(|n| {
-        std::env::split_paths(path).filter(|d| skip.as_ref() != Some(&norm(d))).map(|d| d.join(format!("{n}{}", std::env::consts::EXE_SUFFIX))).find(|f| f.is_file())
-    })
-}
-
-/// An interpreter from `PATH`. The stand-in also accepts `python3` for `python`.
-fn which(i: Interpreter) -> Option<PathBuf> {
-    let names: &[&str] = match i {
-        Interpreter::Python if cfg!(windows) => &["python"],
-        Interpreter::Python => &["python", "python3"],
-        Interpreter::Node => &["node"],
-        Interpreter::Uv => &["uv"],
-    };
-    // Its `python.exe` there is the Microsoft Store alias: it opens the Store, it runs no Python.
-    let store = std::env::var_os("LOCALAPPDATA").filter(|_| i == Interpreter::Python).map(|l| Path::new(&l).join("Microsoft").join("WindowsApps"));
-    find_on_path(names, &std::env::var_os("PATH")?, store.as_deref())
-}
-
-fn alerts_denied() -> RpcError {
-    RpcError::new(Code::PermissionDenied, "permission alerts not declared").with_data(json!({"permission": "alerts"}))
+fn denied(permission: &str) -> RpcError {
+    RpcError::new(Code::PermissionDenied, format!("permission {permission} not declared")).with_data(json!({"permission": permission}))
 }
 
 /// The answer to `alert/raise`, shared by the host and `--plugin-check` so both reply alike:
@@ -311,7 +302,7 @@ fn alerts_denied() -> RpcError {
 /// alert queue) decides between `{accepted}` and `-32003`.
 pub fn answer_alert(m: &Manifest, params: &Value, enqueue: impl FnOnce(AlertSpec) -> Raise) -> Result<Value, RpcError> {
     if !m.allows("alerts") {
-        return Err(alerts_denied());
+        return Err(denied("alerts"));
     }
     let bytes = serde_json::to_vec(params).unwrap_or_default();
     let spec = validate::parse_alert(&bytes, Some(&m.schemes())).map_err(|e| match e {
@@ -325,36 +316,56 @@ pub fn answer_alert(m: &Manifest, params: &Value, enqueue: impl FnOnce(AlertSpec
     }
 }
 
-/// The program to start for a manifest's entry. Off Windows, `x.exe` means the native `x`.
-/// An exe entry must resolve (junctions and symlinks followed) inside the plugin folder; the
-/// unresolved path is returned (no `\\?\` prefix for `CreateProcessW`). Interpreter args are not
-/// confined: `python -c ...` or an absolute script path is what the consent screen shows.
-pub fn resolve_program(m: &Manifest, dir: &Path) -> Result<PathBuf, String> {
-    match &m.entry.program {
-        Program::Interpreter(i) => which(*i).ok_or_else(|| format!("{i:?} not found on PATH").to_lowercase()),
-        Program::Exe(rel) => {
-            let rel = if cfg!(windows) { rel.as_str() } else { &rel[..rel.len() - 4] };
-            let exe = rel.split(['/', '\\']).fold(dir.to_path_buf(), |p, s| p.join(s));
-            if !exe.is_file() {
-                return Err(format!("{} not found", exe.display()));
-            }
-            let (root, real) = (dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?, exe.canonicalize().map_err(|e| format!("{}: {e}", exe.display()))?);
-            if !real.starts_with(&root) {
-                return Err(format!("{} resolves outside the plugin folder ({})", exe.display(), real.display()));
-            }
-            Ok(exe)
-        }
+/// Where `secrets/*` read and write: the DPAPI store on the host, a map in `--plugin-check`.
+pub trait SecretStore {
+    fn get(&self, key: &str) -> std::io::Result<Option<Zeroizing<String>>>;
+    fn set(&self, key: &str, value: Option<&str>) -> std::io::Result<()>;
+}
+
+impl SecretStore for shima_store::secrets::Secrets {
+    fn get(&self, key: &str) -> std::io::Result<Option<Zeroizing<String>>> {
+        shima_store::secrets::Secrets::get(self, key)
+    }
+
+    fn set(&self, key: &str, value: Option<&str>) -> std::io::Result<()> {
+        shima_store::secrets::Secrets::set(self, key, value)
     }
 }
 
-/// Load and validate `<dir>/shima-plugin.json`.
-pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
-    let bytes = std::fs::read(dir.join(manifest::FILE_NAME)).map_err(|e| format!("{}: {e}", dir.join(manifest::FILE_NAME).display()))?;
-    manifest::parse(&bytes, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())
+/// The answer to `secrets/get` `{key}` → `{value}` (`null` when unset) and `secrets/set`
+/// `{key, value}` → `{}` (`value: null` deletes), shared by the host and `--plugin-check`:
+/// permission `secrets` / `secrets.write` (`-32001` with `data.permission`), a key the manifest
+/// declares as a `writeOnly` setting (`-32001` with `data.key`), a value of at most 16 KiB
+/// (`-32004`), the store working (`-32005`).
+pub fn answer_secret(m: &Manifest, method: &str, params: &Value, store: &impl SecretStore) -> Result<Value, RpcError> {
+    let write = method == "secrets/set";
+    let permission = if write { "secrets.write" } else { "secrets" };
+    if !m.allows(permission) {
+        return Err(denied(permission));
+    }
+    let key = params.get("key").and_then(Value::as_str).ok_or_else(|| RpcError::new(Code::InvalidParams, "key missing"))?;
+    if !m.settings.secret_keys().any(|k| k == key) {
+        return Err(RpcError::new(Code::PermissionDenied, format!("secret {key:?} not declared in the manifest")).with_data(json!({"key": key})));
+    }
+    let unavailable = |e: std::io::Error| RpcError::new(Code::Unavailable, format!("secret store: {e}"));
+    if !write {
+        return store.get(key).map(|v| json!({"value": v.as_deref()})).map_err(unavailable);
+    }
+    let value = match params.get("value") {
+        Some(Value::String(v)) if v.len() > MAX_SECRET_BYTES => return Err(RpcError::new(Code::PayloadTooLarge, format!("secret over {MAX_SECRET_BYTES} bytes"))),
+        Some(Value::String(v)) => Some(v.as_str()),
+        None | Some(Value::Null) => None,
+        Some(_) => return Err(RpcError::new(Code::InvalidParams, "value must be a string or null")),
+    };
+    store.set(key, value).map(|()| json!({})).map_err(unavailable)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
+    /// Installed but not approved (or what it may do changed since): never runs.
+    Pending,
+    /// Approved, turned off by the user (or its folder is gone).
+    Disabled,
     /// Not running: `onDemand` before its first demand, or after a clean shutdown.
     Stopped,
     Starting,
@@ -362,17 +373,23 @@ pub enum State {
     /// Waiting out the backoff before the next start.
     Restarting,
     Stopping,
+    /// Approved, but a required setting or secret is missing or a stored value is invalid: it
+    /// starts as soon as shima-settings saves what it needs (no backoff, not a crash).
+    NeedsSettings,
     Failed,
 }
 
 impl State {
     fn as_str(self) -> &'static str {
         match self {
+            State::Pending => "Pending",
+            State::Disabled => "Disabled",
             State::Stopped => "Stopped",
             State::Starting => "Starting",
             State::Running => "Running",
             State::Restarting => "Restarting",
             State::Stopping => "Stopping",
+            State::NeedsSettings => "NeedsSettings",
             State::Failed => "Failed",
         }
     }
@@ -383,24 +400,57 @@ pub struct Options {
     pub timeouts: Timeouts,
     pub policy: Policy,
     pub budget: Budget,
-    pub log_dir: PathBuf,
+    /// Plugins, consent, settings, secrets and logs.
+    pub store: Store,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { timeouts: Timeouts::default(), policy: Policy::default(), budget: Budget::default(), log_dir: log::default_dir() }
+        Options { timeouts: Timeouts::default(), policy: Policy::default(), budget: Budget::default(), store: Store::from_env() }
+    }
+}
+
+/// How a plugin's consent stands; `Dev` = loaded with `--plugin`, which bypasses consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    Dev,
+    Installed(Consent),
+}
+
+impl Trust {
+    fn runs(self) -> bool {
+        matches!(self, Trust::Dev | Trust::Installed(Consent::Approved))
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Trust::Dev => "dev",
+            Trust::Installed(Consent::Pending) => "pending",
+            Trust::Installed(Consent::Changed) => "changed",
+            Trust::Installed(Consent::Disabled) => "disabled",
+            Trust::Installed(Consent::Approved) => "approved",
+        }
     }
 }
 
 struct Slot<C> {
     dir: PathBuf,
     manifest: Manifest,
+    trust: Trust,
+    /// Stored values and mutes (`settings.json`).
+    settings: PluginSettings,
+    /// The plugin declared `settingsHotReload` in its `initialize` answer.
+    hot_reload: bool,
+    /// What the slot becomes once the running process has stopped (reload or restart).
+    after_stop: Option<(Manifest, Trust)>,
     state: State,
     run: u32,
     child: Option<C>,
     session: Option<Session>,
     view: ViewSlot,
     limiter: UpdateLimiter<View>,
+    /// `secrets/set` per minute (each one is DPAPI + a file write on the UI thread).
+    secret_writes: TokenBucket,
     sup: Supervisor,
     restart_at: Option<i64>,
     /// Kill the Job at this instant (stdin already closed).
@@ -420,27 +470,56 @@ pub struct Host<B: Backend> {
 }
 
 impl<B: Backend> Host<B> {
+    /// The alert queue starts with the island's quiet hours.
     pub fn new(backend: B, sink: Sink, opts: Options) -> Self {
-        Host { backend, sink, opts, slots: Vec::new(), alerts: AlertQueue::new(QueueConfig::default()) }
+        let alerts = AlertQueue::new(opts.store.island_settings().queue_config());
+        Host { backend, sink, opts, slots: Vec::new(), alerts }
     }
 
-    /// Load the plugin in `dir`; `startup` plugins start now, `onDemand` ones on [`Self::demand`].
+    /// Dev path (`--plugin <dir>`): load the plugin in `dir` WITHOUT consent; `startup` plugins
+    /// start now, `onDemand` ones on [`Self::demand`].
     pub fn add(&mut self, dir: &Path, now: Now) -> Result<(), String> {
         let manifest = load_manifest(dir)?;
+        self.add_slot(dir, manifest, Trust::Dev, now)
+    }
+
+    /// Every installed plugin; only the approved ones start. Returns the unusable folders.
+    pub fn discover(&mut self, now: Now) -> Vec<String> {
+        let consent = self.opts.store.consent();
+        let mut errors = Vec::new();
+        for d in self.opts.store.discover() {
+            let added = d.manifest.and_then(|m| {
+                let trust = Trust::Installed(consent.decide(&m, d.folder.as_deref()));
+                self.add_slot(&d.dir, m, trust, now)
+            });
+            if let Err(e) = added {
+                errors.push(format!("{}: {e}", d.dir.display()));
+            }
+        }
+        errors
+    }
+
+    fn add_slot(&mut self, dir: &Path, manifest: Manifest, trust: Trust, now: Now) -> Result<(), String> {
         if self.slots.iter().any(|s| s.manifest.id == manifest.id) {
             return Err(format!("plugin id {:?} loaded twice", manifest.id));
         }
-        let log = log::RotatingLog::open(&self.opts.log_dir, &manifest.id);
+        let log = log::RotatingLog::open(&self.opts.store.logs_dir(), &manifest.id);
         let startup = manifest.activation == Activation::Startup;
+        let settings = self.opts.store.plugin_settings(&manifest.id);
         self.slots.push(Slot {
             dir: dir.to_path_buf(),
             manifest,
+            trust,
+            settings,
+            hot_reload: false,
+            after_stop: None,
             state: State::Stopped,
             run: 0,
             child: None,
             session: None,
             view: ViewSlot::default(),
             limiter: UpdateLimiter::new(now.mono),
+            secret_writes: secret_write_bucket(now.mono),
             sup: Supervisor::new(self.opts.policy),
             restart_at: None,
             kill_at: None,
@@ -448,16 +527,27 @@ impl<B: Backend> Host<B> {
             last_error: None,
             log,
         });
-        if startup {
-            self.start(self.slots.len() - 1, now);
-        }
+        self.settle(self.slots.len() - 1, now);
         Ok(())
+    }
+
+    /// A slot that is not running takes the state its trust gives it: Pending / Disabled, or
+    /// started (`startup`, or `onDemand` already demanded), or Stopped until demanded.
+    fn settle(&mut self, i: usize, now: Now) {
+        let s = &self.slots[i];
+        let state = match s.trust {
+            Trust::Installed(Consent::Pending | Consent::Changed) => State::Pending,
+            Trust::Installed(Consent::Disabled) => State::Disabled,
+            _ if s.demanded => return self.start(i, now),
+            _ => State::Stopped,
+        };
+        self.slots[i].state = state;
     }
 
     /// The user opened the island: start `onDemand` plugins that never ran.
     pub fn demand(&mut self, now: Now) {
         for i in 0..self.slots.len() {
-            if !self.slots[i].demanded {
+            if !self.slots[i].demanded && self.slots[i].trust.runs() {
                 self.slots[i].demanded = true;
                 self.start(i, now);
             }
@@ -465,18 +555,35 @@ impl<B: Backend> Host<B> {
     }
 
     fn start(&mut self, i: usize, now: Now) {
+        let store = self.opts.store.clone();
         let s = &mut self.slots[i];
         s.run += 1;
         s.restart_at = None;
+        s.hot_reload = false;
+        // Settings first: a plugin missing what it needs waits for them (the user fills them in
+        // shima-settings, which sends `settings-changed`).
+        let settings = match settings_for(s, &store, now) {
+            Ok(v) => v,
+            Err(why) => {
+                log::write(&s.log, "host", &format!("waiting for settings: {why}"));
+                (s.state, s.last_error) = (State::NeedsSettings, Some(why));
+                return;
+            }
+        };
         let program = match resolve_program(&s.manifest, &s.dir) {
             Ok(p) => p,
-            Err(e) => return self.fail(i, e),
+            Err(e) => return self.fail(i, e.to_string()),
         };
         let units = command_line_units(&program.to_string_lossy(), &s.manifest.entry.args);
         if units > MAX_COMMAND_LINE {
             return self.fail(i, format!("command line of {units} UTF-16 units with {} (Windows allows {MAX_COMMAND_LINE})", program.display()));
         }
         let spec = SpawnSpec { program: &program, args: &s.manifest.entry.args, dir: &s.dir, limits: s.manifest.limits, budget: self.opts.budget };
+        // Known secrets never reach the log: set before the stderr reader starts (in spawn).
+        for v in store.secrets(&s.manifest.id).values(s.manifest.settings.secret_keys()) {
+            log::add_secret(&s.log, &v);
+        }
+        let spawning = Instant::now();
         match self.backend.spawn(Key { slot: i, run: s.run }, &spec, &self.sink, &s.log) {
             Ok(child) => {
                 log::write(&s.log, "host", &format!("started pid {} ({})", child.pid(), program.display()));
@@ -484,14 +591,21 @@ impl<B: Backend> Host<B> {
             }
             Err(e) => return self.crashed(i, format!("spawn failed: {e}"), now, 0),
         }
-        let caps = if s.manifest.allows("alerts") { json!({"alerts": {}}) } else { json!({}) };
+        // The antivirus may hold a new exe inside CreateProcessW for seconds (measured ~13 s):
+        // the plugin's clocks, `initialize`'s timeout included, start once its process exists.
+        let now = now.after(spawning.elapsed());
+        let mut caps = serde_json::Map::new();
+        for c in ["alerts", "secrets"].into_iter().filter(|c| s.manifest.allows(c)) {
+            caps.insert(c.into(), json!({}));
+        }
         let params = InitializeParams {
             protocol_version: p::PROTOCOL_VERSION,
             host: p::Info { name: "shima".into(), version: env!("CARGO_PKG_VERSION").into() },
-            plugin: p::PluginRef { id: s.manifest.id.clone() },
-            capabilities: caps,
+            plugin: p::PluginRef { id: s.manifest.id.clone(), data_dir: store.plugin_data_dir(&s.manifest.id).ok().map(|d| d.display().to_string()) },
+            capabilities: Value::Object(caps),
             locale: LOCALE.into(),
             theme: THEME.into(),
+            settings,
         };
         let (session, events) = Session::start(&params, self.opts.timeouts, now.mono);
         s.session = Some(session);
@@ -518,7 +632,7 @@ impl<B: Backend> Host<B> {
     fn crashed(&mut self, i: usize, why: String, now: Now, wait_ms: u32) {
         // Whatever goes wrong while stopping ends in Stopped, never in a restart.
         if self.slots[i].state == State::Stopping {
-            return self.stopped(i, wait_ms);
+            return self.stopped(i, wait_ms, now);
         }
         let s = &mut self.slots[i];
         let code = s.child.take().and_then(|mut c| c.kill(wait_ms));
@@ -568,6 +682,7 @@ impl<B: Backend> Host<B> {
                 }
                 SessionEvent::Ready(r) => {
                     log::write(&s.log, "host", &format!("ready: {} {}", r.plugin_info.name, r.plugin_info.version));
+                    s.hot_reload = r.capabilities.get("settingsHotReload").and_then(Value::as_bool) == Some(true);
                     // Never back from Stopping: the slot only goes to Running from Starting.
                     if s.state == State::Starting {
                         s.state = State::Running;
@@ -621,12 +736,28 @@ impl<B: Backend> Host<B> {
                 }
                 Ok(Value::Null)
             }
-            "alert/raise" => answer_alert(&s.manifest, &params, |spec| self.alerts.raise(&id, 0, spec, &[], now.wall)),
-            "alert/clear" if !s.manifest.allows("alerts") => Err(alerts_denied()),
+            "alert/raise" => {
+                let mutes = s.settings.live_mutes(now.wall);
+                answer_alert(&s.manifest, &params, |spec| self.alerts.raise(&id, 0, spec, &mutes, now.wall))
+            }
+            "alert/clear" if !s.manifest.allows("alerts") => Err(denied("alerts")),
             "alert/clear" => {
                 let key = params.get("key").and_then(Value::as_str).ok_or_else(|| RpcError::new(Code::InvalidParams, "key missing"))?;
                 self.alerts.clear(&id, key);
                 Ok(Value::Null)
+            }
+            "secrets/get" | "secrets/set" => {
+                // Only writes the plugin may do spend the budget (answer_secret refuses the rest).
+                if method == "secrets/set" && s.manifest.allows("secrets.write") && !s.secret_writes.try_take(now.mono) {
+                    return Err(RpcError::new(Code::RateLimited, format!("more than {SECRET_WRITES_PER_MINUTE} secrets/set per minute")));
+                }
+                let r = answer_secret(&s.manifest, method, &params, &self.opts.store.secrets(&id))?;
+                // Whatever the plugin holds from now on is kept out of its log.
+                let value = if method == "secrets/get" { r.get("value") } else { params.get("value") };
+                if let Some(v) = value.and_then(Value::as_str) {
+                    log::add_secret(&s.log, v);
+                }
+                Ok(r)
             }
             // `log`: the session forwards only HOST_METHODS.
             _ => {
@@ -672,11 +803,14 @@ impl<B: Backend> Host<B> {
         self.apply(ev.key.slot, events, now);
     }
 
-    fn stopped(&mut self, i: usize, wait_ms: u32) {
+    fn stopped(&mut self, i: usize, wait_ms: u32, now: Now) {
         let s = &mut self.slots[i];
         let code = s.child.take().and_then(|mut c| c.kill(wait_ms));
         log::write(&s.log, "host", &format!("stopped (exit code {})", code.map_or("?".into(), |c| c.to_string())));
         (s.session, s.kill_at, s.restart_at, s.state) = (None, None, None, State::Stopped);
+        if let Some((m, trust)) = s.after_stop.take() {
+            self.replace(i, m, trust, now);
+        }
     }
 
     /// Timers: protocol timeouts and pings, held views, restarts, kills after the grace period.
@@ -684,7 +818,7 @@ impl<B: Backend> Host<B> {
         for i in 0..self.slots.len() {
             let s = &mut self.slots[i];
             if s.kill_at.is_some_and(|t| now.mono >= t) {
-                self.stopped(i, 0);
+                self.stopped(i, 0, now);
                 continue;
             }
             if s.restart_at.is_some_and(|t| now.mono >= t) {
@@ -708,17 +842,132 @@ impl<B: Backend> Host<B> {
     /// Begin stopping every plugin: `shutdown` request, then stdin closed, then the Job killed.
     pub fn shutdown(&mut self, now: Now) {
         for i in 0..self.slots.len() {
-            let s = &mut self.slots[i];
-            s.restart_at = None;
-            s.demanded = true;
-            if s.state == State::Restarting {
-                s.state = State::Stopped;
-            }
-            if let Some(events) = s.session.as_mut().map(|ses| ses.shutdown(now.mono)) {
+            self.slots[i].after_stop = None;
+            self.slots[i].demanded = true;
+            self.stop(i, now);
+        }
+    }
+
+    /// Begin stopping one plugin (see [`Self::shutdown`]); `false` when no process runs (a
+    /// pending restart is cancelled).
+    fn stop(&mut self, i: usize, now: Now) -> bool {
+        let s = &mut self.slots[i];
+        s.restart_at = None;
+        if s.state == State::Restarting {
+            s.state = State::Stopped;
+        }
+        match s.session.as_mut().map(|ses| ses.shutdown(now.mono)) {
+            Some(events) => {
                 s.state = State::Stopping;
                 self.apply(i, events, now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Become `m` with `trust` (stopped): new manifest, fresh supervision and settings.
+    fn replace(&mut self, i: usize, m: Manifest, trust: Trust, now: Now) {
+        let settings = self.opts.store.plugin_settings(&m.id);
+        let s = &mut self.slots[i];
+        (s.manifest, s.trust, s.settings, s.last_error) = (m, trust, settings, None);
+        s.sup = Supervisor::new(self.opts.policy);
+        if s.state != State::Stopping {
+            self.settle(i, now);
+        }
+    }
+
+    /// Stop the slot's process if one runs, then become `m` with `trust`. The new trust counts
+    /// at once: while the old process stops, nothing (a `settings-changed`, a demand) can start
+    /// the plugin under the consent it just lost.
+    fn replace_after_stop(&mut self, i: usize, m: Manifest, trust: Trust, now: Now) {
+        self.slots[i].trust = trust;
+        self.slots[i].after_stop = Some((m, trust));
+        if !self.stop(i, now) {
+            let (m, trust) = self.slots[i].after_stop.take().expect("set above");
+            self.slots[i].state = State::Stopped;
+            self.replace(i, m, trust, now);
+        }
+    }
+
+    /// `reload <id>` from shima-settings: the plugin's folder, consent or enabled state changed.
+    /// It is re-read and stopped, started or restarted to match; a Failed one gets a fresh try.
+    /// Dev plugins (`--plugin`) are not managed this way.
+    pub fn reload(&mut self, id: &str, now: Now) -> Result<(), String> {
+        let found = self.opts.store.find(id);
+        let i = self.slots.iter().position(|s| s.manifest.id == id);
+        match (i, found) {
+            (Some(i), _) if self.slots[i].trust == Trust::Dev => Err(format!("{id} is a dev plugin (--plugin)")),
+            (None, None) => Err(format!("{id} is not installed")),
+            (None, Some(d)) => {
+                let m = d.manifest?;
+                let trust = Trust::Installed(self.opts.store.consent().decide(&m, d.folder.as_deref()));
+                self.add_slot(&d.dir, m, trust, now)
+            }
+            (Some(i), found) => {
+                let (m, trust, why) = match found.map(|d| (d.manifest, d.folder)) {
+                    Some((Ok(m), folder)) => {
+                        let trust = Trust::Installed(self.opts.store.consent().decide(&m, folder.as_deref()));
+                        (m, trust, None)
+                    }
+                    Some((Err(e), _)) => (self.slots[i].manifest.clone(), Trust::Installed(Consent::Disabled), Some(e)),
+                    None => (self.slots[i].manifest.clone(), Trust::Installed(Consent::Disabled), Some("plugin folder removed".into())),
+                };
+                log::write(&self.slots[i].log, "host", &format!("reload: {}{}", trust.as_str(), why.as_deref().map(|w| format!(" ({w})")).unwrap_or_default()));
+                self.replace_after_stop(i, m, trust, now);
+                if why.is_some() {
+                    self.slots[i].last_error = why;
+                }
+                Ok(())
             }
         }
+    }
+
+    /// `settings-changed <id>` from shima-settings: settings, mutes or secrets changed. Matching
+    /// live alerts go, then a running plugin that declared `settingsHotReload` gets
+    /// `settings/changed`; any other is restarted (one waiting for its settings, or Failed, too).
+    pub fn settings_changed(&mut self, id: &str, now: Now) -> Result<(), String> {
+        let i = self.slots.iter().position(|s| s.manifest.id == id).ok_or_else(|| format!("{id} is not loaded"))?;
+        let store = self.opts.store.clone();
+        let s = &mut self.slots[i];
+        s.settings = store.plugin_settings(id);
+        for rule in s.settings.live_mutes(now.wall) {
+            self.alerts.mute(id, &rule, now.wall);
+        }
+        let s = &mut self.slots[i];
+        for v in store.secrets(id).values(s.manifest.settings.secret_keys()) {
+            log::add_secret(&s.log, &v);
+        }
+        // Stopping: a reload (or the island's shutdown) already decides what runs once the
+        // process is gone, and replace() reads these settings then. Restarting it from here
+        // would bring back a plugin that was just disabled or revoked.
+        if !s.trust.runs() || s.state == State::Stopping {
+            return Ok(());
+        }
+        if s.state == State::Running && s.hot_reload {
+            match settings_for(s, &store, now) {
+                Ok(settings) => {
+                    self.send(i, &p::notification("settings/changed", json!({"settings": settings})), now);
+                    return Ok(());
+                }
+                // Restarting it ends in NeedsSettings with the reason.
+                Err(e) => log::write(&s.log, "host", &e),
+            }
+        }
+        let (m, trust) = (s.manifest.clone(), s.trust);
+        self.replace_after_stop(i, m, trust, now);
+        Ok(())
+    }
+
+    /// `island-settings`: the island's own settings (quiet hours) changed.
+    pub fn island_settings(&mut self) {
+        self.alerts.config = self.opts.store.island_settings().queue_config();
+    }
+
+    /// The plugin's last applied view (control pipe `view <id>`, a debugging command).
+    pub fn view_json(&self, id: &str) -> Option<String> {
+        let s = self.slots.iter().find(|s| s.manifest.id == id)?;
+        s.view.view.as_ref().and_then(|v| serde_json::to_string(v).ok())
     }
 
     /// No plugin process left.
@@ -726,7 +975,7 @@ impl<B: Backend> Host<B> {
         self.slots.iter().all(|s| s.child.is_none())
     }
 
-    /// The debug pipe's `plugins` answer.
+    /// The control pipe's `plugins` answer.
     pub fn status_json(&self) -> String {
         let list: Vec<Value> = self
             .slots
@@ -737,18 +986,25 @@ impl<B: Backend> Host<B> {
                     "id": s.manifest.id,
                     "name": s.manifest.name,
                     "version": s.manifest.version,
+                    "consent": s.trust.as_str(),
                     "state": s.state.as_str(),
                     "pid": s.child.as_ref().map(|c| c.pid()),
                     "restarts": s.sup.restarts,
                     "last_backoff_ms": s.sup.last_backoff_ms,
                     "last_error": s.last_error,
                     "view_rev": s.view.view.as_ref().map(|v| v.rev),
+                    "hot_reload": s.hot_reload,
                     "alerts": alerts,
                 })
             })
             .collect();
         Value::Array(list).to_string()
     }
+}
+
+/// The settings the plugin gets, or (for its log and `last_error`) the fields still to fill in.
+fn settings_for<C>(s: &Slot<C>, store: &Store, now: Now) -> Result<Value, String> {
+    store.plugin_config(&s.manifest, &s.settings, now.wall).map_err(|errs| errs.iter().map(|(k, e)| format!("{k}: {e:?}")).collect::<Vec<_>>().join(", "))
 }
 
 #[cfg(all(test, not(windows)))]

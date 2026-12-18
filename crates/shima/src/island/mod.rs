@@ -7,7 +7,10 @@
 //! * Hover via WM_MOUSEMOVE + TrackMouseEvent(TME_LEAVE) on our own window only.
 //! * Idle renders nothing: the message loop blocks in GetMessage; a frame loop (paced by
 //!   DwmFlush) runs only while a spring animates. The clock redraws once per minute.
-//! * Hosts the plugins given with `--plugin`: their reader/Job threads fill the host's [`Inbox`]
+//! * Hosts the installed plugins the user approved (and `--plugin` folders with `SHIMA_DEV=1`);
+//!   shima-settings tells it what changed through the control pipe (`reload`,
+//!   `settings-changed`, `island-settings`).
+//!   The plugins' reader/Job threads fill the host's [`Inbox`]
 //!   and post ONE `WM_APP_PLUGIN` per batch; each message drains a bounded batch and a
 //!   low-priority timer continues a backlog, so input, paint and timers keep their turn. A
 //!   one-shot timer covers protocol deadlines, so idle plugins cost the island nothing. Views
@@ -20,9 +23,10 @@ pub mod selftest;
 
 use crate::host::spawn_win::WinBackend;
 use crate::host::{Clock, Host, Inbox, Options};
-use crate::model::{Command, D3dDriver, Island, IslandArgs, Mode, Snapshot, canvas_px, shape_rect_dips, window_origin};
+use crate::model::{Command, D3dDriver, Island, IslandArgs, Mode, Snapshot, ack_json, canvas_px, error_json, shape_rect_dips, window_origin};
 use render::{Fonts, GpuTarget, Scene};
 use shima_core::time;
+use shima_store::island::Notice;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -74,6 +78,8 @@ struct App {
     ticks: Clock,
     /// The pipe's `plugins` answer, refreshed after every plugin event or timer.
     plugins_json: Arc<Mutex<String>>,
+    /// Pipe commands waiting for the UI thread.
+    cmds: pipe::Inbox,
     quitting: bool,
 }
 
@@ -300,6 +306,32 @@ impl App {
         self.after_plugins();
     }
 
+    /// One pipe command on the UI thread; returns the pipe's answer.
+    fn command(&mut self, c: &Command) -> String {
+        let now = self.ticks.now();
+        let done = |r: std::result::Result<(), String>| r.map_or_else(|e| error_json(&e), |()| ack_json(c));
+        let reply = match c {
+            Command::Quit => {
+                self.quit();
+                return ack_json(c);
+            }
+            Command::View(id) => return self.host.view_json(id).unwrap_or_else(|| error_json("no view")),
+            Command::Notice(Notice::Reload(id)) => done(self.host.reload(id, now)),
+            Command::Notice(Notice::SettingsChanged(id)) => done(self.host.settings_changed(id, now)),
+            Command::Notice(Notice::IslandSettings) => {
+                self.host.island_settings();
+                ack_json(c)
+            }
+            _ => {
+                let anim = self.island.apply(c);
+                self.changed(anim);
+                return ack_json(c);
+            }
+        };
+        self.after_plugins();
+        reply
+    }
+
     fn arm_clock(&self, ms: u32) {
         unsafe {
             SetTimer(Some(self.hwnd), CLOCK_TIMER, ms, None);
@@ -375,18 +407,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         pipe::WM_APP_CMD => {
-            match Command::from_code(wp.0) {
-                Some(Command::Quit) => {
-                    with_app(|a| a.quit());
+            with_app(|a| {
+                let queued: Vec<_> = a.cmds.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+                for (c, reply) in queued {
+                    let _ = reply.send(a.command(&c));
                 }
-                Some(c) => {
-                    with_app(|a| {
-                        let anim = a.island.apply(c);
-                        a.changed(anim);
-                    });
-                }
-                None => {}
-            }
+            });
             LRESULT(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
@@ -420,11 +446,11 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    // Single instance + debug channel: the first pipe instance belongs to us.
+    // Single instance + control channel: the first pipe instance belongs to us.
     let pipe_handle = match pipe::create() {
         Ok(h) => h,
         Err(e) => {
-            log(&format!("debug pipe unavailable (another shima running?): {e}"));
+            log(&format!("control pipe unavailable (another shima running?): {e}"));
             return Err(e);
         }
     };
@@ -473,12 +499,17 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     }
     let mut host = Host::new(backend, sink, opts);
     let ticks = Clock::default();
+    for e in host.discover(ticks.now()) {
+        log(&format!("plugin {e}"));
+    }
     for dir in &args.plugins {
-        if let Err(e) = host.add(dir, ticks.now()) {
-            log(&format!("plugin {}: {e}", dir.display()));
+        match host.add(dir, ticks.now()) {
+            Ok(()) => log(&format!("dev plugin {} loaded WITHOUT consent (--plugin)", dir.display())),
+            Err(e) => log(&format!("plugin {}: {e}", dir.display())),
         }
     }
     let plugins_json = Arc::new(Mutex::new(host.status_json()));
+    let cmds = pipe::Inbox::default();
     let (clock, next) = now_clock();
     let app = App {
         hwnd,
@@ -507,6 +538,7 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         inbox,
         ticks,
         plugins_json: plugins_json.clone(),
+        cmds: cmds.clone(),
         quitting: false,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -524,8 +556,8 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     }
     let (ph, hw) = (pipe_handle.0 as isize, hwnd.0 as isize);
     std::thread::Builder::new()
-        .name("shima-debug-pipe".into())
-        .spawn(move || pipe::serve(ph, hw, snap, plugins_json))
+        .name("shima-control-pipe".into())
+        .spawn(move || pipe::serve(ph, hw, snap, plugins_json, cmds))
         .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
 
     message_loop();

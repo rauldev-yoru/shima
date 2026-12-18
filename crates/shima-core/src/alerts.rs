@@ -8,6 +8,7 @@
 use crate::rate::{TokenBucket, alert_bucket};
 use crate::time::parse_iso;
 use crate::view::{AlertSpec, Severity};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const MAX_LIVE_PER_PLUGIN: usize = 20;
@@ -57,10 +58,12 @@ pub enum MuteFor {
     Forever,
 }
 
-/// Entry of the `muted` list kept in each plugin's settings: exact key or `prefix*`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Entry of the `muted` list kept in each plugin's settings: exact key or `prefix*`, until a Unix
+/// ms instant or (`null`) for ever.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MuteRule {
     pub pattern: String,
+    #[serde(rename = "until")]
     pub until_ms: Option<i64>,
 }
 

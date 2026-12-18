@@ -27,6 +27,22 @@
         {
           "if": {"properties": {"method": {"enum": ["ping", "shutdown"]}}},
           "then": {"properties": {"params": {"type": "object", "maxProperties": 0}}}
+        },
+        {
+          "if": {"properties": {"method": {"const": "secrets/get"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}}}}
+        },
+        {
+          "if": {"properties": {"method": {"const": "secrets/set"}}},
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": ["key"],
+                "properties": {"key": {"type": "string"}, "value": {"type": ["string", "null"], "maxLength": 16384, "description": "at most 16 KiB (UTF-8 bytes); null deletes"}}
+              }
+            }
+          }
         }
       ]
     },
@@ -64,6 +80,10 @@
           }
         },
         {
+          "if": {"properties": {"method": {"const": "settings/changed"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["settings"], "properties": {"settings": {"$ref": "#/$defs/settings"}}}}}
+        },
+        {
           "if": {"properties": {"method": {"const": "$/cancel"}}},
           "then": {
             "properties": {
@@ -90,7 +110,7 @@
       "properties": {
         "code": {
           "type": "integer",
-          "description": "-32700 parse, -32600 invalid request, -32601 method not found, -32602 invalid params (version mismatch: data.supported), -32800 cancelled, -32001 permission denied, -32002 not initialized, -32003 rate limited, -32004 payload too large"
+          "description": "-32700 parse, -32600 invalid request, -32601 method not found, -32602 invalid params (version mismatch: data.supported), -32800 cancelled, -32001 permission denied, -32002 not initialized, -32003 rate limited, -32004 payload too large, -32005 unavailable"
         },
         "message": {"type": "string"},
         "data": {}
@@ -107,10 +127,25 @@
       "properties": {
         "protocolVersion": {"type": "integer"},
         "host": {"$ref": "#/$defs/info"},
-        "plugin": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
+        "plugin": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "dataDir": {"type": "string"}}},
         "capabilities": {"type": "object"},
         "locale": {"type": "string"},
-        "theme": {"enum": ["dark"]}
+        "theme": {"enum": ["dark"]},
+        "settings": {"$ref": "#/$defs/settings"}
+      }
+    },
+    "settings": {
+      "type": "object",
+      "description": "The plugin's effective non-secret settings plus the reserved `muted` list (never secrets)",
+      "properties": {
+        "muted": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["pattern", "until"],
+            "properties": {"pattern": {"type": "string", "pattern": "^[^/*]*\\*?$"}, "until": {"type": ["integer", "null"]}}
+          }
+        }
       }
     },
     "action": {

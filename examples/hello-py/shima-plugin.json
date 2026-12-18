@@ -1,7 +1,7 @@
 {
   "id": "hello-py",
   "name": "Hello (Python)",
-  "description": "Example plugin in plain Python (stdlib only, no SDK).",
+  "description": "Example plugin in plain Python (stdlib only, no SDK): a counter view, one alert, one setting and one secret.",
   "version": "0.1.0",
   "shimaApi": 1,
   "entry": {
@@ -12,6 +12,24 @@
   },
   "activation": "startup",
   "permissions": [
-    "alerts"
-  ]
+    "alerts",
+    "secrets"
+  ],
+  "settings": {
+    "type": "object",
+    "properties": {
+      "greeting": {
+        "type": "string",
+        "title": "Saludo",
+        "default": "Hola",
+        "minLength": 1,
+        "maxLength": 24
+      },
+      "token": {
+        "type": "string",
+        "title": "Token de ejemplo",
+        "writeOnly": true
+      }
+    }
+  }
 }

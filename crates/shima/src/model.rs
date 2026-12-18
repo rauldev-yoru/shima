@@ -1,4 +1,4 @@
-//! Portable island core: modes, shape targets, spring animation, debug-pipe protocol, command
+//! Portable island core: modes, shape targets, spring animation, control-pipe protocol, command
 //! line.
 //!
 //! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
@@ -214,7 +214,7 @@ impl Island {
         !self.morph.settled()
     }
 
-    pub fn apply(&mut self, c: Command) -> bool {
+    pub fn apply(&mut self, c: &Command) -> bool {
         match c {
             Command::Expand => {
                 self.hover_expanded = false;
@@ -228,7 +228,7 @@ impl Island {
                 self.hover_expanded = false;
                 self.set_mode(Mode::Alert)
             }
-            Command::State | Command::Quit | Command::Ping | Command::Plugins => false,
+            _ => false,
         }
     }
 
@@ -255,11 +255,13 @@ impl Island {
     }
 }
 
-// ---------------------------------------------------------------- debug pipe protocol
+// ---------------------------------------------------------------- control pipe protocol
 
-pub const PIPE_NAME: &str = r"\\.\pipe\shima-debug";
+use shima_store::island::Notice;
+pub use shima_store::island::PIPE_NAME;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One request line of the island's pipe: a fixed allowlist, anything else is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     State,
     Expand,
@@ -269,10 +271,20 @@ pub enum Command {
     Ping,
     /// Plugin states (answered by the pipe thread, like `state`).
     Plugins,
+    /// `view <id>`: the plugin's last applied view (debugging).
+    View(String),
+    /// From shima-settings: `reload <id>`, `settings-changed <id>`, `island-settings`.
+    Notice(Notice),
 }
 
 impl Command {
     pub fn parse(line: &str) -> Option<Self> {
+        if let Some(n) = Notice::parse(line) {
+            return Some(Self::Notice(n));
+        }
+        if let Some(id) = line.trim().strip_prefix("view ") {
+            return shima_core::manifest::id_ok(id).then(|| Self::View(id.to_owned()));
+        }
         match line.trim().to_ascii_lowercase().as_str() {
             "state" => Some(Self::State),
             "expand" => Some(Self::Expand),
@@ -284,12 +296,21 @@ impl Command {
             _ => None,
         }
     }
-    /// Stable code passed through `PostMessage` wParam.
-    pub fn code(self) -> usize {
-        self as usize
-    }
-    pub fn from_code(c: usize) -> Option<Self> {
-        [Self::State, Self::Expand, Self::Collapse, Self::Alert, Self::Quit, Self::Ping, Self::Plugins].get(c).copied()
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+            Self::Alert => "alert",
+            Self::Quit => "quit",
+            Self::Ping => "ping",
+            Self::Plugins => "plugins",
+            Self::View(_) => "view",
+            Self::Notice(Notice::Reload(_)) => shima_store::island::RELOAD,
+            Self::Notice(Notice::SettingsChanged(_)) => shima_store::island::SETTINGS_CHANGED,
+            Self::Notice(Notice::IslandSettings) => shima_store::island::ISLAND_SETTINGS,
+        }
     }
 }
 
@@ -341,8 +362,8 @@ impl Snapshot {
 }
 
 /// Reply for a non-`state` command.
-pub fn ack_json(c: Command) -> String {
-    format!("{{\"ok\":true,\"cmd\":\"{c:?}\"}}").to_ascii_lowercase()
+pub fn ack_json(c: &Command) -> String {
+    format!("{{\"ok\":true,\"cmd\":\"{}\"}}", c.name())
 }
 
 pub fn error_json(msg: &str) -> String {
@@ -378,7 +399,8 @@ impl D3dDriver {
 // ---------------------------------------------------------------- command line
 
 /// Island mode arguments: `[--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]`.
-/// Plugins load only from explicit folders until consent exists (F2c).
+/// Installed plugins are discovered and run with the user's consent; `--plugin <dir>` is a dev
+/// path that loads a folder WITHOUT consent, so it is refused unless `SHIMA_DEV=1`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IslandArgs {
     pub d3d: Option<String>,
@@ -388,13 +410,18 @@ pub struct IslandArgs {
 }
 
 impl IslandArgs {
-    pub fn parse(args: &[String]) -> Result<Self, String> {
+    /// `SHIMA_DEV=1` allows `--plugin`.
+    pub const DEV_ENV: &str = "SHIMA_DEV";
+
+    /// `dev`: [`Self::DEV_ENV`] is `1`.
+    pub fn parse(args: &[String], dev: bool) -> Result<Self, String> {
         let mut out = IslandArgs::default();
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
                 "--d3d" => out.d3d = Some(value()?),
+                "--plugin" if !dev => return Err(format!("--plugin loads a folder WITHOUT consent: development only, set {}=1", Self::DEV_ENV)),
                 "--plugin" => out.plugins.push(value()?.into()),
                 "--dev-ping-idle-ms" => out.ping_idle_ms = Some(value()?.parse().ok().filter(|&v: &i64| v > 0).ok_or("--dev-ping-idle-ms takes a positive number")?),
                 other => {
@@ -423,12 +450,14 @@ mod tests {
 
     #[test]
     fn island_args_take_repeated_plugins_and_reject_unknown_flags() {
-        let a = |v: &[&str]| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let a = |v: &[&str]| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true);
         let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000"]).unwrap();
         assert_eq!(got, IslandArgs { d3d: Some("hw".into()), plugins: vec!["a".into(), "b".into()], ping_idle_ms: Some(1000) });
         assert!(a(&["--plugin"]).is_err());
         assert!(a(&["--dev-ping-idle-ms", "0"]).is_err());
         assert!(a(&["--bogus"]).is_err());
+        let err = IslandArgs::parse(&["--plugin".into(), "a".into()], false).unwrap_err();
+        assert!(err.contains("SHIMA_DEV=1"), "a dev plugin skips consent: refused outside dev runs");
     }
 
     #[test]
@@ -486,12 +515,12 @@ mod tests {
         assert!(i.mouse_leave());
         assert_eq!(i.mode, Mode::Collapsed);
         // pipe expand is sticky
-        i.apply(Command::Expand);
+        i.apply(&Command::Expand);
         i.mouse_enter();
         assert!(!i.mouse_leave());
         assert_eq!(i.mode, Mode::Expanded);
         // alert is not replaced by hover
-        i.apply(Command::Alert);
+        i.apply(&Command::Alert);
         i.mouse_enter();
         assert_eq!(i.mode, Mode::Alert);
     }
@@ -523,14 +552,14 @@ mod tests {
     }
 
     #[test]
-    fn commands_round_trip() {
-        for c in ["state", "expand", "collapse", "alert", "quit", "ping", "plugins"] {
-            let cmd = Command::parse(c).unwrap();
-            assert_eq!(Command::from_code(cmd.code()), Some(cmd));
+    fn commands_are_an_allowlist() {
+        for c in ["state", "expand", "collapse", "alert", "quit", "ping", "plugins", "view hello", "reload hello", "settings-changed hello", "island-settings"] {
+            assert_eq!(Command::parse(c).map(|c| c.name()), c.split(' ').next(), "{c}");
         }
         assert_eq!(Command::parse(" EXPAND\r\n"), Some(Command::Expand));
+        assert_eq!(Command::parse("view ../x"), None);
         assert_eq!(Command::parse("rm -rf"), None);
-        assert_eq!(ack_json(Command::Expand), "{\"ok\":true,\"cmd\":\"expand\"}");
+        assert_eq!(ack_json(&Command::Expand), "{\"ok\":true,\"cmd\":\"expand\"}");
         assert_eq!(error_json("bad \"x\""), "{\"ok\":false,\"error\":\"bad x\"}");
     }
 

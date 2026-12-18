@@ -2,9 +2,10 @@
 
 Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR Apache-2.0.
 
-> **Status: early (F2b).** Not usable yet: the island runs, the component renderer is tested
-> offscreen and the plugin host runs plugins (protocol, Job Objects, supervision), but the island
-> does not paint plugin views yet and plugins load only from `--plugin` folders (no consent UI).
+> **Status: early (F2c).** Not usable yet: the island runs, the component renderer is tested
+> offscreen, the plugin host runs installed plugins the user approved in `shima-settings.exe`
+> (consent, settings, DPAPI secrets, mutes, quiet hours), but the island does not paint plugin
+> views yet.
 > Design and progress live outside this repo for now.
 
 ## Workspace
@@ -12,10 +13,11 @@ Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR 
 | Crate | What |
 |---|---|
 | `crates/shima-core` | Portable core, no Windows code: view schema `view/1` (13 components + 4 layout primitives), strict validation with caps, layout in DIPs behind a `TextMeasure` trait, diff by node id, rate limits, alert queue, pill arbitration, host-advanced time. Selftest fixtures (`fixtures/*.json`). All unit-tested on Linux. |
-| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, debug pipe, `--selftest`, `--identity-check`. Does not link egui. |
-| `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe; still the template app, kittest snapshots). |
-| `crates/shima-plugin` | Rust SDK for plugins: stdio loop of protocol v1 (handshake, ping, cancel, shutdown), typed views/alerts from `shima-core`, no async runtime. |
-| `examples/hello`, `examples/hello-py` | Example plugins: Rust on the SDK (`--crash-after` / `--hang-after` exercise supervision) and about 90 lines of stdlib Python without SDK (both take `--crash-after` / `--hang-after`; hello-py also `--flood` and `--spam`). |
+| `crates/shima-store` | On-disk state shared by both exes: data folders (`SHIMA_DATA_DIR` override), plugin discovery, consent / settings files, DPAPI secrets, the island pipe client. |
+| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host, pipe, `--selftest`, `--identity-check`. Does not link egui. |
+| `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe, Spanish, every widget with an accessible name): plugins with their state, consent dialog, settings form from the manifest schema, secrets, alert mutes, quiet hours. kittest tests + PNG snapshots. |
+| `crates/shima-plugin` | Rust SDK for plugins: stdio loop of protocol v1 (handshake, ping, cancel, shutdown, `settings/changed`), `secrets/get|set` helpers, typed views/alerts from `shima-core`, no async runtime. |
+| `examples/hello`, `examples/hello-py` | Example plugins with one setting (`greeting`, applied live) and one secret (`token`: the view only says whether it is set): Rust on the SDK and about 110 lines of stdlib Python without SDK (both take `--crash-after` / `--hang-after`; hello-py also `--flood` and `--spam`). |
 
 Plugins: spec in [`docs/plugin-protocol.md`](docs/plugin-protocol.md) (JSON-RPC 2.0 over stdio, one
 message per line), JSON Schemas in `schemas/`.
@@ -24,15 +26,22 @@ message per line), JSON Schemas in `schemas/`.
 
 | Command | What |
 |---|---|
-| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing) that hosts each `--plugin` folder as a supervised process: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § What the host does. |
+| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing) that hosts the installed plugins the user approved as supervised processes: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § Install and consent, § What the host does. `--plugin <dir>` loads a folder **without consent**: development only, refused unless `SHIMA_DEV=1`. |
 | `shima.exe --plugin-check <dir>` | Protocol conformance run of one plugin (handshake, view, alert, ping, cancel, unknown method, shutdown, version mismatch): `PASS/FAIL` lines + `RESULT`. Any OS. |
 | `shima.exe --selftest <dir>` | Offscreen PNGs via a WIC bitmap (no window): the F0 island states plus every `shima-core` fixture (one per component and per surface: pill with owner / `+N` / clock / minimal, expanded pages incl. stale and "plugin stopped", warn/crit banners) at 96 and 144 DPI. `selftest.json` records per case: painted pixels outside the shape, content outside its layout slots (unclipped second pass), texts that overflow the height the layout gave them, minimum text contrast (>= 4.5:1) and characters no installed UI font has. Exit 0 = PASS. |
 | `shima.exe --identity-check <out.json>` | Package identity, notification access and toast count (no notification text). |
 | `shima.exe --settings` | Starts `shima-settings.exe` from the same folder. |
+| `shima-settings.exe [--data-dir <dir>] [--open <id>]` | The settings window. Dev/test CLI with the same model calls: `--approve <id> [--hash <h>]` (approves only the manifest with that consent hash; default the current one), `--set <id> <key> <value>`, `--set-secret <id> <key>` (value from stdin); only on a test data folder (`--data-dir` or `SHIMA_DATA_DIR`), refused otherwise. |
 
-Debug pipe `\\.\pipe\shima-debug` (DACL: current user only, remote clients rejected, first
-instance = single-instance guard, 2 s I/O timeout per client). One line per connection: `plugins` → JSON array (`id`, `state` Starting/Running/Restarting/Stopping/Stopped/Failed,
-`pid`, `restarts`, `last_backoff_ms`, `last_error`, `view_rev`, `alerts`); `state` → JSON (`mode`,
+Control pipe `\\.\pipe\shima-control` (DACL: current user only, remote clients rejected, clients
+inside a plugin's Job answered `denied`, first
+instance = single-instance guard, 2 s I/O timeout per client; a fixed allowlist of commands). One
+line per connection: `plugins` → JSON array (`id`, `consent`, `state`
+Pending/Disabled/Starting/Running/Restarting/Stopping/Stopped/NeedsSettings/Failed, `pid`,
+`restarts`, `last_backoff_ms`, `last_error`, `view_rev`, `hot_reload`, `alerts`); `view <id>` →
+the plugin's last view (a debugging command: it shows no more than `plugins` already does to the
+user's own processes); from shima-settings `reload <id>` / `settings-changed <id>` / `island-settings` → ack
+after the island applied it; `state` → JSON (`mode`,
 `window_rect`, `shape_rect`, `dpi`, `frames_rendered_total`, `frames_since_idle`, `clock_frames`,
 `last_anim_ms`, `last_anim_frames`, `pid`, `renderer` = `d2d-dcomp-warp|hw`, …); `expand` / `collapse` /
 `alert` / `quit` / `ping` → ack.
@@ -62,7 +71,10 @@ crates/shima-core/src/diff.rs       snapshot store (rev) + dirty set by node id
 crates/shima-core/src/alerts.rs     dedupe, severity, ttl/sticky, cooldown, mutes, quiet hours, order, caps
 crates/shima-core/src/protocol.rs   protocol v1: NDJSON framing (256 KiB cap), JSON-RPC decode/encode, initialize types, error codes
 crates/shima-core/src/session.rs    host side of one connection: handshake, ping after silence, timeouts, cancel, shutdown (injected clock)
-crates/shima-core/src/manifest.rs   shima-plugin.json parse + validation (entry, interpreters, permissions, schemes, limits)
+crates/shima-core/src/manifest.rs   shima-plugin.json parse + validation (entry, interpreters, permissions, schemes, limits, settings) + consent hash
+crates/shima-core/src/consent.rs    consent records: pending / changed / disabled / approved
+crates/shima-core/src/settings.rs   settings schema subset + validator, settings.json (values + muted), island settings (quiet hours)
+crates/shima-store/src/{lib,program,secrets,island}.rs  data folders + discovery + files, program resolution, DPAPI secrets, pipe client
 crates/shima-core/src/supervise.rs  restart backoff 1 s -> 60 s, Failed after 5 crashes in 180 s
 crates/shima-core/src/{pill,rate,time,theme,icons,fixtures}.rs
 crates/shima-core/fixtures/        one JSON per component/surface + scenes/ shared by scene-cases.json
@@ -71,14 +83,16 @@ crates/shima/src/island/mod.rs      window, message/frame loop, hit region, DPI,
 crates/shima/src/island/render.rs   D3D11 (WARP default, hw on request) + D2D device context + composition swap chain; F0 draw()
 crates/shima/src/island/paint.rs    component painter (Direct2D/DirectWrite, Segoe Fluent Icons, WIC images) + DirectWrite TextMeasure
 crates/shima/src/island/selftest.rs --selftest (F0 states + fixture matrix, checks, PNG)
-crates/shima/src/island/pipe.rs     debug pipe
+crates/shima/src/island/pipe.rs     control pipe (allowlisted commands)
 crates/shima/src/host/mod.rs        plugin host: slots, session events -> views/alerts, supervision, shutdown, `plugins` JSON
 crates/shima/src/host/spawn_win.rs  CreateProcessW + STARTUPINFOEX (JOB_LIST, HANDLE_LIST), Job limits, one IOCP thread
 crates/shima/src/host/spawn_std.rs  std::process stand-in (Linux tests with real child processes)
-crates/shima/src/host/log.rs        rotating plugin log (1 MiB x 3)
+crates/shima/src/host/log.rs        rotating plugin log (1 MiB x 3, known secrets redacted)
 crates/shima/src/check.rs           --plugin-check conformance runner
 crates/shima-plugin/src/lib.rs      Rust SDK
+crates/shima-settings/src/{lib,model,strings,cli}.rs  settings window, its model (shared with the CLI), Spanish strings, CLI
 tools/pc_plugins.ps1                PC check of the host (run by ./dev.sh pc-plugins)
+tools/pc_consent.ps1                PC check of consent, settings and secrets (run by ./dev.sh pc-consent)
 tools/measure_island.ps1            PC measurement: idle and animation RAM/CPU, WARP (default) vs hardware
 tools/test_pc.py                    path guard tests of tools/pc.py (run by ./dev.sh test)
 ```
@@ -91,8 +105,9 @@ On the PC: `./dev.sh pc-selftest` (offscreen PNG matrix, fetched into `.pc-captu
 for ~30 s: asserts Running / Failed after backoff / hang killed / clean quit from the pipe's
 `plugins`) and `./dev.sh pc-measure [warp|hw|both]` (island RAM/CPU per D3D driver; default `warp`, started
 without flags to prove the default; the island is always closed afterwards, killed if `quit`
-fails). Every command ends with
-`RESULT PASS|FAIL`. `./dev.sh pc-show` launches the settings window (egui), not the island.
+fails), `./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
+in a throwaway `SHIMA_DATA_DIR`) and `./dev.sh pc-show-settings` (captures of the settings window,
+never focused, on a throwaway data folder). Every command ends with `RESULT PASS|FAIL`.
 
 Package identity (needed to read Windows notifications): `package/content/AppxManifest.xml` is
 packed on Linux by `tools/make-identity.py` (same zip layout as `makeappx`) and signed with
@@ -106,33 +121,29 @@ Generated on 2026-12-17 from the win-native-lab `gui-egui` template (`tools/new-
 
 ---
 
-A small 100 % Rust GUI (eframe/egui 0.38, wgpu renderer, AccessKit on) built for an agent that
-works on the Linux server and validates on Raul's Windows PC.
-
-The app has a counter (`-` / `+`), a `Name` field with a `Greet` button, a `Dark mode` checkbox,
-and a `System` panel. On Windows the panel shows the logical CPU count and monitor count from
-Win32 (`windows` crate). On Linux it shows a stand-in.
+A 100 % Rust GUI (eframe/egui 0.38, wgpu renderer, AccessKit on) built for an agent that
+works on the Linux server and validates on Raul's Windows PC: Shima's settings window.
 
 ```
-crates/shima-settings/src/lib.rs      AppState (all state + pure logic) and AppState::ui (whole UI), WnlApp (eframe::App)
-crates/shima-settings/src/sysinfo.rs  SystemInfo::query(): cfg(windows) Win32 / Linux stand-in; SystemInfo::fixed() for tests
-crates/shima-settings/src/main.rs     eframe::run_native (420x300 logical, same as the test harness), with_active(!no_activate())
+crates/shima-settings/src/lib.rs      SettingsApp (state + SettingsApp::ui, the whole UI; eframe::App), dark visuals from shima-core's tokens
+crates/shima-settings/src/model.rs    what the window does without egui (shared with the CLI): list, consent, settings, secrets, mutes, quiet hours; Env trait
+crates/shima-settings/src/strings.rs  every Spanish string and accessible name
+crates/shima-settings/src/cli.rs      command line (window flags + dev/test commands)
+crates/shima-settings/src/main.rs     eframe::run_native (760x560 logical, same as the test harness), with_active(!no_activate())
 crates/shima-settings/src/launch.rs   focus-safe start-up: no-activate when started with SW_SHOWNOACTIVATE or WNL_NO_ACTIVATE=1
-crates/shima-settings/tests/ui.rs     egui_kittest tests: find by accessible label, click/type, assert, PNG snapshots
-crates/shima-settings/tests/snapshots/ reviewed snapshots (*.diff.png / *.new.png / *.old.png are gitignored)
-tools/compare_capture.py   diff a Windows window capture against a kittest snapshot
+crates/shima-settings/tests/ui.rs     egui_kittest tests: find by accessible label, click/type, assert on disk + island notices, PNG snapshots
+crates/shima-settings/tests/snapshots/ reviewed snapshots: consent_dialog, settings_form_error, mute_rules, island_quiet_hours, orphans
 dev.sh            the agent loop (below)
-evidence/         captures / diffs / UIA tree that back REPORT.md
 ```
 
 ### Rules the code follows
 
 - Give every input widget an accessible name. kittest's accessibility check panics otherwise.
-  The same names become UIA `Name`s on Windows. `labels::*` holds the strings: tests use them, and
-  so do sosa `ui_snapshot` lookups. Text fields get their name through `.labelled_by(label.id)`.
-- Keep the system info injected. Tests use `SystemInfo::fixed()`, so snapshots don't depend on the
-  machine. `windows_parity` uses the reference test PC's real values (24 CPUs, 3 monitors) so its
-  snapshots can be compared pixel by pixel with the Windows capture.
+  The same names become UIA `Name`s on Windows. `strings` holds them: tests use them, and so do
+  sosa `ui_snapshot` lookups. Text fields get their name through `.labelled_by(label.id)`;
+  repeated buttons ("Quitar") get a unique one with `.accessible_name(...)`.
+- Keep the outside world injected (`model::Env`: clock, island, file manager). Tests use a fake,
+  so snapshots don't depend on the time or on a running island, and a temporary data folder.
 - `system_fonts` is off. The app always uses egui's embedded fonts, so Linux and Windows render
   the same glyphs.
 - The Windows dependency tree has no `cc`/C code (`cargo tree --target x86_64-pc-windows-msvc -i cc`
@@ -153,35 +164,14 @@ Toolchain: `export PATH=$HOME/.cargo/bin:$PATH`. Every `dev.sh` step prints one 
    `SNAPSHOT <path>` for each PNG; look at the changed ones before committing.
 3. **`./dev.sh clippy`** runs native clippy plus `cargo xwin clippy --target x86_64-pc-windows-msvc`.
    Only the second one sees `cfg(windows)` code.
-4. **`./dev.sh pc-show [snapshot]`** does the Windows check. It runs the release xwin build, then
-   one `pc.py relaunch` = **two enishi round trips**: a tar into `shima\.wnl-staging`, then one
-   PowerShell exec that stops the running copy (exact image path; the exe is locked while it
-   runs), moves the new exe in, launches it **without taking the foreground**, waits for the
-   window and returns a PrintWindow PNG (base64 on stdout). Optionally it then runs
-   `compare_capture.py` against `crates/shima-settings/tests/snapshots/<snapshot>.png`. Output:
-   ```
-   PASS pc-build shima.exe=… shima-settings.exe=13671424 0.78s
-   PASS pc-relaunch pid=<pid> hwnd=<hwnd> window_ms=1340 foreground=kept replaced=[<old pid>] push=13.7MB/0.17s exec=2.05s 2.28s
-   PASS pc-capture png=/…/.pc-captures/<ts>.png size=436x339 0.00s
-   COMPARE PASS size=420x300 differing=0 (0.00%) max_delta=1 diff=…
-   PASS pc-compare snapshot=parity_initial_dark 0.14s
-   CAPTURE /…/templates/shima/.pc-captures/<ts>.png
-   WINDOW pid=<pid> hwnd=<hwnd>
-   PASS pc-show 3.21s
-   RESULT PASS
-   ```
-   `./dev.sh pc-show parity_initial_dark` takes ~3.1–3.6 s from edit to a captured, compared
-   window (median 3.16 s, was 6.9 s). `foreground=TAKEN` (the app activated itself) turns into
-   `FAIL pc-focus`; `WNL_ACTIVATE=1 ./dev.sh pc-show` opts into a focused window.
-5. **Interact on Windows** (background mode, no mouse or keyboard) with the windows-sosa MCP tools.
-   Call them one at a time:
-   - `windows_ui_snapshot {window:{hwnd}}` shows the AccessKit tree as UIA, e.g.
-     `[Button] "+" {invoke}`, `[Edit] "Name" {value=""}` and `[CheckBox] "Dark mode" {toggle=on}`.
-   - `windows_ui_action invoke` (`+`, `-`, `Greet`), `set_value` (`Name`) and `toggle` (`Dark mode`)
-     work without taking the foreground. Then take a new snapshot to read `Count: N` /
-     `Hello, X!`.
-   - `windows_capture_window` → `vision_analyze`. Or run `compare_capture.py <capture>
-     crates/shima-settings/tests/snapshots/parity_light.png` after replaying the parity steps.
+4. **`./dev.sh pc-show-settings`** does the Windows check: xwin release build, push the exe and a
+   throwaway data folder (hello + hello-py installed), launch it **without taking the foreground**
+   on hello's consent dialog, PrintWindow PNG, approve through the CLI, launch again on hello's
+   settings, PNG, stop, remove the folder. `foreground=TAKEN` turns into `FAIL pc-focus`.
+5. **Interact on Windows** (background mode, no mouse or keyboard) with the windows-sosa MCP tools:
+   `windows_ui_snapshot {window:{hwnd}}` shows the AccessKit tree as UIA (`[Button] "Aprobar"`,
+   `[Edit] "Saludo"`, …); `windows_ui_action invoke` / `set_value` / `toggle` work without taking
+   the foreground.
 6. **Close:** `./dev.sh pc-stop` (exact image path), or `windows_ui_action close_window` on `e1`.
 
 ### Focus-safe launches
@@ -214,9 +204,3 @@ environment or in an untracked `.pc.env` at the repo root (`KEY=value` lines, e.
 | `pc.py fetch <subdir\path> --out <dir> [--remove]` | `tar.exe` on the PC streams a file or folder under `PC_ROOT` back (1 raw exec); `--remove` deletes it on the PC afterwards. |
 | `pc.py capture <pid> \| --hwnd N --out x.png` | `PrintWindow(PW_RENDERFULLCONTENT)` on the PC; the PNG is returned as base64 and written locally. |
 | `pc.py ps` | Lists processes whose image lives under `PC_ROOT`. |
-
-### Windows frame geometry (for compare_capture.py)
-
-At 96 DPI on Windows 11, the window rect is 436×339 for a 420×300 client area: 8 px invisible
-border left, right and bottom, plus 31 px for the title bar. Other DPI scales need snapshots
-rendered at the matching `pixels_per_point` and different offsets (`--left/--top`).

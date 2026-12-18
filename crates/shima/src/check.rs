@@ -1,17 +1,23 @@
 //! `shima --plugin-check <dir>`: conformance run of one plugin against protocol v1, on any OS.
-//! A scripted fake host (plain `std::process`, no Job) drives the plugin through the handshake,
-//! waits for a valid `ui/update` (and `alert/raise` when it declares `alerts`), checks ping,
-//! cancel, `MethodNotFound`, a clean shutdown and the version-mismatch answer. One
+//! A scripted fake host (plain `std::process`, no Job) drives the plugin through the handshake
+//! (with the schema's default settings), waits for a valid `ui/update` (and `alert/raise` when it
+//! declares `alerts`), answers `secrets/*` like the host (from an empty in-memory store), sends
+//! `settings/changed` when the plugin declares `settingsHotReload`, checks ping, cancel,
+//! `MethodNotFound`, a clean shutdown and the version-mismatch answer. One
 //! `PASS|FAIL|SKIP <check> <detail>` line per check, then `RESULT PASS|FAIL`. Writes to the
 //! plugin go through a writer thread and every wait is cut at one global deadline, after which
 //! the plugin is killed: a plugin that stops reading or answering can't hang the run.
 
-use crate::host::{answer_alert, load_manifest, resolve_program};
+use crate::host::{SecretStore, answer_alert, answer_secret, load_manifest};
 use serde_json::{Value, json};
 use shima_core::alerts::Raise;
 use shima_core::manifest::Manifest;
 use shima_core::protocol::{self as p, Code, Frame, Incoming, Msg, RpcError};
 use shima_core::validate;
+use shima_store::Zeroizing;
+use shima_store::program::resolve_program;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -24,6 +30,24 @@ const DEADLINE: Duration = Duration::from_secs(60);
 /// Lines waiting for the writer thread.
 const STDIN_QUEUE: usize = 256;
 
+/// Secrets kept in memory: the conformance run (and the host's tests) never touch DPAPI.
+#[derive(Default)]
+pub struct MemorySecrets(RefCell<HashMap<String, String>>);
+
+impl SecretStore for MemorySecrets {
+    fn get(&self, key: &str) -> std::io::Result<Option<Zeroizing<String>>> {
+        Ok(self.0.borrow().get(key).cloned().map(Zeroizing::new))
+    }
+
+    fn set(&self, key: &str, value: Option<&str>) -> std::io::Result<()> {
+        match value {
+            Some(v) => self.0.borrow_mut().insert(key.into(), v.into()),
+            None => self.0.borrow_mut().remove(key),
+        };
+        Ok(())
+    }
+}
+
 /// One plugin process seen from the fake host.
 struct Conn {
     child: Child,
@@ -35,13 +59,15 @@ struct Conn {
     responses: Vec<(Value, Result<Value, RpcError>)>,
     views: Vec<Result<u64, String>>,
     alerts: Vec<Result<(), String>>,
+    secrets: Vec<Result<String, String>>,
+    store: MemorySecrets,
     bad_lines: Vec<String>,
     eof: bool,
 }
 
 impl Conn {
     fn spawn(m: &Manifest, dir: &Path, deadline: Instant) -> Result<Conn, String> {
-        let program = resolve_program(m, dir)?;
+        let program = resolve_program(m, dir).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&program);
         cmd.args(&m.entry.args).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // shima.exe has no console: without this a console plugin would open a window.
@@ -72,6 +98,8 @@ impl Conn {
             responses: Vec::new(),
             views: Vec::new(),
             alerts: Vec::new(),
+            secrets: Vec::new(),
+            store: MemorySecrets::default(),
             bad_lines: Vec::new(),
             eof: false,
         })
@@ -105,6 +133,12 @@ impl Conn {
                     "alert/raise" => {
                         let answer = answer_alert(&self.manifest, &params, |_| Raise::Queued);
                         self.alerts.push(answer.as_ref().map(|_| ()).map_err(|e| format!("{} {}", e.code, e.message)));
+                        answer
+                    }
+                    "secrets/get" | "secrets/set" => {
+                        let answer = answer_secret(&self.manifest, &method, &params, &self.store);
+                        let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
+                        self.secrets.push(answer.as_ref().map(|_| format!("{method} key={key}")).map_err(|e| format!("{method}: {} {}", e.code, e.message)));
                         answer
                     }
                     other => Err(RpcError::new(Code::MethodNotFound, format!("method not found: {other}"))),
@@ -151,9 +185,15 @@ impl Drop for Conn {
     }
 }
 
-fn initialize(version: u32, id: &str) -> Value {
+/// The schema's defaults, like a fresh install (none when a required setting has no default).
+fn default_settings(m: &Manifest) -> Value {
+    shima_core::settings::PluginSettings::default().for_plugin(&m.settings, 0).unwrap_or_else(|_| json!({}))
+}
+
+fn initialize(version: u32, m: &Manifest) -> Value {
     json!({"protocolVersion": version, "host": {"name": "shima-plugin-check", "version": env!("CARGO_PKG_VERSION")},
-        "plugin": {"id": id}, "capabilities": {"alerts": {}}, "locale": crate::host::LOCALE, "theme": crate::host::THEME})
+        "plugin": {"id": m.id}, "capabilities": {"alerts": {}, "secrets": {}}, "locale": crate::host::LOCALE, "theme": crate::host::THEME,
+        "settings": default_settings(m)})
 }
 
 struct Report {
@@ -203,7 +243,8 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
     r.line(Some(true), "spawn", format!("pid={}", c.child.id()));
 
     let t = Instant::now();
-    let init = c.call(1, "initialize", initialize(p::PROTOCOL_VERSION, &m.id), Duration::from_millis(p::INITIALIZE_TIMEOUT_MS as u64));
+    let init = c.call(1, "initialize", initialize(p::PROTOCOL_VERSION, m), Duration::from_millis(p::INITIALIZE_TIMEOUT_MS as u64));
+    let hot_reload = init.as_ref().and_then(|a| a.as_ref().ok()).and_then(|v| v.pointer("/capabilities/settingsHotReload")).and_then(Value::as_bool) == Some(true);
     let version = init.as_ref().and_then(|a| a.as_ref().ok()).and_then(|v| v.get("protocolVersion")).and_then(Value::as_u64);
     r.line(Some(version == Some(1)), "handshake", format!("protocolVersion={version:?} {} ms", t.elapsed().as_millis()));
     if version != Some(1) {
@@ -223,6 +264,21 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
         (true, Some(Ok(()))) => r.line(Some(true), "alert", "alert/raise valid"),
         (true, Some(Err(e))) => r.line(Some(false), "alert", e),
         (true, None) => r.line(Some(false), "alert", "no alert/raise within 10 s"),
+    }
+
+    // Plugins that read a secret at start have asked by now; the fake store is empty.
+    match (m.allows("secrets"), c.secrets.iter().find(|s| s.is_err()), c.secrets.first()) {
+        (false, ..) => r.line(None, "secrets", "no secrets permission"),
+        (true, Some(Err(e)), _) => r.line(Some(false), "secrets", e),
+        (true, None, Some(Ok(first))) => r.line(Some(true), "secrets", format!("{first} answered ({} calls)", c.secrets.len())),
+        (true, ..) => r.line(None, "secrets", "no secrets/* call within 10 s"),
+    }
+    if hot_reload {
+        c.send(&p::notification("settings/changed", json!({"settings": default_settings(m)})));
+        let alive = c.call(6, "ping", json!({}), Duration::from_millis(p::PING_TIMEOUT_MS as u64)).is_some_and(|a| a.is_ok());
+        r.line(Some(alive), "settings-changed", format!("plugin answers after settings/changed: {alive}"));
+    } else {
+        r.line(None, "settings-changed", "no settingsHotReload capability (the host restarts it on changes)");
     }
 
     let t = Instant::now();
@@ -261,7 +317,7 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
         Ok(c) => c,
         Err(e) => return r.line(Some(false), "version-mismatch", e),
     };
-    let a = c.call(1, "initialize", initialize(99, &m.id), Duration::from_millis(p::INITIALIZE_TIMEOUT_MS as u64));
+    let a = c.call(1, "initialize", initialize(99, m), Duration::from_millis(p::INITIALIZE_TIMEOUT_MS as u64));
     let e = a.and_then(Result::err);
     let ok = e.as_ref().is_some_and(|e| e.is(Code::InvalidParams) && e.data.as_ref().is_some_and(|d| d["supported"] == json!([1])));
     let detail = e.map_or("no error answer".into(), |e| format!("code={} data={}", e.code, e.data.unwrap_or_default()));

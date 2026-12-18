@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// Plugin -> host methods the session hands to its owner. Every other method gets
 /// `MethodNotFound` (later phases add theirs here).
-pub const HOST_METHODS: [&str; 4] = ["ui/update", "alert/raise", "alert/clear", "log"];
+pub const HOST_METHODS: [&str; 6] = ["ui/update", "alert/raise", "alert/clear", "secrets/get", "secrets/set", "log"];
 /// Consecutive unanswered pings before the plugin counts as hung.
 pub const PING_FAILURES: u32 = 3;
 /// Oversized lines tolerated before the plugin is restarted.
@@ -260,10 +260,11 @@ mod tests {
         InitializeParams {
             protocol_version: 1,
             host: Info { name: "shima".into(), version: "0.1.0".into() },
-            plugin: p::PluginRef { id: "demo".into() },
+            plugin: p::PluginRef { id: "demo".into(), data_dir: None },
             capabilities: json!({}),
             locale: "es-PE".into(),
             theme: "dark".into(),
+            settings: json!({}),
         }
     }
 
@@ -328,7 +329,7 @@ mod tests {
     #[test]
     fn unknown_methods_malformed_lines_and_oversize() {
         let mut s = ready();
-        let ev = s.on_line(br#"{"jsonrpc":"2.0","id":4,"method":"secrets/get","params":{}}"#, 20);
+        let ev = s.on_line(br#"{"jsonrpc":"2.0","id":4,"method":"clipboard/writeText","params":{}}"#, 20);
         assert_eq!(sent(&ev)[0]["error"]["code"], Code::MethodNotFound as i64);
         let ev = s.on_line(b"hello from print()", 21);
         assert_eq!(sent(&ev)[0]["error"]["code"], Code::Parse as i64);

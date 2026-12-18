@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 shima-core = { path = "../shima-core", features = ["fixtures"] }
+shima-store = { path = "../shima-store" }
 serde_json.workspace = true
 
 # The std::process stand-in backend: non-blocking plugin stdin (fcntl/poll).
@@ -65,6 +66,9 @@ windows-numerics = "0.3"
 # Async WinRT types (IAsyncOperation, AsyncStatus) live here since windows 0.61; same version
 # as the one windows 0.62 depends on.
 windows-future = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+shima-store = { path = "../shima-store", features = ["test-util"] }
 
 [build-dependencies]
 winresource.workspace = true

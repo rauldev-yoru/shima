@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# dev.sh — agent dev loop for the shima workspace (shima-core, shima, shima-settings, shima-plugin, examples/hello).
+# dev.sh — agent dev loop for the shima workspace (shima-core, shima-store, shima, shima-settings, shima-plugin, examples/hello).
 #
-#   ./dev.sh test               cargo test --workspace (core + island model + settings kittest)
+#   ./dev.sh test               cargo test --workspace (core + store + host + settings kittest)
 #                               + tools/test_pc.py (pc.py path guard)
 #   ./dev.sh snap-update        re-record failing settings snapshots (UPDATE_SNAPSHOTS=1)
-#   ./dev.sh clippy             clippy native + cargo xwin clippy (msvc), whole workspace
+#   ./dev.sh clippy             fmt-check, then clippy native + cargo xwin clippy (msvc), whole workspace
+#   ./dev.sh fmt-check          cargo fmt --all --check (rustfmt.toml)
 #   ./dev.sh build-win          xwin release build of shima.exe + shima-settings.exe + the hello
 #                               example plugin (sizes)
 #   ./dev.sh plugin-check       debug build of shima + hello, then `shima --plugin-check` (protocol
@@ -18,12 +19,6 @@
 #                               -> run it on the PC (shows the island for ~1.5 min per driver,
 #                               never takes the focus; default warp = the island's default
 #                               driver, started without flags) -> MEASURE {json} per driver + table
-#   ./dev.sh pc-show [SNAP]     build-win -> pc.py relaunch of shima-settings.exe (egui; push,
-#                               stop old, swap, launch without taking the foreground, PrintWindow
-#                               PNG; 2 enishi round trips) -> optionally pixel-compare the client
-#                               area with crates/shima-settings/tests/snapshots/SNAP.png.
-#                               WNL_ACTIVATE=1 lets the window take focus. The island has no
-#                               titled window to capture: check it with pc-selftest / pc-measure.
 #   ./dev.sh pc-plugins         build-win -> pc-stop -> push shima.exe, tools/pc_plugins.ps1 and 6
 #                               plugin folders (hello, hello-crashy = --crash-after 0, hello-hang =
 #                               --hang-after 0, hello-py, hello-flood = hello-py --flood, hello-spam
@@ -34,8 +29,35 @@
 #                               flood killed as hung on a stdin write timeout, spam throttled and
 #                               restarted as Flooding, the pipe answering all along (< 1 s) and the
 #                               island's private memory under 48 MB, hello-py Running, Windows
-#                               --plugin-check PASS, quit leaves no plugin process. If the PC exec
+#                               --plugin-check PASS, quit leaves no plugin process (the script sets
+#                               SHIMA_DEV=1: --plugin is refused without it). If the PC exec
 #                               times out, the orphaned script and the island are stopped
+#   ./dev.sh pc-consent         build-win -> pc-stop -> push both exes, tools/pc_consent.ps1, the
+#                               hello plugin (its `token` secret made required) and hello-probe
+#                               (hello-py --probe-control-pipe) -> on the PC, in a throwaway
+#                               SHIMA_DATA_DIR: hello approved, deleted and installed again stays
+#                               Pending (the stale record is kept, never applied); hello-probe,
+#                               inside its Job, is answered `denied` on the control pipe (quit,
+#                               settings-changed) and the island lives on; hello never runs while
+#                               Pending; `shima-settings --approve` without a data folder and
+#                               `shima.exe --plugin` without SHIMA_DEV=1 are refused; approved
+#                               (shima-settings --approve) it waits in NeedsSettings ("Falta
+#                               configurar", no process, no restarts); the secret (stdin) starts it
+#                               and reaches it via secrets/get (view says "si", the value is in no
+#                               view, log or blob); a setting reaches it live (settings/changed,
+#                               same pid); a manifest permission change puts it back to Pending,
+#                               approving the hash shown before is refused (--hash), until approved
+#                               again; quit leaves nothing (island visible < 1 min, never takes the
+#                               focus). If the PC exec times out, the script, the island and the
+#                               data are removed
+#   ./dev.sh pc-show-settings   build-win -> push shima-settings.exe + a throwaway data dir with
+#                               hello (with hello.exe, so the dialog shows its resolved path),
+#                               hello-py and the records of a removed plugin -> launch it without
+#                               focus on hello's consent dialog, PrintWindow PNG -> approve (CLI)
+#                               -> launch on hello's settings (list of "Registros sin plugin" on
+#                               the left) -> PNG -> stop, remove the data dir (~3 s on screen per
+#                               capture). Always on that throwaway folder (--data-dir), never on
+#                               the user's real data. PNGs in .pc-captures/
 #   ./dev.sh pc-stop            close shima.exe and shima-settings.exe on the PC (exact image paths)
 #
 # Every step prints one parseable line: `PASS|FAIL <step> <key=value>... <secs>s`; every
@@ -104,8 +126,19 @@ cmd_snap_update() {
   for f in $SNAP_DIR/*.png; do echo "SNAPSHOT $(pwd)/$f"; done
 }
 
+cmd_fmt_check() { # rustfmt.toml is only enforced here (the repo has no CI)
+  local t0; t0=$(now)
+  if cargo fmt --all --check >"$LOG_DIR/fmt-check.log" 2>&1; then
+    line PASS fmt-check "" "$t0"
+  else
+    grep '^Diff in' "$LOG_DIR/fmt-check.log" | head -20
+    line FAIL fmt-check "files=$(grep -c '^Diff in' "$LOG_DIR/fmt-check.log") log=$LOG_DIR/fmt-check.log (cargo fmt --all fixes it)" "$t0"; return 1
+  fi
+}
+
 cmd_clippy() {
   local t0 rc=0
+  cmd_fmt_check || rc=1
   t0=$(now)
   if cargo clippy --workspace --all-targets --color never -- -D warnings >"$LOG_DIR/clippy-linux.log" 2>&1; then
     line PASS clippy-linux "" "$t0"
@@ -331,62 +364,115 @@ cmd_pc_plugins() {
   return $rc
 }
 
-cmd_pc_show() {
-  local snap=${1:-}
+cmd_pc_consent() {
   local T0 t0 out rc=0; T0=$(now)
-
   build_win pc-build || return 1
-
-  # ONE relaunch = 2 enishi round trips: tar into shima\.wnl-staging, then one PowerShell exec
-  # that stops the running settings window (exact image path; the exe is locked while it runs),
-  # swaps the new exe in, launches it without activation (SW_SHOWNOACTIVATE ->
-  # with_active(false)), waits for its window (eframe shows it after the first frame) and
-  # returns a PrintWindow PNG.
+  cmd_pc_stop || return 1
+  local src="$LOG_DIR/consent-src"
+  rm -rf "$src"; mkdir -p "$src/hello" "$src/hello-probe"
+  cp "$WIN_HELLO_EXE" "$src/hello/"
+  # A required secret: approved, hello waits for it (NeedsSettings) instead of failing.
+  jq '.settings.required = ["token"]' examples/hello/shima-plugin.json >"$src/hello/shima-plugin.json"
+  # A plugin that tries to drive the island through its control pipe.
+  cp examples/hello-py/main.py "$src/hello-probe/"
+  jq '.id = "hello-probe" | .name = "hello-probe" | .entry.args += ["--probe-control-pipe"]' examples/hello-py/shima-plugin.json >"$src/hello-probe/shima-plugin.json"
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/pc_consent.ps1 || return 1
   t0=$(now)
-  local png; png="$CAPTURES/$(date +%Y%m%d-%H%M%S).png"
-  local act=(); [ "${WNL_ACTIVATE:-0}" = 1 ] && act=(--activate)
-  out=$($PC relaunch "$WIN_SETTINGS_EXE" --to "$PC_SUBDIR" --capture "$png" "${act[@]}" 2>&1)
-  local res; res=$(grep '^\[pc\] relaunch' <<<"$out" | tail -1)
-  local pid hwnd fg
-  pid=$(sed -n 's/.* pid=\([0-9]*\) .*/\1/p' <<<"$res")
-  hwnd=$(sed -n 's/.* hwnd=\([0-9]*\) .*/\1/p' <<<"$res")
-  fg=$(sed -n 's/.* foreground=\([A-Za-z?]*\) .*/\1/p' <<<"$res")
-  if grep -q '^\[pc\] relaunch .* ok ' <<<"$res"; then
-    line PASS pc-relaunch "pid=$pid hwnd=$hwnd $(grep -o 'window_ms=[0-9]*' <<<"$res") foreground=$fg \
-$(grep -o 'replaced=\[[0-9,]*\]' <<<"$res") $(grep -o 'push=[^ ]*' <<<"$res") $(grep -o 'exec=[^ ]*' <<<"$res")" "$t0"
-    line PASS pc-capture "png=$png size=$(sed -n 's/.* size=\([0-9x]*\) .*/\1/p' <<<"$res")" "$(now)"
-  else echo "$out"; line FAIL pc-relaunch "" "$t0"; return 1; fi
-  # focus safety: the test window must never own the user's foreground (WNL_ACTIVATE=1 opts out)
-  if [ "$fg" = TAKEN ] && [ "${WNL_ACTIVATE:-0}" != 1 ]; then
-    line FAIL pc-focus "foreground=TAKEN (the app activated itself)" "$(now)"; rc=1
-  fi
+  if out=$($PC push "$src" --to "$PC_SUBDIR" 2>&1); then line PASS pc-push-plugin "hello hello-probe" "$t0"
+  else echo "$out"; line FAIL pc-push-plugin "" "$t0"; return 1; fi
 
-  if [ -n "$snap" ]; then
-    t0=$(now)
-    out=$(python3 tools/compare_capture.py "$png" "$SNAP_DIR/$snap.png" 2>&1); local crc=$?
-    echo "$out"
-    [ $crc -ne 0 ] && rc=1
-    if [ $crc -eq 0 ]; then line PASS pc-compare "snapshot=$snap" "$t0"; else line FAIL pc-compare "snapshot=$snap" "$t0"; fi
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_consent.ps1"
+  t0=$(now)
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 180 2>&1 | tr -d '\r')
+  echo "$out" >"$LOG_DIR/pc-consent.log"
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    # The orphaned script would keep the island on screen and never reach its finally: stop it,
+    # the island (its Job handles kill hello) and remove the throwaway data folder.
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\consent-run" --out "$LOG_DIR/consent-run-leftover" --remove 2>&1 | tail -1
+    line FAIL pc-consent-run "exec timed out; script, island and data removed log=$LOG_DIR/pc-consent.log" "$t0"; return 1
   fi
-  local verdict=PASS; [ "$rc" -ne 0 ] && verdict=FAIL
-  echo "CAPTURE $png"
-  echo "WINDOW pid=$pid hwnd=$hwnd  (windows_ui_snapshot {window:{hwnd:$hwnd}}; close with ./dev.sh pc-stop)"
-  line $verdict pc-show "" "$T0"
-  [ $verdict = PASS ]
+  grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-consent-run "no STARTED log=$LOG_DIR/pc-consent.log" "$t0"; return 1; }
+  line PASS pc-consent-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check() { # $1 = step, $2 = output tag, $3 = extended regex the tag's line must match
+    local l; l=$(grep "^$2 " <<<"$out" | tail -1)
+    if [ -n "$l" ] && grep -Eq "$3" <<<"$l"; then line PASS "$1" "${l#"$2 "}" "$(now)"; else line FAIL "$1" "${l:-no $2 line}" "$(now)"; rc=1; fi
+  }
+  check pc-consent-orphan ORPHAN 'first_approve=True record_kept=True state=Pending consent=pending'
+  check pc-consent-pipe-denied PROBE_PIPE 'ok=True approved=True lines=2 denied=2 island_alive=True hello_state=Pending'
+  check pc-consent-pending PENDING 'state=Pending consent=pending pid= running_hello=0$'
+  check pc-consent-refused-cli REFUSED_APPROVE 'exit=2 data_dir_hint=True fake_profile_written=False consent=pending'
+  check pc-consent-refused-dev-plugin REFUSED_PLUGIN 'exit=2 dev_hint=True island_alive=True running_hello=0'
+  check pc-consent-approve APPROVE '^APPROVE OK approve hello hash=[0-9a-f]{64} island=applied'
+  check pc-consent-needs-settings NEEDS 'ok=True state=NeedsSettings consent=approved pid= restarts=0 running_hello=0 last_error=token: Required'
+  check pc-consent-secret SECRET 'ok=True state=Running pid=[0-9]+ restarts=0 greeting_default=True shown_yes=True value_in_view=False logs=[1-9][0-9]* value_in_logs=0 blob_bytes=[0-9]+ plaintext_in_blob=False'
+  check pc-consent-hotreload HOTRELOAD 'ok=True shown=True pid_same=True restarts=0 hot_reload=True'
+  check pc-consent-changed CHANGED 'ok=True reload=\{"ok":true,"cmd":"reload"\} state=Pending consent=changed pid= old_pid_alive=False running_hello=0'
+  check pc-consent-toctou TOCTOU 'exit=1 refused=True hash_known=True state=Pending consent=changed'
+  check pc-consent-reapproved REAPPROVED 'ok=True state=Running consent=approved pid=[0-9]+'
+  check pc-consent-quit QUIT 'exited=True'
+  check pc-consent-left LEFT 'pids=\[\] probes=0'
+  check pc-consent-focus FOREGROUND 'taken=False'
+  check pc-consent-cleanup CLEANUP 'data_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-consent-killed "" "$(now)"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-consent "log=$LOG_DIR/pc-consent.log" "$T0"; else line FAIL pc-consent "log=$LOG_DIR/pc-consent.log" "$T0"; fi
+  return $rc
+}
+
+cmd_pc_show_settings() {
+  local T0 t0 out rc=0 pid png; T0=$(now)
+  build_win pc-build || return 1
+  $PC stop "$PC_SETTINGS_EXE" >/dev/null 2>&1
+  local demo="$LOG_DIR/settings-demo"
+  rm -rf "$demo"; mkdir -p "$demo/Local/plugins/hello" "$demo/Local/plugins/hello-py"
+  cp examples/hello/shima-plugin.json "$WIN_HELLO_EXE" "$demo/Local/plugins/hello/"
+  cp examples/hello-py/shima-plugin.json examples/hello-py/main.py "$demo/Local/plugins/hello-py/"
+  # Records of a removed plugin: listed under "Registros sin plugin", never applied.
+  mkdir -p "$demo/Local/secrets/old-plugin" "$demo/Roaming/plugins/old-plugin"
+  printf 'x' >"$demo/Local/secrets/old-plugin/token.bin"
+  printf '{}' >"$demo/Roaming/plugins/old-plugin/settings.json"
+  printf '{"plugins": {"old-plugin": {"hash": "%064d", "folder": "0-0", "enabled": true, "approvedAt": 0}}}' 0 >"$demo/Local/consent.json"
+  pc_push "$WIN_SETTINGS_EXE" || return 1
+  $PC push "$demo" --to "$PC_SUBDIR" >/dev/null 2>&1 || { line FAIL pc-push-demo "" "$T0"; return 1; }
+  mkdir -p "$CAPTURES"
+  shot() { # $1 = name: launch on hello (no focus), capture, stop
+    t0=$(now); png="$CAPTURES/settings-$1-$(date +%Y%m%d-%H%M%S).png"
+    out=$($PC launch "$PC_SETTINGS_EXE" -- --data-dir settings-demo --open hello 2>&1)
+    pid=$(sed -n 's/.* pid=\([0-9]*\) .*/\1/p' <<<"$out" | tail -1)
+    local fg; fg=$(sed -n 's/.* foreground=\([A-Za-z?]*\) .*/\1/p' <<<"$out" | tail -1)
+    sleep 1
+    if [ -n "$pid" ] && $PC capture "$pid" --out "$png" >/dev/null 2>&1; then
+      line PASS "pc-settings-$1" "png=$png foreground=$fg" "$t0"
+    else echo "$out"; line FAIL "pc-settings-$1" "foreground=$fg" "$t0"; rc=1; fi
+    [ "$fg" = TAKEN ] && { line FAIL pc-focus "foreground=TAKEN" "$(now)"; rc=1; }
+    [ -n "$pid" ] && $PC stop "$pid" >/dev/null 2>&1
+  }
+  shot consent
+  out=$($PC run --timeout 30 "$PC_SETTINGS_EXE" --data-dir settings-demo --approve hello 2>&1 | tr -d '\r')
+  grep -q '^OK approve hello' <<<"$out" || { echo "$out"; rc=1; }
+  $PC run --timeout 30 "$PC_SETTINGS_EXE" --data-dir settings-demo --set hello greeting Buenas >/dev/null 2>&1 || rc=1
+  shot settings
+  $PC fetch "$PC_SUBDIR\\settings-demo" --out "$LOG_DIR/settings-demo-back" --remove >/dev/null 2>&1 || rc=1
+  if [ $rc -eq 0 ]; then line PASS pc-show-settings "captures=$CAPTURES" "$T0"; else line FAIL pc-show-settings "" "$T0"; fi
+  return $rc
 }
 
 case "${1:-}" in
   test) cmd_test ;;
   snap-update) cmd_snap_update ;;
   clippy) cmd_clippy ;;
+  fmt-check) cmd_fmt_check ;;
   build-win) build_win ;;
   plugin-check) cmd_plugin_check ;;
   pc-plugins) cmd_pc_plugins ;;
+  pc-consent) cmd_pc_consent ;;
+  pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
   pc-measure) shift; cmd_pc_measure "${1:-}" ;;
-  pc-show) shift; cmd_pc_show "${1:-}" ;;
   pc-stop) cmd_pc_stop ;;
-  *) sed -n '2,42p' "$0"; exit 2 ;;
+  *) sed -n '2,64p' "$0"; exit 2 ;;
 esac
 rc=$?
 if [ $rc -eq 0 ]; then echo "RESULT PASS"; else echo "RESULT FAIL"; fi

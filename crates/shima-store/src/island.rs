@@ -1,0 +1,137 @@
+//! Client side of the island's control pipe (`\\.\pipe\shima-control`: current-user-only DACL,
+//! local clients only), used by the settings app to tell a running island what changed. One
+//! command line in, one JSON line out. The answer is read on a helper thread and waited for at
+//! most [`REPLY_TIMEOUT`] (and [`MAX_REPLY`] bytes): whatever holds the pipe's name, the
+//! settings window never hangs on it.
+
+use std::io;
+use std::time::Duration;
+
+pub const PIPE_NAME: &str = r"\\.\pipe\shima-control";
+/// The island answers within its own 2 s I/O timeout; past this the window stops waiting.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Its longest answer (`plugins`) is a few KiB per plugin.
+pub const MAX_REPLY: u64 = 256 * 1024;
+
+/// What the settings app may ask the island to do (the island's allowlist parses the same verbs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// Consent, enabled state or the folder of this plugin changed: start, stop or restart it.
+    Reload(String),
+    /// Its settings, mutes or secrets changed: `settings/changed`, or a restart.
+    SettingsChanged(String),
+    /// Global island settings (quiet hours) changed.
+    IslandSettings,
+}
+
+pub const RELOAD: &str = "reload";
+pub const SETTINGS_CHANGED: &str = "settings-changed";
+pub const ISLAND_SETTINGS: &str = "island-settings";
+
+impl Notice {
+    /// The island's side: `None` unless the line is exactly a known verb and, where it takes one,
+    /// a valid plugin id.
+    pub fn parse(line: &str) -> Option<Notice> {
+        use shima_core::manifest::id_ok;
+        match line.trim().split_once(' ') {
+            Some((RELOAD, id)) if id_ok(id) => Some(Notice::Reload(id.into())),
+            Some((SETTINGS_CHANGED, id)) if id_ok(id) => Some(Notice::SettingsChanged(id.into())),
+            None if line.trim() == ISLAND_SETTINGS => Some(Notice::IslandSettings),
+            _ => None,
+        }
+    }
+
+    pub fn line(&self) -> String {
+        match self {
+            Notice::Reload(id) => format!("{RELOAD} {id}"),
+            Notice::SettingsChanged(id) => format!("{SETTINGS_CHANGED} {id}"),
+            Notice::IslandSettings => ISLAND_SETTINGS.into(),
+        }
+    }
+}
+
+/// Send `n` to the running island and return its answer. `Ok(None)` when none runs (it reads
+/// everything at start).
+pub fn notify(n: &Notice) -> io::Result<Option<String>> {
+    request(&n.line())
+}
+
+/// One request line (e.g. `plugins`) to the running island; `Ok(None)` when none runs.
+/// `ErrorKind::ResourceBusy`: the line could not be sent (another client held the pipe for 2 s).
+/// `ErrorKind::TimedOut`: it was sent and no answer came within [`REPLY_TIMEOUT`].
+#[cfg(windows)]
+pub fn request(line: &str) -> io::Result<Option<String>> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+    const ERROR_PIPE_BUSY: i32 = 231;
+    for _ in 0..40 {
+        // Anonymous: if the island isn't running and another process took the name, it can't
+        // impersonate us.
+        let open = std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0).open(PIPE_NAME);
+        match open {
+            Ok(mut f) => {
+                writeln!(f, "{line}")?;
+                return read_reply(f, REPLY_TIMEOUT).map(Some);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // The island serves one client at a time.
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::ResourceBusy, "island pipe busy for 2 s"))
+}
+
+/// The first line of `r`, read on a helper thread (left blocked behind if the server never
+/// answers; it ends when the server closes its end).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_reply(r: impl io::Read + Send + 'static, timeout: Duration) -> io::Result<String> {
+    use std::io::BufRead;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("shima-control-reply".into()).spawn(move || {
+        let mut reply = String::new();
+        let _ = tx.send(io::BufReader::new(r.take(MAX_REPLY)).read_line(&mut reply).map(|_| reply));
+    })?;
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r.map(|s| s.trim().to_owned()),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "island busy: no answer in 3 s")),
+    }
+}
+
+/// The island is Windows-only.
+#[cfg(not(windows))]
+pub fn request(_line: &str) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_round_trip_and_anything_else_is_refused() {
+        for n in [Notice::Reload("hello".into()), Notice::SettingsChanged("a.b-2".into()), Notice::IslandSettings] {
+            assert_eq!(Notice::parse(&format!("{}\r\n", n.line())), Some(n));
+        }
+        for bad in ["reload", "reload ../x", "reload Hello", "reload a b", "settings-changed", "island-settings now", "quit"] {
+            assert_eq!(Notice::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_silent_or_endless_answer_never_holds_the_window() {
+        struct Silent;
+        impl io::Read for Silent {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+        let t = std::time::Instant::now();
+        assert_eq!(read_reply(Silent, Duration::from_millis(100)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let endless = io::Cursor::new(vec![b'x'; 2 * MAX_REPLY as usize]);
+        assert_eq!(read_reply(endless, REPLY_TIMEOUT).unwrap().len() as u64, MAX_REPLY);
+    }
+}

@@ -30,6 +30,8 @@ pub enum Code {
     NotInitialized = -32002,
     RateLimited = -32003,
     PayloadTooLarge = -32004,
+    /// A host service failed (e.g. the secret store could not decrypt).
+    Unavailable = -32005,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,6 +125,9 @@ pub struct InitializeParams {
     pub capabilities: Value,
     pub locale: String,
     pub theme: String,
+    /// The plugin's effective settings (never secrets) and the user's `muted` list.
+    #[serde(default)]
+    pub settings: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,8 +137,12 @@ pub struct Info {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginRef {
     pub id: String,
+    /// A folder the plugin may keep its own data in (created by the host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
 }
 
 /// `initialize` result (plugin -> host).

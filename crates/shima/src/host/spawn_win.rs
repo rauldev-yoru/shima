@@ -34,6 +34,48 @@ use windows::core::{PCWSTR, PWSTR};
 /// Room for the host's lines (a few hundred bytes each) while the plugin is busy elsewhere.
 const STDIN_BUFFER: u32 = 64 * 1024;
 
+/// Raw values of every open plugin Job handle, for the control pipe's check ([`JobHandle`]
+/// keeps it: listed while open, unlisted under the lock before it closes, so a check never uses
+/// a closed or reused handle).
+static JOBS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+/// A plugin's Job, listed in [`JOBS`] from before its first process starts until it closes.
+struct JobHandle(Owned);
+
+impl JobHandle {
+    fn new(job: Owned) -> Self {
+        if let Ok(mut jobs) = JOBS.lock() {
+            jobs.push(job.0.0 as isize);
+        }
+        JobHandle(job)
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0.0
+    }
+}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        // Runs before the inner Owned closes the handle.
+        if let Ok(mut jobs) = JOBS.lock() {
+            jobs.retain(|&j| j != self.0.0.0 as isize);
+        }
+    }
+}
+
+/// Whether process `pid` runs inside a plugin's Job (any of its processes). Fails closed: a
+/// process that can't be opened counts as one.
+pub fn in_plugin_job(pid: u32) -> bool {
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return true };
+    let process = Owned(process);
+    let Ok(jobs) = JOBS.lock() else { return true };
+    jobs.iter().any(|&job| {
+        let mut inside = windows::core::BOOL::default();
+        unsafe { IsProcessInJob(process.0, Some(HANDLE(job as *mut c_void)), &mut inside) }.is_err() || inside.as_bool()
+    })
+}
+
 /// A handle closed on drop unless released.
 struct Owned(HANDLE);
 
@@ -193,7 +235,7 @@ pub struct WinChild {
     pid: u32,
     process: Owned,
     /// Dropping the last handle kills whatever is left in the Job (KILL_ON_JOB_CLOSE).
-    job: Owned,
+    job: JobHandle,
     stdin: Option<Owned>,
     /// Signals the overlapped stdin writes.
     written: Owned,
@@ -205,13 +247,13 @@ impl Backend for WinBackend {
     type Child = WinChild;
 
     fn spawn(&mut self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<WinChild> {
-        let job = job(key, spec, self.iocp)?;
+        let job = JobHandle::new(job(key, spec, self.iocp)?);
         let (in_w, in_r) = stdin_pipe(&UserOnly::new()?)?;
         let written = Owned(unsafe { CreateEventW(None, true, false, PCWSTR::null())? });
         let (out_r, out_w) = output_pipe()?;
         let (err_r, err_w) = output_pipe()?;
         let inherit = [in_r.0, out_w.0, err_w.0];
-        let jobs = [job.0];
+        let jobs = [job.handle()];
 
         let mut size = 0usize;
         let _ = unsafe { InitializeProcThreadAttributeList(None, 2, None, &mut size) };
@@ -317,7 +359,7 @@ impl Child for WinChild {
             }
             // Asynchronous: the tree dies on its own, and closing the Job handle (KILL_ON_JOB_CLOSE)
             // would finish it anyway. Nothing to wait for on the UI thread.
-            let _ = TerminateJobObject(self.job.0, 1);
+            let _ = TerminateJobObject(self.job.handle(), 1);
         }
         None
     }

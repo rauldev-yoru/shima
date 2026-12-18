@@ -17,11 +17,11 @@ pub mod spawn_std;
 pub mod spawn_win;
 
 use log::SharedLog;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use shima_core::alerts::{AlertQueue, QueueConfig, Raise};
 use shima_core::diff::ViewSlot;
 pub use shima_core::manifest::command_line;
-use shima_core::manifest::{self, command_line_units, Activation, Interpreter, Limits, Manifest, Program, MAX_COMMAND_LINE};
+use shima_core::manifest::{self, Activation, Interpreter, Limits, MAX_COMMAND_LINE, Manifest, Program, command_line_units};
 use shima_core::protocol::{self as p, Code, Frame, Incoming, InitializeParams, RpcError};
 use shima_core::rate::UpdateLimiter;
 use shima_core::session::{Event as SessionEvent, Session, Timeouts};
@@ -31,9 +31,9 @@ use shima_core::view::{AlertSpec, View};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// After stdin is closed (shutdown answered or timed out), how long the process gets to exit
@@ -238,7 +238,14 @@ pub trait Child {
 /// stdout -> framed events, stderr -> the plugin log, each on its own small thread and each
 /// under its own [`Budget`]. stdout over budget for too long sends [`Input::Flooding`] and stops
 /// reading; stderr only ever slows down.
-pub fn spawn_readers(key: Key, stdout: impl Read + Send + 'static, stderr: impl Read + Send + 'static, budget: Budget, sink: &Sink, log: &SharedLog) -> std::io::Result<()> {
+pub fn spawn_readers(
+    key: Key,
+    stdout: impl Read + Send + 'static,
+    stderr: impl Read + Send + 'static,
+    budget: Budget,
+    sink: &Sink,
+    log: &SharedLog,
+) -> std::io::Result<()> {
     let sink = sink.clone();
     let mut throttle = Throttle::new(budget);
     p::spawn_reader("plugin-stdout", stdout, move |i| {
@@ -278,10 +285,7 @@ fn find_on_path(names: &[&str], path: &OsStr, skip: Option<&Path>) -> Option<Pat
     let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
     let skip = skip.map(norm);
     names.iter().find_map(|n| {
-        std::env::split_paths(path)
-            .filter(|d| skip.as_ref() != Some(&norm(d)))
-            .map(|d| d.join(format!("{n}{}", std::env::consts::EXE_SUFFIX)))
-            .find(|f| f.is_file())
+        std::env::split_paths(path).filter(|d| skip.as_ref() != Some(&norm(d))).map(|d| d.join(format!("{n}{}", std::env::consts::EXE_SUFFIX))).find(|f| f.is_file())
     })
 }
 
@@ -602,7 +606,9 @@ impl<B: Backend> Host<B> {
         let id = s.manifest.id.clone();
         match method {
             // Refused before re-serializing: a plugin can't make the UI thread copy 256 KiB lines.
-            "ui/update" if bytes > MAX_VIEW_BYTES + UPDATE_ENVELOPE_BYTES => Err(RpcError::new(Code::PayloadTooLarge, format!("ui/update line of {bytes} bytes (view max {MAX_VIEW_BYTES})"))),
+            "ui/update" if bytes > MAX_VIEW_BYTES + UPDATE_ENVELOPE_BYTES => {
+                Err(RpcError::new(Code::PayloadTooLarge, format!("ui/update line of {bytes} bytes (view max {MAX_VIEW_BYTES})")))
+            }
             "ui/update" => {
                 let json = serde_json::to_vec(&params).unwrap_or_default();
                 let mut v = validate::parse_view(&json, Some(&s.manifest.schemes())).map_err(|e| RpcError::new(Code::InvalidParams, e.to_string()))?;
@@ -696,11 +702,7 @@ impl<B: Backend> Host<B> {
 
     /// When [`Self::on_timer`] must run next (monotonic ms).
     pub fn next_deadline(&mut self, now: Now) -> Option<i64> {
-        self.slots
-            .iter_mut()
-            .flat_map(|s| [s.kill_at, s.restart_at, s.limiter.due_at(now.mono), s.session.as_ref().and_then(Session::next_deadline)])
-            .flatten()
-            .min()
+        self.slots.iter_mut().flat_map(|s| [s.kill_at, s.restart_at, s.limiter.due_at(now.mono), s.session.as_ref().and_then(Session::next_deadline)]).flatten().min()
     }
 
     /// Begin stopping every plugin: `shutdown` request, then stdin closed, then the Job killed.

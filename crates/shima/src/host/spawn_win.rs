@@ -7,26 +7,29 @@
 //! overlapped pipe end with a deadline, so a plugin that stops reading never blocks the UI thread.
 
 use super::log::SharedLog;
-use super::{command_line, spawn_readers, Backend, Child, Event, Input, Key, Sink, SpawnSpec, WRITE_TIMEOUT_MS};
-use crate::winio::{wait_io, UserOnly};
-use std::ffi::{c_void, OsStr};
+use super::{Backend, Child, Event, Input, Key, Sink, SpawnSpec, WRITE_TIMEOUT_MS, command_line, spawn_readers};
+use crate::winio::{UserOnly, wait_io};
+use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, E_ACCESSDENIED, GENERIC_READ, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR};
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WIN32_ERROR,
+};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND,
-    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
 };
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Pipes::{CreateNamedPipeW, CreatePipe, GetNamedPipeClientProcessId, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows::Win32::System::SystemServices::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT;
 use windows::Win32::System::Threading::*;
-use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
+use windows::core::{PCWSTR, PWSTR};
 
 /// Room for the host's lines (a few hundred bytes each) while the plugin is busy elsewhere.
 const STDIN_BUFFER: u32 = 64 * 1024;
@@ -135,7 +138,15 @@ fn stdin_pipe(sd: &UserOnly) -> windows::core::Result<(Owned, Owned)> {
     // Not overlapped: language runtimes read stdin with plain blocking reads. Anonymous
     // impersonation level: whoever serves this name can't act as us with the handle.
     let theirs = unsafe {
-        CreateFileW(PCWSTR(name.as_ptr()), GENERIC_READ.0 | FILE_WRITE_ATTRIBUTES.0, FILE_SHARE_NONE, Some(&inheritable()), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, None)?
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            GENERIC_READ.0 | FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_NONE,
+            Some(&inheritable()),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            None,
+        )?
     };
     let theirs = Owned(theirs);
     let mut client = 0u32;
@@ -150,7 +161,8 @@ fn job(key: Key, spec: &SpawnSpec, iocp: HANDLE) -> windows::core::Result<Owned>
     let job = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null())? });
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     // Memory caps the whole plugin (decision P8), all its processes together.
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
     limits.BasicLimitInformation.ActiveProcessLimit = spec.limits.processes;
     limits.JobMemoryLimit = spec.limits.memory_mb as usize * 1024 * 1024;
     set(job.0, JobObjectExtendedLimitInformation, &limits)?;
@@ -210,8 +222,24 @@ impl Backend for WinBackend {
         }
         let created = (|| -> windows::core::Result<PROCESS_INFORMATION> {
             unsafe {
-                UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, Some(inherit.as_ptr() as *const c_void), std::mem::size_of_val(&inherit), None, None)?;
-                UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, Some(jobs.as_ptr() as *const c_void), std::mem::size_of_val(&jobs), None, None)?;
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(inherit.as_ptr() as *const c_void),
+                    std::mem::size_of_val(&inherit),
+                    None,
+                    None,
+                )?;
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    Some(jobs.as_ptr() as *const c_void),
+                    std::mem::size_of_val(&jobs),
+                    None,
+                    None,
+                )?;
             }
             let si = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
@@ -250,7 +278,8 @@ impl Backend for WinBackend {
         // The child's ends now live in the child; closing ours lets stdout/stderr reach EOF.
         drop((in_r, out_w, err_w));
         let (stdout, stderr) = unsafe { (File::from_raw_handle(out_r.release().0), File::from_raw_handle(err_r.release().0)) };
-        let mut child = WinChild { pid: pi.dwProcessId, process: Owned(pi.hProcess), job, stdin: Some(in_w), written, exit_wait: HANDLE::default(), exit_ctx: std::ptr::null_mut() };
+        let mut child =
+            WinChild { pid: pi.dwProcessId, process: Owned(pi.hProcess), job, stdin: Some(in_w), written, exit_wait: HANDLE::default(), exit_ctx: std::ptr::null_mut() };
         let ctx = Box::into_raw(Box::new(ExitCtx { key, sink: sink.clone() }));
         child.exit_ctx = ctx;
         unsafe { RegisterWaitForSingleObject(&mut child.exit_wait, child.process.0, Some(on_exit), Some(ctx as *const c_void), INFINITE, WT_EXECUTEONLYONCE)? };

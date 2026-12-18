@@ -1,0 +1,6 @@
+# Wide lines: nothing is wrapped before 170 columns, and `Max` lets function calls, method
+# chains, struct literals and arrays use that whole width too (the default heuristics break them
+# at 60-100 columns). Items rustfmt always lays out one per line (struct fields, enum variants
+# with fields, match arms) stay that way.
+max_width = 170
+use_small_heuristics = "Max"

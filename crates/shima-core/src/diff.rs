@@ -1,7 +1,7 @@
 //! Snapshot store + diff by stable node id. Each `ui/update` replaces the plugin's whole view;
 //! the host compares it with the last good one and redraws only a visible surface that changed.
 
-use crate::view::{node_path, Kind, Node, View};
+use crate::view::{Kind, Node, View, node_path};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What changed between two snapshots.

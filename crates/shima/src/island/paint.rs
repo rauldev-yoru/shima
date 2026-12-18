@@ -5,18 +5,18 @@
 use super::render::wide;
 use shima_core::layout::{Font, Frame, Measured, Prim, Rect, TextMeasure};
 use shima_core::theme::{Rgba, Theme};
-use shima_core::validate::{decode_image_src, MAX_IMAGE_PX};
+use shima_core::validate::{MAX_IMAGE_PX, decode_image_src};
 use shima_core::view::{Align, ImageShape, Weight};
 use std::cell::RefCell;
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use windows::core::{Error, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::core::{Error, Interface, PCWSTR, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub const TEXT_FAMILY: &str = "Segoe UI";
@@ -50,10 +50,7 @@ pub fn find_font(fonts: &IDWriteFontCollection, family: &str) -> Option<IDWriteF
         if !exists.as_bool() {
             return None;
         }
-        fonts
-            .GetFontFamily(index)
-            .and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL))
-            .ok()
+        fonts.GetFontFamily(index).and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)).ok()
     }
 }
 

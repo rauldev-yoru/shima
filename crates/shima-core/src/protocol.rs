@@ -4,7 +4,7 @@
 //! the Rust SDK.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Read;
 
 pub const PROTOCOL_VERSION: u32 = 1;

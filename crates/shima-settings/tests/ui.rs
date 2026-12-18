@@ -14,15 +14,8 @@ const SIZE: egui::Vec2 = egui::vec2(420.0, 300.0);
 
 fn builder() -> HarnessBuilder<WnlApp> {
     // No mouse cursor in snapshots: keeps them about the UI, not about where the last click was.
-    let b = Harness::builder()
-        .with_size(SIZE)
-        .with_pixels_per_point(1.0)
-        .with_render_cursor(false);
-    if std::env::var_os("WNL_KITTEST_GPU").is_some() {
-        b.wgpu_setup(gpu_setup())
-    } else {
-        b.wgpu()
-    }
+    let b = Harness::builder().with_size(SIZE).with_pixels_per_point(1.0).with_render_cursor(false);
+    if std::env::var_os("WNL_KITTEST_GPU").is_some() { b.wgpu_setup(gpu_setup()) } else { b.wgpu() }
 }
 
 /// Prefer a real GPU (discrete > integrated) over llvmpipe.
@@ -97,10 +90,7 @@ fn theme_toggle() {
     h.run();
     assert!(!h.state().state.dark_mode);
     assert_eq!(h.ctx.theme(), egui::Theme::Light);
-    assert_eq!(
-        h.get_by_label(labels::DARK_MODE).accesskit_node().toggled(),
-        Some(Toggled::False)
-    );
+    assert_eq!(h.get_by_label(labels::DARK_MODE).accesskit_node().toggled(), Some(Toggled::False));
     h.snapshot("light");
 }
 /// Same steps the Windows UIA check does (invoke "+", set "Name", invoke "Greet", toggle
@@ -109,19 +99,14 @@ fn theme_toggle() {
 /// Values are that PC's (24 logical CPUs, 3 monitors reported by SM_CMONITORS).
 #[test]
 fn windows_parity() {
-    let system = SystemInfo {
-        os: "Windows (Win32)".to_owned(),
-        logical_cpus: 24,
-        monitors: Some(3),
-    };
+    let system = SystemInfo { os: "Windows (Win32)".to_owned(), logical_cpus: 24, monitors: Some(3) };
     let mut h = builder().build_eframe(|_cc| WnlApp::new(AppState::new(system)));
     h.run();
     // What `./dev.sh pc-show parity_initial_dark` compares against right after launch.
     h.snapshot("parity_initial_dark");
     h.get_by_label(labels::INCREMENT).click_accesskit(); // like UIA Invoke: no pointer, no hover
     h.run();
-    h.get_by_label(labels::NAME_FIELD)
-        .set_text_value_accesskit("Raul");
+    h.get_by_label(labels::NAME_FIELD).set_text_value_accesskit("Raul");
     h.run();
     h.get_by_label(labels::GREET).click_accesskit();
     h.run();

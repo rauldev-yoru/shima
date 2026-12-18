@@ -59,10 +59,7 @@ pub fn canvas_dips() -> (f32, f32) {
         w = w.max(s.w);
         h = h.max(s.h);
     }
-    (
-        (w * (1.0 + OVERSHOOT_ROOM)).ceil(),
-        (TOP_MARGIN + h * (1.0 + OVERSHOOT_ROOM)).ceil(),
-    )
+    ((w * (1.0 + OVERSHOOT_ROOM)).ceil(), (TOP_MARGIN + h * (1.0 + OVERSHOOT_ROOM)).ceil())
 }
 
 /// Canvas size in physical pixels for a DPI.
@@ -322,9 +319,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn to_json(&self) -> String {
-        let r = |t: (i32, i32, i32, i32)| {
-            format!("{{\"left\":{},\"top\":{},\"right\":{},\"bottom\":{}}}", t.0, t.1, t.2, t.3)
-        };
+        let r = |t: (i32, i32, i32, i32)| format!("{{\"left\":{},\"top\":{},\"right\":{},\"bottom\":{}}}", t.0, t.1, t.2, t.3);
         format!(
             "{{\"mode\":\"{}\",\"animating\":{},\"hovering\":{},\"window_rect\":{},\"shape_rect\":{},\"dpi\":{},\"frames_rendered_total\":{},\"frames_since_idle\":{},\"clock_frames\":{},\"animations_started\":{},\"last_anim_ms\":{},\"last_anim_frames\":{},\"pid\":{},\"renderer\":\"{}\"}}",
             self.mode,
@@ -402,7 +397,11 @@ impl IslandArgs {
                 "--d3d" => out.d3d = Some(value()?),
                 "--plugin" => out.plugins.push(value()?.into()),
                 "--dev-ping-idle-ms" => out.ping_idle_ms = Some(value()?.parse().ok().filter(|&v: &i64| v > 0).ok_or("--dev-ping-idle-ms takes a positive number")?),
-                other => return Err(format!("unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --plugin-check <dir> or --settings")),
+                other => {
+                    return Err(format!(
+                        "unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --plugin-check <dir> or --settings"
+                    ));
+                }
             }
         }
         Ok(out)

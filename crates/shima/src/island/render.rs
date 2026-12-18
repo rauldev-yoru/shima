@@ -7,9 +7,8 @@
 //! the window. Frames are only drawn on state change or while an animation runs.
 
 use super::paint::color;
-use crate::model::{shape_rect_dips, D3dDriver, Mode, Shape};
+use crate::model::{D3dDriver, Mode, Shape, shape_rect_dips};
 use shima_core::theme::{Rgba, Theme};
-use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -19,6 +18,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::core::{Interface, PCWSTR, Result, w};
 
 /// What one frame shows.
 #[derive(Clone, Debug)]
@@ -41,15 +41,7 @@ pub struct Fonts {
 
 fn format(dw: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
     unsafe {
-        let f = dw.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!("es-pe"),
-        )?;
+        let f = dw.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("es-pe"))?;
         f.SetTextAlignment(align)?;
         f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;

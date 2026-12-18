@@ -12,10 +12,10 @@
 
 pub mod check;
 pub mod host;
-pub mod model;
 #[cfg(windows)]
 pub mod identity;
 #[cfg(windows)]
 pub mod island;
+pub mod model;
 #[cfg(windows)]
 mod winio;

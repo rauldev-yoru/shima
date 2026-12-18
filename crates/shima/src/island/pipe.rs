@@ -9,16 +9,16 @@
 //! which also makes it a single-instance guard).
 
 use super::render::{pcwstr, wide};
-use crate::model::{ack_json, error_json, Command, Snapshot, PIPE_NAME};
-use crate::winio::{wait_io, UserOnly};
+use crate::model::{Command, PIPE_NAME, Snapshot, ack_json, error_json};
+use crate::winio::{UserOnly, wait_io};
 use std::sync::{Arc, Mutex};
-use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
+use windows::Win32::System::IO::{GetOverlappedResultEx, OVERLAPPED};
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE};
-use windows::Win32::System::IO::{GetOverlappedResultEx, OVERLAPPED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::{PCWSTR, Result};
 
 pub const WM_APP_CMD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 /// A client that connects and then sends (or reads) nothing is dropped after this, so it can't

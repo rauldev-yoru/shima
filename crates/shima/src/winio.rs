@@ -1,12 +1,12 @@
 //! Win32 helpers shared by the debug pipe and the plugins' stdin pipe: overlapped I/O with a
 //! deadline, and a security descriptor that admits only the current user.
 
-use windows::core::{Result, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_IO_PENDING, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{PCWSTR, PWSTR, Result};
 
 /// Run one overlapped read/write on `h` (opened with `FILE_FLAG_OVERLAPPED`; `ev` a manual-reset
 /// event) and wait at most `timeout_ms` for it. A late one is cancelled, and waited for because
@@ -67,14 +67,14 @@ impl UserOnly {
 
     /// Non-inheritable attributes carrying the descriptor; valid while `self` lives.
     pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: self.0 .0, bInheritHandle: false.into() }
+        SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: self.0.0, bInheritHandle: false.into() }
     }
 }
 
 impl Drop for UserOnly {
     fn drop(&mut self) {
         unsafe {
-            let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+            let _ = LocalFree(Some(HLOCAL(self.0.0)));
         }
     }
 }

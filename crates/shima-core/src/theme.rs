@@ -16,12 +16,7 @@ pub struct Rgba {
 
 impl Rgba {
     pub const fn hex(v: u32) -> Self {
-        Self {
-            r: ((v >> 16) & 0xff) as f32 / 255.0,
-            g: ((v >> 8) & 0xff) as f32 / 255.0,
-            b: (v & 0xff) as f32 / 255.0,
-            a: 1.0,
-        }
+        Self { r: ((v >> 16) & 0xff) as f32 / 255.0, g: ((v >> 8) & 0xff) as f32 / 255.0, b: (v & 0xff) as f32 / 255.0, a: 1.0 }
     }
 
     pub fn alpha(self, a: f32) -> Self {
@@ -147,8 +142,7 @@ pub fn gap(g: Gap) -> f32 {
 mod tests {
     use super::*;
 
-    const TONES: [Tone; 8] =
-        [Tone::Neutral, Tone::Secondary, Tone::Tertiary, Tone::Ok, Tone::Info, Tone::Warn, Tone::Crit, Tone::Accent];
+    const TONES: [Tone; 8] = [Tone::Neutral, Tone::Secondary, Tone::Tertiary, Tone::Ok, Tone::Info, Tone::Warn, Tone::Crit, Tone::Accent];
 
     #[test]
     fn every_tone_reads_on_background_and_on_its_fill() {

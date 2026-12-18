@@ -20,21 +20,21 @@ pub mod selftest;
 
 use crate::host::spawn_win::WinBackend;
 use crate::host::{Clock, Host, Inbox, Options};
-use crate::model::{canvas_px, shape_rect_dips, window_origin, Command, D3dDriver, Island, IslandArgs, Mode, Snapshot};
+use crate::model::{Command, D3dDriver, Island, IslandArgs, Mode, Snapshot, canvas_px, shape_rect_dips, window_origin};
 use render::{Fonts, GpuTarget, Scene};
 use shima_core::time;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Result, w};
 
 const CLOCK_TIMER: usize = 1;
 const PLUGIN_TIMER: usize = 2;
@@ -113,12 +113,7 @@ impl App {
     }
 
     fn scene(&self) -> Scene {
-        Scene {
-            shape: self.island.morph.shape(),
-            mode: self.island.mode,
-            content_alpha: self.island.morph.closeness(self.island.from),
-            clock: self.clock.clone(),
-        }
+        Scene { shape: self.island.morph.shape(), mode: self.island.mode, content_alpha: self.island.morph.closeness(self.island.from), clock: self.clock.clone() }
     }
 
     fn gpu_error(&mut self, msg: String) {
@@ -246,15 +241,7 @@ impl App {
         self.canvas = canvas_px(dpi);
         self.origin = window_origin(mon.left, mon.top, mon.right, self.canvas.0);
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                self.origin.0,
-                self.origin.1,
-                self.canvas.0,
-                self.canvas.1,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), self.origin.0, self.origin.1, self.canvas.0, self.canvas.1, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         if let Some(gpu) = self.gpu.as_mut()
             && let Err(e) = gpu.resize(self.canvas.0, self.canvas.1)

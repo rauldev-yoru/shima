@@ -7,7 +7,7 @@
 //! the plugin is killed: a plugin that stops reading or answering can't hang the run.
 
 use crate::host::{answer_alert, load_manifest, resolve_program};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use shima_core::alerts::Raise;
 use shima_core::manifest::Manifest;
 use shima_core::protocol::{self as p, Code, Frame, Incoming, Msg, RpcError};

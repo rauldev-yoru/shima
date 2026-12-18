@@ -3,7 +3,7 @@
 //! stdin is non-blocking with a bounded wait, like the Windows backend's overlapped pipe.
 
 use super::log::SharedLog;
-use super::{spawn_readers, Backend, Child, Key, Sink, SpawnSpec, WRITE_TIMEOUT_MS};
+use super::{Backend, Child, Key, Sink, SpawnSpec, WRITE_TIMEOUT_MS, spawn_readers};
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::process::{ChildStdin, Command, Stdio};
@@ -20,13 +20,7 @@ impl Backend for StdBackend {
     type Child = StdChild;
 
     fn spawn(&mut self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<StdChild> {
-        let mut child = Command::new(spec.program)
-            .args(spec.args)
-            .current_dir(spec.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = Command::new(spec.program).args(spec.args).current_dir(spec.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (out, err, stdin) = (child.stdout.take(), child.stderr.take(), child.stdin.take());
         let mut c = StdChild { child, stdin: None };
         match (out, err, stdin) {

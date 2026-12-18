@@ -14,17 +14,17 @@
 //!
 //! Modeled after oyenza-studio's `--selftest` PNG matrix (MIT, see THIRD-PARTY-NOTICES.md).
 
-use super::paint::{find_font, Painter, ICON_FAMILY, TEXT_FAMILY};
-use super::render::{draw, pcwstr, wide, Fonts, Scene};
-use crate::model::{canvas_px, shape_rect_dips, Island, Mode};
-use serde_json::{json, Value};
-use shima_core::fixtures::{all, compose, Fixture};
+use super::paint::{ICON_FAMILY, Painter, TEXT_FAMILY, find_font};
+use super::render::{Fonts, Scene, draw, pcwstr, wide};
+use crate::model::{Island, Mode, canvas_px, shape_rect_dips};
+use serde_json::{Value, json};
+use shima_core::fixtures::{Fixture, all, compose};
 use shima_core::layout::{Frame, Prim, Rect};
-use shima_core::theme::{Rgba, Theme, MIN_CONTRAST};
+use shima_core::theme::{MIN_CONTRAST, Rgba, Theme};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
-use windows::core::Result;
+use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -32,7 +32,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFont;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::UI::ViewManagement::{UIColorType, UISettings};
+use windows::core::Result;
 
 /// Fonts DirectWrite falls back to for UI text (Latin, symbols, emoji, Japanese, Chinese, Korean).
 const FALLBACK_FAMILIES: [&str; 8] =
@@ -51,11 +51,7 @@ fn f0_cases() -> Vec<Case> {
     let mut v = Vec::new();
     for dpi in [96u32, 144] {
         for m in [Mode::Collapsed, Mode::Expanded, Mode::Alert] {
-            v.push(Case {
-                name: format!("{}@{}", m.as_str(), dpi),
-                dpi,
-                scene: Scene { shape: m.shape(), mode: m, content_alpha: 1.0, clock: clock.clone() },
-            });
+            v.push(Case { name: format!("{}@{}", m.as_str(), dpi), dpi, scene: Scene { shape: m.shape(), mode: m, content_alpha: 1.0, clock: clock.clone() } });
         }
         // An animation frame 80 ms into collapsed -> expanded (spring mid-flight).
         let mut i = Island::new();

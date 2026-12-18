@@ -5,7 +5,7 @@
 //! clock steps back, the queue's own timers (banner ttl, cooldowns, order) move back with it, so a
 //! jump never holds a banner or a cooldown for its size.
 
-use crate::rate::{alert_bucket, TokenBucket};
+use crate::rate::{TokenBucket, alert_bucket};
 use crate::time::parse_iso;
 use crate::view::{AlertSpec, Severity};
 use std::collections::HashMap;
@@ -24,11 +24,7 @@ pub struct QuietHours {
 
 impl QuietHours {
     pub fn contains(&self, local_min: u16) -> bool {
-        if self.start_min <= self.end_min {
-            (self.start_min..self.end_min).contains(&local_min)
-        } else {
-            local_min >= self.start_min || local_min < self.end_min
-        }
+        if self.start_min <= self.end_min { (self.start_min..self.end_min).contains(&local_min) } else { local_min >= self.start_min || local_min < self.end_min }
     }
 }
 
@@ -93,7 +89,9 @@ impl MuteRule {
 enum State {
     /// Waiting for the banner.
     Pending,
-    Showing { until: Option<i64> },
+    Showing {
+        until: Option<i64>,
+    },
     /// Live but off the banner (info, ttl elapsed, or raised during its cooldown).
     Listed,
 }
@@ -204,11 +202,7 @@ impl AlertQueue {
     /// Over a cap, the least important (lowest severity, then first raised) alert goes first.
     fn evict(&mut self, plugin: &str) {
         let victim = |live: &[Live], only: Option<&str>| {
-            live.iter()
-                .enumerate()
-                .filter(|(_, l)| only.is_none_or(|p| l.plugin == p))
-                .min_by_key(|(_, l)| (l.spec.severity, l.seq))
-                .map(|(i, _)| i)
+            live.iter().enumerate().filter(|(_, l)| only.is_none_or(|p| l.plugin == p)).min_by_key(|(_, l)| (l.spec.severity, l.seq)).map(|(i, _)| i)
         };
         while self.live.iter().filter(|l| l.plugin == plugin).count() > MAX_LIVE_PER_PLUGIN {
             let i = victim(&self.live, Some(plugin)).expect("plugin has alerts");

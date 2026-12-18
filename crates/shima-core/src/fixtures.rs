@@ -7,7 +7,7 @@ use crate::alerts::{AlertQueue, Presence};
 use crate::layout::{self, Ctx, Frame, TextMeasure};
 use crate::pill::PillBoard;
 use crate::theme::Theme;
-use crate::time::{parse_iso, Clock, Lang};
+use crate::time::{Clock, Lang, parse_iso};
 use crate::validate::{parse_alert, parse_view};
 use crate::view::View;
 use serde::Deserialize;
@@ -129,10 +129,7 @@ impl Fixture {
     }
 
     pub fn views(&self) -> Result<Vec<View>, String> {
-        self.views
-            .iter()
-            .map(|v| parse_view(&serde_json::to_vec(v).map_err(|e| e.to_string())?, None).map(|x| x.view).map_err(|e| e.to_string()))
-            .collect()
+        self.views.iter().map(|v| parse_view(&serde_json::to_vec(v).map_err(|e| e.to_string())?, None).map(|x| x.view).map_err(|e| e.to_string())).collect()
     }
 }
 
@@ -154,11 +151,7 @@ pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure) -> Result
         }
         Surface::Page => {
             let refs: Vec<&View> = views.iter().collect();
-            let (view, page) = views
-                .iter()
-                .flat_map(|v| v.pages.iter().map(move |p| (v, p)))
-                .nth(fx.active)
-                .ok_or("`active` is past the last page")?;
+            let (view, page) = views.iter().flat_map(|v| v.pages.iter().map(move |p| (v, p))).nth(fx.active).ok_or("`active` is past the last page")?;
             Ok(layout::page(&layout::tabs(&refs), fx.active, view, page, fx.stale, &ctx))
         }
         Surface::Banner => {
@@ -177,8 +170,8 @@ pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::fake::FakeMeasure;
     use crate::layout::Rect;
+    use crate::layout::fake::FakeMeasure;
     use crate::theme::MIN_CONTRAST;
     use crate::view::Node;
     use std::collections::BTreeSet;

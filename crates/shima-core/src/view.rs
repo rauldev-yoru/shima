@@ -138,10 +138,8 @@ pub enum Kind {
     Unknown(String),
 }
 
-const KNOWN: [&str; 17] = [
-    "text", "icon", "badge", "dot", "progress", "ring", "time", "row", "kv", "button", "now_playing",
-    "image", "empty", "stack", "section", "spacer", "divider",
-];
+const KNOWN: [&str; 17] =
+    ["text", "icon", "badge", "dot", "progress", "ring", "time", "row", "kv", "button", "now_playing", "image", "empty", "stack", "section", "spacer", "divider"];
 
 impl<'de> Deserialize<'de> for Node {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

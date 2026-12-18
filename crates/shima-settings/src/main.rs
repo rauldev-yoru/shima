@@ -15,9 +15,5 @@ fn main() -> eframe::Result {
             .with_active(!shima_settings::launch::no_activate()),
         ..Default::default()
     };
-    eframe::run_native(
-        "shima-settings",
-        options,
-        Box::new(|_cc| Ok(Box::new(WnlApp::new(AppState::new(SystemInfo::query()))))),
-    )
+    eframe::run_native("shima-settings", options, Box::new(|_cc| Ok(Box::new(WnlApp::new(AppState::new(SystemInfo::query()))))))
 }

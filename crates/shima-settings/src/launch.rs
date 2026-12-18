@@ -35,10 +35,7 @@ pub fn no_activate() -> bool {
 #[cfg(windows)]
 fn startup_show_window() -> Option<u16> {
     use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
-    let mut si = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
+    let mut si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     // SAFETY: GetStartupInfoW only fills the struct we own.
     unsafe { GetStartupInfoW(&mut si) };
     (si.dwFlags & STARTF_USESHOWWINDOW == STARTF_USESHOWWINDOW).then_some(si.wShowWindow)

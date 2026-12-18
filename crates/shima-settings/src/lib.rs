@@ -35,13 +35,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(system: SystemInfo) -> Self {
-        Self {
-            count: 0,
-            name: String::new(),
-            greeting: None,
-            dark_mode: true,
-            system,
-        }
+        Self { count: 0, name: String::new(), greeting: None, dark_mode: true, system }
     }
 
     pub fn increment(&mut self) {
@@ -55,11 +49,7 @@ impl AppState {
     /// Pure greeting logic.
     pub fn greeting_for(name: &str) -> String {
         let name = name.trim();
-        if name.is_empty() {
-            "Hello, stranger!".to_owned()
-        } else {
-            format!("Hello, {name}!")
-        }
+        if name.is_empty() { "Hello, stranger!".to_owned() } else { format!("Hello, {name}!") }
     }
 
     pub fn greet(&mut self) {
@@ -67,11 +57,7 @@ impl AppState {
     }
 
     pub fn theme(&self) -> egui::Theme {
-        if self.dark_mode {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        }
+        if self.dark_mode { egui::Theme::Dark } else { egui::Theme::Light }
     }
 
     /// Draw the whole UI. Works in eframe and in an `egui_kittest::Harness`.
@@ -99,8 +85,7 @@ impl AppState {
             // Greeting: the label is tied to the text field so it has an accessible name.
             ui.horizontal(|ui| {
                 let label = ui.label(labels::NAME_FIELD);
-                ui.text_edit_singleline(&mut self.name)
-                    .labelled_by(label.id);
+                ui.text_edit_singleline(&mut self.name).labelled_by(label.id);
                 if ui.button(labels::GREET).clicked() {
                     self.greet();
                 }
@@ -114,19 +99,17 @@ impl AppState {
 
             ui.separator();
             ui.label(egui::RichText::new(labels::SYSTEM_HEADING).strong());
-            egui::Grid::new("system_grid")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    ui.label("OS");
-                    ui.label(&self.system.os);
-                    ui.end_row();
-                    ui.label("Logical CPUs");
-                    ui.label(self.system.logical_cpus.to_string());
-                    ui.end_row();
-                    ui.label("Monitors");
-                    ui.label(self.system.monitors_text());
-                    ui.end_row();
-                });
+            egui::Grid::new("system_grid").num_columns(2).show(ui, |ui| {
+                ui.label("OS");
+                ui.label(&self.system.os);
+                ui.end_row();
+                ui.label("Logical CPUs");
+                ui.label(self.system.logical_cpus.to_string());
+                ui.end_row();
+                ui.label("Monitors");
+                ui.label(self.system.monitors_text());
+                ui.end_row();
+            });
         });
     }
 }

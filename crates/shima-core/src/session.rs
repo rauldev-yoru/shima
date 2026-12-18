@@ -4,7 +4,7 @@
 //! the caller feeds it lines and ticks and performs the [`Event`]s it returns.
 
 use crate::protocol::{self as p, Code, InitializeParams, InitializeResult, Msg, RpcError};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Plugin -> host methods the session hands to its owner. Every other method gets
 /// `MethodNotFound` (later phases add theirs here).
@@ -63,7 +63,12 @@ pub enum Event {
     /// A [`HOST_METHODS`] call for the owner; requests (`id` set) are answered with
     /// [`p::response`]. `bytes` = length of the raw line, so the owner can refuse an oversized
     /// payload before re-serializing it.
-    Call { id: Option<Value>, method: String, params: Value, bytes: usize },
+    Call {
+        id: Option<Value>,
+        method: String,
+        params: Value,
+        bytes: usize,
+    },
     /// Protocol noise worth a line in the plugin's log.
     Warn(String),
     Failed(Failure),

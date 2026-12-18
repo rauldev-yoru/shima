@@ -16,9 +16,9 @@
 pub use shima_core::protocol::{InitializeParams, RpcError};
 pub use shima_core::view;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use shima_core::protocol::{self as p, Code, Frame, Incoming, Info, InitializeResult, Msg};
-use shima_core::view::{AlertSpec, View, VIEW_SCHEMA};
+use shima_core::view::{AlertSpec, VIEW_SCHEMA, View};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -188,7 +188,8 @@ fn handle(line: &[u8], name: &str, version: &str) -> Step {
         "shutdown" => return Step::Shutdown(id),
         "initialize" => match serde_json::from_value::<InitializeParams>(params) {
             Ok(init) if init.protocol_version == p::PROTOCOL_VERSION => {
-                let r = InitializeResult { protocol_version: p::PROTOCOL_VERSION, capabilities: json!({}), plugin_info: Info { name: name.into(), version: version.into() } };
+                let r =
+                    InitializeResult { protocol_version: p::PROTOCOL_VERSION, capabilities: json!({}), plugin_info: Info { name: name.into(), version: version.into() } };
                 (Ok(json!(r)), Step::Start(init))
             }
             Ok(init) => (Err(p::version_mismatch(init.protocol_version.into())), Step::Continue),

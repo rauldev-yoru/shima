@@ -3,7 +3,7 @@
 //! so the Windows renderer only paints what this module decided.
 
 use crate::icons;
-use crate::theme::{contrast, font_size, gap, Rgba, Theme};
+use crate::theme::{Rgba, Theme, contrast, font_size, gap};
 use crate::time::{self, Clock, Lang};
 use crate::view::*;
 
@@ -78,13 +78,48 @@ impl Rect {
 /// (for the contrast check).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prim {
-    Fill { rect: Rect, radius: f32, color: Rgba },
-    Circle { cx: f32, cy: f32, r: f32, color: Rgba },
+    Fill {
+        rect: Rect,
+        radius: f32,
+        color: Rgba,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color: Rgba,
+    },
     /// Stroked arc; `from`/`sweep` in turns, clockwise from 12 o'clock.
-    Arc { cx: f32, cy: f32, r: f32, width: f32, from: f32, sweep: f32, color: Rgba },
-    Text { rect: Rect, text: String, font: Font, align: Align, max_lines: u8, color: Rgba, bg: Rgba },
-    Glyph { rect: Rect, cp: u32, size: f32, color: Rgba, bg: Rgba },
-    Image { rect: Rect, src: String, shape: ImageShape },
+    Arc {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        width: f32,
+        from: f32,
+        sweep: f32,
+        color: Rgba,
+    },
+    Text {
+        rect: Rect,
+        text: String,
+        font: Font,
+        align: Align,
+        max_lines: u8,
+        color: Rgba,
+        bg: Rgba,
+    },
+    Glyph {
+        rect: Rect,
+        cp: u32,
+        size: f32,
+        color: Rgba,
+        bg: Rgba,
+    },
+    Image {
+        rect: Rect,
+        src: String,
+        shape: ImageShape,
+    },
 }
 
 impl Prim {
@@ -957,7 +992,8 @@ mod tests {
     #[test]
     fn page_grows_with_content_and_drops_what_does_not_fit() {
         let th = Theme::dark();
-        let rows = |n: usize| (0..n).map(|i| json!({"type": "row", "id": format!("r{i}"), "title": "Fila", "action": {"kind": "command", "id": "x"}})).collect::<Vec<_>>();
+        let rows =
+            |n: usize| (0..n).map(|i| json!({"type": "row", "id": format!("r{i}"), "title": "Fila", "action": {"kind": "command", "id": "x"}})).collect::<Vec<_>>();
         let small = view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": rows(1)}]}));
         let f = page(&tabs(&[&small]), 0, &small, &small.pages[0], false, &ctx(&th));
         assert_eq!(f.h, PAGE_MIN_H);

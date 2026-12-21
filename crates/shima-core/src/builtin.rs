@@ -1,11 +1,11 @@
-//! The plugins compiled into Shima (the clock; music and Windows notifications in later phases):
+//! The plugins compiled into Shima (the clock, music; Windows notifications in a later phase):
 //! their manifests, embedded, so the island and shima-settings list the same ones. They are
 //! trusted (part of the app: no consent dialog) but still declare what they use, and the user can
 //! turn each one off.
 
 use crate::manifest::{Manifest, parse_builtin};
 
-const MANIFESTS: &[&str] = &[include_str!("../builtins/clock.json")];
+const MANIFESTS: &[&str] = &[include_str!("../builtins/clock.json"), include_str!("../builtins/music.json")];
 
 pub fn manifests() -> Vec<Manifest> {
     MANIFESTS.iter().filter_map(|m| parse_builtin(m.as_bytes(), env!("CARGO_PKG_VERSION")).ok()).collect()

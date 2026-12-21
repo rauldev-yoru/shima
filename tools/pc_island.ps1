@@ -84,6 +84,8 @@ function Fg {
 }
 function Cap($tag) {
   Settled; Fg
+  # Fail closed: never a capture while the music built-in could show the user's music.
+  if ((Plugin 'music').state -ne 'Disabled') { "SKIPPED capture=$tag music_enabled"; return }
   $st = St; $r = $st.shape_rect; $cw = [int]($r.right - $r.left); $ch = [int]($r.bottom - $r.top)
   $bmp = [Drawing.Bitmap]::new($cw, $ch)
   $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen([int]$r.left, [int]$r.top, 0, 0, [Drawing.Size]::new($cw, $ch)); $g.Dispose()
@@ -109,6 +111,12 @@ $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
 $ap = [Diagnostics.Process]::Start($psi); $apOut = $ap.StandardOutput.ReadToEndAsync()
 if (-not $ap.WaitForExit(30000)) { $ap.Kill(); 'APPROVE_TIMEOUT'; exit 1 }
 if (-not $apOut.Result.StartsWith('OK approve hello-lazy')) { "APPROVE_FAILED $($apOut.Result.Trim())"; exit 1 }
+# The music built-in would show the user's own music on the pill (and in the captures): off here,
+# and the run stops unless that was confirmed (Cap checks it again before every capture).
+$psi.Arguments = '--disable music'
+$off = [Diagnostics.Process]::Start($psi); $offOut = $off.StandardOutput.ReadToEndAsync()
+if (-not $off.WaitForExit(30000)) { $off.Kill(); 'DISABLE_MUSIC_FAILED timeout'; exit 1 }
+if (-not $offOut.Result.StartsWith('OK')) { "DISABLE_MUSIC_FAILED $($offOut.Result.Trim())"; exit 1 }
 $proc = Start-Process -FilePath $Exe -ArgumentList $plugArgs -WorkingDirectory $root -PassThru
 $started = $proc.StartTime
 $ours = $false
@@ -132,8 +140,9 @@ try {
     Start-Sleep -Milliseconds 100
   }
   $log = Get-Content (Join-Path $data 'Local\logs\plugins\hello-fresh.log')
-  $t0 = ($log | Where-Object { $_ -match '^\d+ host spawning' } | Select-Object -First 1) -replace ' .*', ''
-  $t1 = ($log | Where-Object { $_ -match '^\d+ host started pid' } | Select-Object -First 1) -replace ' .*', ''
+  # [string]: no such line (the antivirus held the start past the wait) reads as 0, not as a crash.
+  $t0 = [string]($log | Where-Object { $_ -match '^\d+ host spawning' } | Select-Object -First 1) -replace ' .*', ''
+  $t1 = [string]($log | Where-Object { $_ -match '^\d+ host started pid' } | Select-Object -First 1) -replace ' .*', ''
   "SPAWN fresh_state=$($fresh.state) spawn_ms=$([int64]$t1 - [int64]$t0) ui_pipe_max_ms=$pingMax pings=$pings"
   foreach ($n in $names) { $pl = Plugin $n; if ($pl.pid) { $seen[[int]$pl.pid] = $n } }
 
@@ -256,13 +265,16 @@ try {
   $mutedB = (Test-Path $helloSettings) -and ((Get-Content $helloSettings -Raw) -match 'swapb')
   "BANNER_SWAP banner=$($sb.banner) tap=[$tap] menu_open=$menu muted_b=$mutedB alive=$((Plugin 'hello').alerts -contains 'swapb') raise_to_tap_ms=$tapMs"
   # B dismissed, A (warn, 6 s on the banner) comes back under the resting pointer: its time stops
-  # while hovered and runs out a few seconds after the pointer leaves.
-  [void](Invoke-Box 'banner:dismiss'); Settled
+  # while hovered and runs out a few seconds after the pointer leaves. The dismiss waits until B's
+  # frame is the one on screen and its input guard has run out (both reported by `state`), so
+  # it can't land on the frame B replaced.
+  $ready = Until { $s = St; $s.banner -eq 'hello/swapb' -and -not $s.animating -and (-not $s.guard_until_ms -or $s.guard_until_ms -lt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) } 3000
+  $dismiss = (Invoke-Box 'banner:dismiss').effect
   $back = (St).banner
   [void](Until { $false } 7000); $kept = (St).banner
   Hover-Off
   $sw5 = [Diagnostics.Stopwatch]::StartNew(); $gone = Until { -not (St).banner } 8000
-  "HOLD back=$back hovered_7s=$kept gone_after_leave=$gone leave_ms=$($sw5.ElapsedMilliseconds)"
+  "HOLD back=$back hovered_7s=$kept gone_after_leave=$gone leave_ms=$($sw5.ElapsedMilliseconds) ready=$ready dismiss=[$dismiss]"
 
   foreach ($n in $names) { $pl = Plugin $n; if ($pl.pid) { $seen[[int]$pl.pid] = $n } }
   $sw3 = [Diagnostics.Stopwatch]::StartNew()

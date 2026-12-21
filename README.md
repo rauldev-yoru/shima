@@ -2,10 +2,11 @@
 
 Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR Apache-2.0.
 
-> **Status: early (F3a).** The island paints the views of the installed plugins the user approved
+> **Status: early (F3b).** The island paints the views of the installed plugins the user approved
 > in `shima-settings.exe` (pill owner, one tab per plugin, alert banner, clicks on their actions)
 > and runs Shima's own built-in plugins on the same API: the clock (Windows' short time in the
-> pill, the long date on its page). Music comes next.
+> pill, the long date on its page) and music (the session Windows' media controls report: art and
+> title on the pill, progress and controls on its page). Synced lyrics come next.
 > Design and progress live outside this repo for now.
 
 ## Workspace
@@ -14,9 +15,10 @@ Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR 
 |---|---|
 | `crates/shima-core` | Portable core, no Windows code: view schema `view/1` (13 components + 4 layout primitives), strict validation with caps, layout in DIPs behind a `TextMeasure` trait, diff by node id, rate limits, alert queue, pill arbitration, host-advanced time. Selftest fixtures (`fixtures/*.json`). All unit-tested on Linux. |
 | `crates/shima-store` | On-disk state shared by both exes: data folders (`SHIMA_DATA_DIR` override), plugin discovery, consent / settings files, DPAPI secrets, the island pipe client. |
-| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host (processes and, in-process, the built-in plugins), pipe, `--selftest`, `--identity-check`, `--clock-check`. Does not link egui. |
+| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host (processes and, in-process, the built-in plugins), pipe, `--selftest`, `--identity-check`, `--clock-check`, `--media-check`. Does not link egui. |
 | `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe, Spanish, every widget with an accessible name): built-in and installed plugins in the user's order ("Subir" / "Bajar", "Buscar plugins", read again when the window gets the focus back), consent dialog, settings form from the manifest schema, secrets, alert mutes, quiet hours. kittest tests + PNG snapshots. |
 | `crates/shima-plugin` | Rust SDK for plugins: the loop of protocol v1 (handshake, ping, cancel, shutdown, `settings/changed`) over stdio (`run`) or an in-process link (`serve`, what built-ins use), a `Waker` for the plugin's own threads, `secrets/get|set` helpers, typed views/alerts from `shima-core`, no async runtime. |
+| `crates/shima-smtc-fixture` | Dev only, never shipped: `shima-smtc-fixture.exe`, a SILENT media session (hidden window + `ISystemMediaTransportControlsInterop::GetForWindow`) with fake metadata, a generated thumbnail and a timeline, scripted on stdin; logs the transport buttons it receives (`./dev.sh pc-music`). |
 | `examples/hello`, `examples/hello-py` | Example plugins with one setting (`greeting`, applied live) and one secret (`token`: the view only says whether it is set): Rust on the SDK and about 110 lines of stdlib Python without SDK (both take `--crash-after` / `--hang-after`; hello-py also `--flood` and `--spam`). |
 
 Plugins: spec in [`docs/plugin-protocol.md`](docs/plugin-protocol.md) (JSON-RPC 2.0 over stdio, one
@@ -31,6 +33,7 @@ message per line), JSON Schemas in `schemas/`.
 | `shima.exe --selftest <dir>` | Offscreen PNGs via a WIC bitmap (no window): the live island's surfaces composed like the window does (pill with owner / `+N` / dot, tabs with each plugin state, hover, stale, banners incl. crit, a host alert and the mute menu, the scheme question; the built-in clock's pill and page in a 12 h (en-US) and a 24 h (de-DE) locale through Windows' own formatting, checked to read `2:40 PM` / `14:40`; the empty pill; dark and high contrast) plus every `shima-core` fixture (one per component and per surface) at 96 and 144 DPI. `selftest.json` records per case: painted pixels outside the shape, content outside its layout slots (unclipped second pass), texts that overflow the height the layout gave them, minimum text contrast (>= 4.5:1) and characters no installed UI font has; once: the SVG renderer draws, the crit glyph covers >= 60 % of warn's. Exit 0 = PASS. |
 | `shima.exe --identity-check <out.json>` | Package identity, notification access and toast count (no notification text). |
 | `shima.exe --clock-check` | One JSON line: the clock's text now in the user's Windows formats (`short_time`, `long_date`, `short_time_picture`, `minute`). Reads only. |
+| `shima.exe --media-check` | JSON lines about the media sessions Windows reports, read the way the music built-in reads them: app ids (AUMIDs) and the friendly name the island shows for each (with the lookup's ms), states, rate, enabled controls, timeline numbers sampled twice 2 s apart, whether title / artist / album are set (booleans), the thumbnail's bytes and size and whether the art pipeline decodes it, and timings. Never a title, an artist or the art itself; sends nothing to the sessions. |
 | `shima.exe --settings` | Starts `shima-settings.exe` from the same folder. |
 | `shima-settings.exe [--data-dir <dir>] [--open <id>]` | The settings window, one per data folder: a second start hands its `--open` plugin to the window already open (the island's "Falta configurar" alert does this). Dev/test CLI with the same model calls: `--approve <id> [--hash <h>]` (approves only the manifest with that consent hash; default the current one), `--set <id> <key> <value>`, `--set-secret <id> <key>` (value from stdin), `--move <id> up\|down`, `--enable <id>` / `--disable <id>`; only on a test data folder (`--data-dir` or `SHIMA_DATA_DIR`), refused otherwise. |
 
@@ -56,7 +59,10 @@ the island applied it; `state` → JSON (`mode` = `pill|page|banner|confirm`, `a
 mouse): `invoke <box id>` (a click; answers the effect), `hover on|off` (the mouse arriving /
 leaving, through the same hover intent), `raise <info|warn|crit> <key> [<plugin>]` (a test alert,
 from `@dev` or on behalf of a loaded plugin, with that plugin's rank), `sim timechange|resume|intl`
-(posts that system message to the island's own window).
+(posts that system message to the island's own window). `state` also has `guard_until_ms` (until
+when clicks on a banner that just changed are ignored, Unix ms) so tests wait for it.
+`SHIMA_DEV_MUSIC_HOLD_MS=<ms>` (only with `SHIMA_DEV=1`) shortens how long a paused track keeps the
+pill (5 min), so a test sees it run out.
 
 Core rules worth knowing before F2b/F2d consume them:
 
@@ -114,6 +120,11 @@ crates/shima/src/host/spawn_std.rs  std::process stand-in (Linux tests with real
 crates/shima/src/host/log.rs        rotating plugin log (1 MiB x 3, known secrets redacted)
 crates/shima/src/host/inproc.rs     built-ins' transport: a thread per built-in, in-process link through the same gate, panic = crash
 crates/shima/src/builtin/{mod,clock}.rs  the built-in plugins (SDK plugins): the clock
+crates/shima/src/builtin/music/mod.rs    built-in music: the plugin (readings in, views out, controls to the shown session), its view, Source trait
+crates/shima/src/builtin/music/model.rs  portable: session pick, position extrapolation, republish rule, 5-min hold, late art, names (PixelPerch-derived parts)
+crates/shima/src/builtin/music/smtc.rs   Windows' media sessions (GSMTC) on an MTA thread woken by events, bounded WinRT waits, --media-check
+crates/shima/src/builtin/music/art.rs    thumbnail -> WIC (decoder by magic bytes) -> square crop -> 96 px JPEG data: URI, cached by hash
+crates/shima-smtc-fixture/src/main.rs    dev-only silent SMTC session for PC tests
 crates/shima/src/check.rs           --plugin-check conformance runner
 crates/shima-plugin/src/lib.rs      Rust SDK
 crates/shima-settings/src/{lib,model,strings,cli}.rs  settings window, its model (shared with the CLI), Spanish strings, CLI
@@ -122,6 +133,7 @@ tools/mask_capture.py               masks the corners of pc-island's screen capt
 tools/pc_plugins.ps1                PC check of the host (run by ./dev.sh pc-plugins)
 tools/pc_consent.ps1                PC check of consent, settings and secrets (run by ./dev.sh pc-consent)
 tools/pc_clock.ps1                  PC check of the built-in clock, the plugin order and the empty pill (run by ./dev.sh pc-clock)
+tools/pc_music.ps1                  PC check of the music built-in with the silent fixture (run by ./dev.sh pc-music)
 tools/measure_island.ps1            PC measurement: idle and animation RAM/CPU, WARP (default) vs hardware
 tools/test_pc.py                    path guard tests of tools/pc.py (run by ./dev.sh test)
 ```
@@ -141,7 +153,12 @@ hover intent, host alerts, settings hand-off, idle frames, focus; captures with 
 masked in `.pc-captures/`, also copied to `SHIMA_CAPTURE_COPY_DIR` when set in the environment or
 `.pc.env`), `./dev.sh pc-clock` (the built-in clock against Windows' own short time, one frame
 per minute on the minute, time/resume/format messages, hello over the clock, the plugin order
-ranking alerts through the settings CLI, the empty pill; ~2.5 min on screen), `./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
+ranking alerts through the settings CLI, the empty pill; ~2.5 min on screen), `./dev.sh pc-music`
+(the music built-in with the silent fixture session: shown on pill and page, 0 frames collapsed
+while playing, prev/toggle/next reach only the fixture, paused hold then the clock, rate,
+`--media-check`, the built-in off/on leaves no thread; the user's sessions are never sent a
+command, printed or captured; the fixture may be Windows' current session for ~30 s),
+`./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
 in a throwaway `SHIMA_DATA_DIR`) and `./dev.sh pc-show-settings` (captures of the settings window,
 never focused, on a throwaway data folder). Every command ends with `RESULT PASS|FAIL`.
 

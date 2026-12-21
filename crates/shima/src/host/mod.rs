@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// After stdin is closed (shutdown answered or timed out), how long the process gets to exit
 /// before its Job is terminated.
@@ -116,8 +116,7 @@ impl Default for Clock {
 
 impl Clock {
     pub fn now(&self) -> Now {
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        Now { mono: self.0.elapsed().as_millis() as i64, wall }
+        Now { mono: self.0.elapsed().as_millis() as i64, wall: shima_core::time::wall_ms() }
     }
 }
 

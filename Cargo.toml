@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/shima-core", "crates/shima-store", "crates/shima", "crates/shima-settings", "crates/shima-plugin", "examples/hello"]
+members = ["crates/shima-core", "crates/shima-store", "crates/shima", "crates/shima-settings", "crates/shima-plugin", "examples/hello", "crates/shima-smtc-fixture"]
 default-members = ["crates/shima-core", "crates/shima-store", "crates/shima", "crates/shima-settings", "crates/shima-plugin", "examples/hello"]
 
 [workspace.package]

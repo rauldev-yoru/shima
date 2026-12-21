@@ -33,6 +33,18 @@ impl Lang {
     }
 }
 
+/// The system clock as Unix ms (0 if it reads before 1970).
+pub fn wall_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// A monotonic clock in ms from an arbitrary origin, for deadlines a wall-clock step must not move.
+pub fn mono_ms() -> i64 {
+    // Process-wide and set once: an origin, not state.
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64
+}
+
 /// RFC 3339 / ISO-8601 date-time with offset (`2026-12-17T14:39:51-05:00`, `...Z`) → Unix ms.
 pub fn parse_iso(s: &str) -> Option<i64> {
     let b = s.as_bytes();

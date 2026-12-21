@@ -469,6 +469,7 @@ impl App {
                 dpi: self.dpi,
                 frames_rendered_total: self.frames_total,
                 frames_since_idle: self.frames_since_idle,
+                guard_until_ms: self.armed_at.checked_duration_since(Instant::now()).map(|d| self.ticks.now().wall + d.as_millis() as i64),
                 timer_frames: self.timer_frames,
                 timer_due_ms: self.timer_due,
                 last_frame_ms: self.last_frame_ms,

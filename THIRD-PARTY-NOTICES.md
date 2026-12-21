@@ -39,8 +39,42 @@ SOFTWARE.
 
 ## PixelPerch (MIT)
 
-Source: https://github.com/Rover1218/PixelPerch. Read as a reference for the island
-architecture (and the tab row of the expanded view) only; no PixelPerch code is included.
+Source: https://github.com/Rover1218/PixelPerch (commit `c73b927`). Read as a reference for the
+island architecture (and the tab row of the expanded view). The music built-in adapts some of its
+code: `estimate_position`, `steady_position`, `pick_session`, `choose_art` (with its late-art
+retry rule), `app_name` and `artist_and_album` from `src/music/{timeline,panel,session}.rs`,
+now in `crates/shima/src/builtin/music/model.rs` (positions in Unix ms, sessions keyed by the
+session object, the retries driven by the music thread's own wait instead of a thread per retry;
+`app_name` checks WebView2 before Edge and keeps an exe's stem as it is). `subscribe` (the three
+event tokens per session, removed when the session goes) and `read_thumbnail` (thumbnail →
+`OpenReadAsync` → size cap → `DataReader`) from `src/music/session.rs` are followed by `subscribe`/
+`unsubscribe` and `thumbnail` in `crates/shima/src/builtin/music/smtc.rs` (every WinRT wait bounded
+and cancelled instead of blocking).
+Its threading model is not used.
+
+```
+MIT License
+
+Copyright (c) 2026 Rover1218
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Other references (no code copied)
 

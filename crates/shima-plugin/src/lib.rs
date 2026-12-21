@@ -484,6 +484,12 @@ pub fn run<P: Plugin>(name: &str, version: &str, plugin: P) -> i32 {
 /// Serve the plugin over `link` until the host closes it (EOF). Returns the exit code. Sets the
 /// link's [`Stop`] on the way out, panics included.
 pub fn serve<P: Plugin>(name: &str, version: &str, mut plugin: P, link: Link) -> i32 {
+    serve_dyn(name, version, &mut plugin, link)
+}
+
+/// One copy of the loop for every plugin type: each built-in in shima.exe would otherwise add its
+/// own monomorphized loop (~12 KB each in the shipped build).
+fn serve_dyn(name: &str, version: &str, plugin: &mut dyn Plugin, link: Link) -> i32 {
     let _stop = StopOnExit(link.stop.clone());
     let mut host = Host::new(link);
     let (mut next_tick, mut started) = (None::<Instant>, false);

@@ -59,7 +59,7 @@ pub struct System;
 
 impl Env for System {
     fn now_ms(&self) -> i64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+        shima_core::time::wall_ms()
     }
 
     fn notify(&self, n: &Notice) -> Outcome {

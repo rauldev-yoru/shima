@@ -6,6 +6,7 @@ use crate::alerts::MuteFor;
 use crate::icons;
 use crate::theme::{Rgba, Theme, contrast, font_size, gap};
 use crate::time::{self, Clock, Lang, LocalFormat};
+use crate::validate::{MAX_RATE, MIN_RATE};
 use crate::view::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -511,7 +512,8 @@ impl<'a> Builder<'a> {
                 self.button(n, path, Rect::new(x, y, bw, 28.0), b, b.style);
                 28.0
             }
-            Kind::NowPlaying(np) => self.now_playing(path, x, y, w, np),
+            // Its controls are named after its explicit id, like a button's box.
+            Kind::NowPlaying(np) => self.now_playing(n.id.as_deref().unwrap_or(path), x, y, w, np),
             Kind::Image(i) => {
                 let s = i.size as f32;
                 self.f.prims.push(Prim::Image { rect: Rect::new(x, y, s, s), src: i.src.clone(), shape: i.shape });
@@ -814,10 +816,14 @@ impl<'a> Builder<'a> {
         let Some(dur) = np.duration_s else { return (ty - y).max(48.0) };
         let mut pos = np.position_s.unwrap_or(0.0);
         if np.playing {
-            pos += (self.ctx.clock.now_ms - self.ctx.received_ms).max(0) as f64 / 1000.0;
+            // Clamped again although validated: a view built in-process skips validation, and an
+            // out-of-range rate would put the next frame at infinity (and the sum past i64).
+            let rate = np.rate.filter(|r| r.is_finite()).unwrap_or(1.0).clamp(MIN_RATE, MAX_RATE);
+            pos += self.ctx.clock.now_ms.saturating_sub(self.ctx.received_ms).max(0) as f64 / 1000.0 * rate;
             let ms = (pos * 1000.0) as i64;
             if pos < dur {
-                self.next(Some(self.ctx.clock.now_ms + 1000 - ms.rem_euclid(1000)));
+                // The shown second turns over after (1000 - ms % 1000) media ms = that / rate wall ms.
+                self.next(Some(self.ctx.clock.now_ms.saturating_add(((1000 - ms.rem_euclid(1000)) as f64 / rate).ceil() as i64)));
             }
         }
         let pos = pos.min(dur);
@@ -1426,7 +1432,7 @@ mod tests {
     #[test]
     fn now_playing_without_duration_reserves_its_text_lines() {
         let th = Theme::dark();
-        let v = one_page(json!([{"type": "now_playing", "title": "Canción", "artist": "Ado", "lyric_line": "letra"}]));
+        let v = one_page(json!([{"type": "now_playing", "title": "Canción", "artist": "Artist", "lyric_line": "letra"}]));
         let f = page_of(&v, &ctx(&th));
         let lyric_bottom = f.prims.iter().find_map(|p| match p {
             Prim::Text { rect, text, .. } if text == "letra" => Some(rect.bottom()),
@@ -1434,6 +1440,29 @@ mod tests {
         });
         let reserved = f.boxes.iter().find(|b| b.id == "a/0").map(|b| b.rect.bottom());
         assert!(lyric_bottom.unwrap() <= reserved.unwrap());
+    }
+
+    #[test]
+    fn now_playing_advances_at_its_rate_redraws_when_the_shown_second_turns_and_names_its_controls() {
+        let th = Theme::dark();
+        let np =
+            |rate| one_page(json!([{"type": "now_playing", "id": "np7", "title": "t", "playing": true, "position_s": 0, "duration_s": 60, "rate": rate, "toggle": "t"}]));
+        let mut c = ctx(&th);
+        c.received_ms -= 10_000;
+        let f = page_of(&np(1.5), &c);
+        assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text == "0:15")));
+        assert_eq!(f.next_change, Some(c.clock.now_ms + 667), "1000 media ms at 1.5x");
+        assert!(f.boxes.iter().any(|b| b.id == "np7/Pause"), "controls are named after the node's id");
+        for rate in [0.0, 1e-9, 16.5] {
+            let bad = json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": [{"type": "now_playing", "title": "t", "rate": rate}]}]});
+            assert!(parse_view(&serde_json::to_vec(&bad).unwrap(), None).is_err(), "rate {rate}");
+        }
+        // A rate that skipped validation (a view built in-process) still gives a finite next frame.
+        let mut tiny = np(1.0);
+        let Kind::NowPlaying(n) = &mut tiny.pages[0].body[0].kind else { panic!() };
+        n.rate = Some(1e-300);
+        let c = ctx(&th);
+        assert_eq!(page_of(&tiny, &c).next_change, Some(c.clock.now_ms + 16_000), "clamped to 1/16x");
     }
 
     #[test]

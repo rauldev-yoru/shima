@@ -11,19 +11,23 @@ pub const ID: &str = "clock";
 
 struct Clock;
 
-/// The clock's only view; `es`: page title in Spanish (the host's locale), else English.
+/// The clock's only view; `es`: page title in Spanish (the host's locale), else English. Parsed
+/// from text through the same `from_slice` the host validates views with: `json!` + `from_value`
+/// cost ~33 KB of the shipped exe (the macro's code plus a Value deserializer per view type).
 pub fn view(es: bool) -> View {
-    let v = serde_json::json!({"shima": "view/1", "rev": 1,
-        "pill": {"relevance": 0, "center": {"type": "time", "id": "time", "format": "clock"}},
-        "pages": [{"id": "today", "title": if es { "Reloj" } else { "Clock" }, "icon": {"glyph": "Clock"}, "body": [
-            {"type": "time", "id": "now", "format": "clock", "style": "title"},
-            {"type": "time", "id": "date", "format": "date", "style": "body", "tone": "secondary"}]}]});
-    serde_json::from_value(v).expect("the clock's view is a valid view/1")
+    let v = format!(
+        r#"{{"shima":"view/1","rev":1,"pill":{{"relevance":0,"center":{{"type":"time","id":"time","format":"clock"}}}},
+        "pages":[{{"id":"today","title":"{}","icon":{{"glyph":"Clock"}},"body":[
+        {{"type":"time","id":"now","format":"clock","style":"title"}},
+        {{"type":"time","id":"date","format":"date","style":"body","tone":"secondary"}}]}}]}}"#,
+        if es { "Reloj" } else { "Clock" }
+    );
+    serde_json::from_slice(v.as_bytes()).expect("the clock's view is a valid view/1")
 }
 
 impl Plugin for Clock {
     fn start(&mut self, host: &mut Host, init: &InitializeParams) -> Option<Duration> {
-        host.update(view(!init.locale.to_ascii_lowercase().starts_with("en")));
+        host.update(view(super::is_es(&init.locale)));
         None
     }
 

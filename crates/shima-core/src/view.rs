@@ -412,6 +412,9 @@ pub struct NowPlaying {
     pub duration_s: Option<f64>,
     #[serde(default)]
     pub playing: bool,
+    /// Playback speed the host advances `position_s` with while `playing` (default 1).
+    #[serde(default)]
+    pub rate: Option<f64>,
     #[serde(default)]
     pub lyric_line: Option<String>,
     /// `command` ids sent back to the plugin by the transport buttons.

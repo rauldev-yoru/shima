@@ -63,19 +63,29 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
+    "Media",
+    "Media_Control",
+    "Storage",
+    "Storage_Streams",
     "UI",
     "UI_Notifications",
     "UI_Notifications_Management",
     "UI_ViewManagement",
 ] }
 windows-numerics = "0.3"
+# The music built-in's album art as a `data:` URI.
+base64 = "0.22"
 # Async WinRT types (IAsyncOperation, AsyncStatus) live here since windows 0.61; same version
 # as the one windows 0.62 depends on.
 windows-future = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+base64 = "0.22"
 shima-store = { path = "../shima-store", features = ["test-util"] }
 shima-core = { path = "../shima-core", features = ["fixtures", "test-util"] }
 

@@ -296,6 +296,9 @@ pub struct Snapshot {
     pub frames_rendered_total: u64,
     /// Frames since the island last settled (0 = nothing drawn while idle).
     pub frames_since_idle: u64,
+    /// Until when clicks on the banner or the question are ignored after it changed (Unix ms;
+    /// `None` = not armed): a test waits for it instead of guessing the 400 ms.
+    pub guard_until_ms: Option<i64>,
     /// Frames drawn by a one-shot timer (the clock's minute, a countdown, a banner leaving).
     pub timer_frames: u64,
     /// When that timer fires next (Unix ms; `None` = not armed).
@@ -333,6 +336,7 @@ impl Snapshot {
             "dpi": self.dpi,
             "frames_rendered_total": self.frames_rendered_total,
             "frames_since_idle": self.frames_since_idle,
+            "guard_until_ms": self.guard_until_ms,
             "timer_frames": self.timer_frames,
             "timer_due_ms": self.timer_due_ms,
             "last_frame_ms": self.last_frame_ms,

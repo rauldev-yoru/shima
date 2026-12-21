@@ -11,7 +11,9 @@
   started is closed (quit, then killed after 5 s). Prints `SAMPLE`/`RESULT {json}` lines per
   driver and a summary table. Read-only probes only: no input injection, nothing outside the
   exe's dir. -Captures adds the F0 checks (click-through hit test + screen captures of the shape
-  rect only).
+  rect only), in a throwaway SHIMA_DATA_DIR with the music built-in disabled first (confirmed, or
+  the run stops; each capture is skipped unless it is still Disabled; needs shima-settings.exe
+  beside the exe).
 
   -Plugins <folder>... (relative to the script's folder) loads those plugins with `--plugin`
   (SHIMA_DEV=1, a throwaway SHIMA_DATA_DIR removed at the end) and waits until they run and
@@ -31,10 +33,21 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $Exe)) { "NO_EXE $Exe"; exit 1 }
 $data = Join-Path (Split-Path $Exe) 'measure-run'
-if ($Plugins.Count -gt 0) {
+# Captures run in a throwaway data folder too: there the music built-in is switched off first.
+if ($Plugins.Count -gt 0 -or $Captures) {
   if (Test-Path $data) { Remove-Item $data -Recurse -Force }
   $env:SHIMA_DATA_DIR = $data
-  $env:SHIMA_DEV = '1'
+}
+if ($Plugins.Count -gt 0) { $env:SHIMA_DEV = '1' }
+if ($Captures) {
+  # The music built-in would show the user's own music in the captures: off, confirmed, or no run.
+  $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path (Split-Path $Exe) 'shima-settings.exe')
+  $psi.Arguments = '--disable music'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
+  $off = $null; try { $off = [Diagnostics.Process]::Start($psi) } catch { }
+  if (-not $off) { 'DISABLE_MUSIC_FAILED no shima-settings.exe'; exit 1 }
+  $offOut = $off.StandardOutput.ReadToEndAsync()
+  if (-not $off.WaitForExit(30000)) { $off.Kill(); 'DISABLE_MUSIC_FAILED timeout'; exit 1 }
+  if (-not $offOut.Result.StartsWith('OK')) { "DISABLE_MUSIC_FAILED $($offOut.Result.Trim())"; exit 1 }
 }
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
@@ -69,6 +82,9 @@ function Snap($proc) {
 }
 
 function Cap($tag) {
+  # Fail closed: never a capture while the music built-in could show the user's music.
+  $music = (Q 'plugins') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.id -eq 'music' }
+  if ($music.state -ne 'Disabled') { return "SKIPPED capture=$tag music_enabled" }
   $st = (Q 'state') | ConvertFrom-Json
   $r = $st.shape_rect; $cw = [int]($r.right - $r.left); $ch = [int]($r.bottom - $r.top)
   $bmp = [Drawing.Bitmap]::new($cw, $ch)
@@ -197,7 +213,7 @@ try {
     if ($r) { "RESULT " + ($r | ConvertTo-Json -Compress); $results += $r }
   }
 } finally {
-  if ($Plugins.Count -gt 0) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($Plugins.Count -gt 0 -or $Captures) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
 }
 "REFRESH_HZ " + ((Get-CimInstance Win32_VideoController | ForEach-Object { $_.CurrentRefreshRate }) -join ',')
 $results | Format-Table driver, renderer, idle_private_mb, idle_ws_mb, idle_cpu_ms, idle_frames, anim_peak_private_mb, anim_peak_ws_mb, anim_cpu_ms_per_frame, took_foreground -AutoSize | Out-String -Width 200

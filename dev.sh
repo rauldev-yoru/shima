@@ -55,6 +55,23 @@
 #                               messages re-arm the minute timer without drawing; the clock off too,
 #                               the pill is empty. Island on screen ~2.5 min, never focused; captures
 #                               of the shape only, corners masked, into .pc-captures/
+#   ./dev.sh pc-music           build-win + the dev-only shima-smtc-fixture -> pc-stop -> push
+#                               shima.exe, shima-settings.exe, the fixture and tools/pc_music.ps1
+#                               -> on the PC, in a throwaway SHIMA_DATA_DIR: the island, then the
+#                               fixture (a SILENT media session with fake metadata; it may be
+#                               Windows' current session for ~30 s): it is shown (pill art +
+#                               title, page with progress and controls), 0 frames collapsed while
+#                               playing, a track change through Changing (300 ms gap) goes
+#                               straight to the new track: 1-2 frames, 1 view, the pause glyph
+#                               never on screen (sampled every 50 ms; SKIP when another session
+#                               takes the pill meanwhile), prev/toggle/next reach the fixture (only through the box
+#                               of the fixture's own node), paused -> 0 frames and, after a hold
+#                               shortened by SHIMA_DEV_MUSIC_HOLD_MS, the clock owns the pill
+#                               (skipped when another session plays: it is shown instead), rate
+#                               1.5, --media-check, the fixture quits -> gone, the built-in off/on
+#                               3 times leaves no thread behind (Stop token), no focus taken,
+#                               nothing left. The user's sessions get no command and are never
+#                               printed or captured (captures only while the fixture is shown)
 #   ./dev.sh pc-plugins         build-win -> pc-stop -> push shima.exe, tools/pc_plugins.ps1 and 6
 #                               plugin folders (hello, hello-crashy = --crash-after 0, hello-hang =
 #                               --hang-after 0, hello-py, hello-flood = hello-py --flood, hello-spam
@@ -261,7 +278,7 @@ cmd_pc_selftest() {
     line FAIL pc-selftest "no selftest.json" "$T0"; return 1
   fi
   local summary result
-  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) clock_reads=[\([.clock_reads[] | "\(.locale)=\(.text):\(.pass)"] | join(","))] time_pictures=[\([.time_pictures[] | "\(.text):\(.pass)"] | join(","))] max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
+  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) clock_reads=[\([.clock_reads[] | "\(.locale)=\(.text):\(.pass)"] | join(","))] time_pictures=[\([.time_pictures[] | "\(.text):\(.pass)"] | join(","))] music_reads=[\([.music_reads[] | "\(.case | ltrimstr("live-")):\(.pass)"] | join(","))] max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
   result=$(jq -r .result "$json")
   echo "SELFTEST $json"
   [ "$result" = PASS ] || rc=1
@@ -540,11 +557,12 @@ cmd_pc_island() {
   check pc-island-banner BANNER 'crit=@dev/demo/banner mute_control=False dismiss=\[dismiss @dev/demo\] after=pill/ mute=\[mute hello/demo2 OneHour\] end=pill'
   # The HIGH finding: A's mute menu open, B takes the banner, a click where "Siempre" was.
   check pc-island-banner-swap BANNER_SWAP 'banner=hello/swapb tap=\[ignored: the surface just changed under the pointer\] menu_open=False muted_b=False alive=True'
-  check pc-island-hold HOLD 'back=hello/swapa hovered_7s=hello/swapa gone_after_leave=True'
+  check pc-island-hold HOLD 'back=hello/swapa hovered_7s=hello/swapa gone_after_leave=True .* ready=True dismiss=\[dismiss hello/swapb\]'
   check pc-island-quit QUIT 'exited=True'
   check pc-island-left LEFT 'pids=\[\]'
   check pc-island-focus FOREGROUND 'taken=False'
   if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-island-killed "" "$(now)"; rc=1; fi
+  if grep -q '^SKIPPED capture=.* music_enabled' <<<"$out"; then line FAIL pc-island-music-off "$(grep -c '^SKIPPED capture=.* music_enabled' <<<"$out") captures skipped: music not disabled" "$(now)"; rc=1; fi
   # The VISIBLE line's revs: hello publishes while its page is on screen, and only then.
   local revs; revs=$(grep -o 'rev=[0-9]*->[0-9]*' <<<"$(grep '^VISIBLE' <<<"$out")")
   local r0=${revs#rev=}; r0=${r0%->*}; local r1=${revs##*->}
@@ -607,6 +625,7 @@ cmd_pc_clock() {
   check pc-clock-focus FOREGROUND 'taken=False'
   check pc-clock-cleanup CLEANUP 'data_removed=True'
   if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-clock-killed "" "$(now)"; rc=1; fi
+  if grep -q '^SKIPPED capture=.* music_enabled' <<<"$out"; then line FAIL pc-clock-music-off "$(grep -c '^SKIPPED capture=.* music_enabled' <<<"$out") captures skipped: music not disabled" "$(now)"; rc=1; fi
   t0=$(now)
   local caps="$CAPTURES/clock-$(date +%Y%m%d-%H%M%S)"
   local copy; copy=$(pc_env SHIMA_CAPTURE_COPY_DIR)
@@ -614,6 +633,76 @@ cmd_pc_clock() {
   if grep -q '^CAPTURE' <<<"$saved"; then line PASS pc-clock-captures "pngs=$(grep -c "^CAPTURE $caps" <<<"$saved") dir=$caps" "$t0"
   else echo "$saved"; line FAIL pc-clock-captures "" "$t0"; rc=1; fi
   if [ $rc -eq 0 ]; then line PASS pc-clock "log=$log" "$T0"; else line FAIL pc-clock "log=$log" "$T0"; fi
+  return $rc
+}
+
+cmd_pc_music() {
+  local T0 t0 out rc=0; T0=$(now)
+  build_win pc-build || return 1
+  t0=$(now)
+  if cargo xwin build --profile $PROFILE --target $TARGET -p shima-smtc-fixture --color never >"$LOG_DIR/xwin-fixture.log" 2>&1; then
+    line PASS pc-build-fixture "shima-smtc-fixture.exe=$(stat -c %s "$TARGET_DIR/$TARGET/$PROFILE/shima-smtc-fixture.exe")" "$t0"
+  else grep -E '^error' -A8 "$LOG_DIR/xwin-fixture.log" | head -40; line FAIL pc-build-fixture "log=$LOG_DIR/xwin-fixture.log" "$t0"; return 1; fi
+  cmd_pc_stop || return 1
+  $PC stop "$PC_SUBDIR\\shima-smtc-fixture.exe" >/dev/null 2>&1
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" "$TARGET_DIR/$TARGET/$PROFILE/shima-smtc-fixture.exe" tools/pc_music.ps1 || return 1
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_music.ps1"
+  t0=$(now)
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 240 2>&1 | tr -d '\r')
+  local log="$LOG_DIR/pc-music.log"
+  echo "$out" >"$log"
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    # The orphaned script would keep the island and the fixture running (see pc-plugins).
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_SUBDIR\\shima-smtc-fixture.exe" --force 2>&1 | tail -1
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\music-run" --out "$LOG_DIR/music-run-leftover" --remove 2>&1 | tail -1
+    line FAIL pc-music-run "exec timed out; script, fixture, island and data removed log=$log" "$t0"; return 1
+  fi
+  grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-music-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-music-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-music-fixture FIXTURE 'ready=\[READY pid=[0-9]+ aumid=Shima.SmtcFixture\] setup=\[OK track 1;OK art on;OK buttons 1 1;OK timeline 10 180;OK play\]'
+  check pc-music-shown SHOWN 'fixture=True id=np[0-9]+ playing=True art=True pill=True pill_art=True pause_glyph=False app=Shima.SmtcFixture controls=True,True,True position=[0-9.,]+ duration=180'
+  check pc-music-owner OWNER 'owner=music mode=pill'
+  check pc-music-idle-playing IDLE_PLAYING 'frames=0 animations=0 mode=pill'
+  # A track change through Changing: one or two frames, one view, never the pause glyph.
+  if grep -q '^TRANSITION skipped' <<<"$out"; then line SKIP pc-music-transition "$(grep -o '^TRANSITION.*' <<<"$out" | sed 's/^TRANSITION //')" "$(now)"
+  else check pc-music-transition TRANSITION 'fx=\[OK transition 2 300\] samples=[1-9][0-9]* frames=[12] revs=1 pause_seen=False title2=True playing=True art=True pill_art=True mode=pill'; fi
+  check pc-music-page PAGE 'tab=music frames_3s=[1-9][0-9]* controls=Previous,Pause,Next'
+  check pc-music-next INVOKE_NEXT 'result=\[invoke music next\.[0-9]+ -> BUTTON next\]'
+  check pc-music-toggle INVOKE_PAUSE 'result=\[invoke music toggle\.[0-9]+ -> BUTTON pause\]'
+  check pc-music-prev INVOKE_PREVIOUS 'result=\[invoke music prev\.[0-9]+ -> BUTTON previous\]'
+  check pc-music-media-check MEDIA_CHECK 'exit=0 lines=[0-9]+ fixture_decoded=True fixture_playing=True fixture_app=True'
+  if grep -q '^HOLD skipped' <<<"$out"; then
+    # Another session played: shown at once when the fixture paused (M1), so the hold can't be watched.
+    check pc-music-paused PAUSED 'fx=\[OK pause\] owner=music fixture_shown=False frames=0'
+    line SKIP pc-music-hold "$(grep -o '^HOLD.*' <<<"$out" | sed 's/^HOLD //')" "$(now)"
+  else
+    check pc-music-paused PAUSED 'fx=\[OK pause\] owner=music pill=True pause_glyph=True frames=0'
+    check pc-music-hold HOLD 'owner=clock released=True .* pill_claim=False still_shown=True'
+  fi
+  check pc-music-resumed RESUMED 'fx=\[OK play\] owner=music back=True'
+  check pc-music-rate RATE 'fx=\[OK rate 1.5\] view_rate=1.5'
+  check pc-music-gone GONE 'fx=\[OK quit\] exited=True fixture_secs=([0-9]|[1-3][0-9]) gone=True'
+  # Each off/on of the built-in ends its SMTC thread with the run: counted by thread name (our
+  # own threads only, not the system's pools), one while it runs, none while it is disabled.
+  local st; st=$(grep '^STOP_TOKEN' <<<"$out" | tail -1)
+  if grep -qE 'smtc_before=1 smtc_disabled=0 smtc_after_3_cycles=1 music_before=([0-9]+) music_disabled=0 music_after_3_cycles=\1 appinfo_live=[0-2] .*state=Running' <<<"$st"; then line PASS pc-music-stop-token "${st#STOP_TOKEN }" "$(now)"
+  else line FAIL pc-music-stop-token "${st:-no STOP_TOKEN line}" "$(now)"; rc=1; fi
+  check pc-music-quit QUIT 'exited=True'
+  check pc-music-left LEFT 'pids=\[\]'
+  check pc-music-focus FOREGROUND 'taken=False'
+  check pc-music-cleanup CLEANUP 'data_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-music-killed "" "$(now)"; rc=1; fi
+  grep '^SKIPPED' <<<"$out"
+  t0=$(now)
+  local caps="$CAPTURES/music-$(date +%Y%m%d-%H%M%S)"
+  local copy; copy=$(pc_env SHIMA_CAPTURE_COPY_DIR)
+  local saved; saved=$(python3 tools/mask_capture.py "$log" "$caps" ${copy:+"$copy"} 2>&1)
+  if grep -q '^CAPTURE' <<<"$saved"; then line PASS pc-music-captures "pngs=$(grep -c "^CAPTURE $caps" <<<"$saved") dir=$caps" "$t0"
+  else echo "$saved"; line FAIL pc-music-captures "" "$t0"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-music "log=$log" "$T0"; else line FAIL pc-music "log=$log" "$T0"; fi
   return $rc
 }
 
@@ -667,6 +756,7 @@ case "${1:-}" in
   pc-consent) cmd_pc_consent ;;
   pc-island) cmd_pc_island ;;
   pc-clock) cmd_pc_clock ;;
+  pc-music) cmd_pc_music ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
   pc-measure) shift; cmd_pc_measure "$@" ;;

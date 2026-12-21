@@ -24,6 +24,10 @@ pub const MAX_IMAGE_BYTES: usize = 256 * 1024;
 pub const MAX_IMAGE_PX: u32 = 128;
 /// Explicit ids (nodes, pages, alert actions) and `command` ids.
 pub const MAX_ID_BYTES: usize = 128;
+/// `now_playing.rate`: players offer 1/16x to 16x; NaN and infinities fail the range too. The floor
+/// keeps the host's "next shown second" (1000 ms / rate) a few seconds away, not at infinity.
+pub const MIN_RATE: f64 = 1.0 / 16.0;
+pub const MAX_RATE: f64 = 16.0;
 const BADGE_MAX_CHARS: usize = 4;
 const RING_MAX_CHARS: usize = 6;
 /// Schemes that hand control to the shell, a browser context, a help/archive viewer or a remote
@@ -287,7 +291,7 @@ fn slot_allows(slot: &str, ty: &str) -> bool {
     match slot {
         "leading" | "minimal" => matches!(ty, "icon" | "dot" | "ring" | "image"),
         "center" => matches!(ty, "text" | "time" | "now_playing"),
-        _ => matches!(ty, "badge" | "dot" | "ring" | "time" | "text"),
+        _ => matches!(ty, "badge" | "dot" | "ring" | "time" | "text" | "icon"),
     }
 }
 
@@ -499,7 +503,8 @@ impl Walker<'_> {
                 if let Some(art) = &np.art {
                     decode_image_src(&art.src)?;
                 }
-                if np.position_s.is_some_and(|p| !p.is_finite() || p < 0.0) || np.duration_s.is_some_and(|d| !d.is_finite() || d <= 0.0) {
+                let bad_rate = np.rate.is_some_and(|r| !(MIN_RATE..=MAX_RATE).contains(&r));
+                if np.position_s.is_some_and(|p| !p.is_finite() || p < 0.0) || np.duration_s.is_some_and(|d| !d.is_finite() || d <= 0.0) || bad_rate {
                     return Err(Invalid::BadValue(at.clone()));
                 }
             }
@@ -669,6 +674,8 @@ mod tests {
         };
         assert!(check(pill("center", text("2 esperan"))).is_ok());
         assert_eq!(check(pill("leading", text("x"))), Err(Invalid::BadValue("pill.leading".into())));
+        // A state glyph on the right (music's pause).
+        assert!(check(pill("trailing", json!({"type": "icon", "glyph": "Pause", "size": 16, "label": "Paused"}))).is_ok());
     }
 
     #[test]

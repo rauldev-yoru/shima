@@ -24,12 +24,18 @@
 use super::locale::WinFormat;
 use super::paint::{Body, ICON_FAMILY, Painter, TEXT_FAMILY, find_font};
 use super::render::{pcwstr, wide};
+use crate::builtin::music::{
+    self,
+    art::Art,
+    model::{Controls, Shown, Snap},
+};
 use crate::host::{Face, HOST_SOURCE, Health};
 use crate::strings;
 use crate::ui::{Question, Scene, Ui};
 use serde_json::{Value, json};
 use shima_core::alerts::{AlertQueue, Presence};
 use shima_core::fixtures::{all, compose};
+use shima_core::icons;
 use shima_core::layout::{self, BannerState, Ctx, Frame, Prim, Rect};
 use shima_core::pill::PillBoard;
 use shima_core::theme::{MIN_CONTRAST, Rgba, Theme};
@@ -367,7 +373,36 @@ impl LiveWorld {
                     {"type": "button", "id": "copy", "text": "Copiar", "action": {"kind": "copy", "text_to_copy": "hola"}}]}]}]}))?;
         let other = live_view(json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 5, "center": {"type": "text", "text": "x"}},
             "pages": [{"id": "o", "title": "Python", "body": [{"type": "kv", "id": "count", "items": [{"k": "Contador", "v": "2"}]}]}]}))?;
-        Ok(LiveWorld { views: vec![hello, other, crate::builtin::clock::view(true)], svg: Arc::from(HELLO_SVG) })
+        let mut views = vec![hello, other, crate::builtin::clock::view(true)];
+        // The music built-in's own views, its art made by its real pipeline from a 16:9 picture.
+        let art = Art::new()?.uri(&test_bmp());
+        let long = "夜に駆ける ・ とても長いタイトルのテストです ・ もう一度 夜に駆ける ・ さらに続くタイトル";
+        for (art, title, duration_ms, rate, playing) in [
+            (art.clone(), "Shima Test 1", 180_000, 1.0, true),
+            (None, "Shima Test 2", 180_000, 1.0, true),
+            (art.clone(), "Shima Test (en vivo)", 0, 1.0, true),
+            (art.clone(), long, 245_000, 1.0, true),
+            (art.clone(), "Shima Test 1,5x", 180_000, 1.5, true),
+            (art, "Shima Test 1", 180_000, 1.0, false),
+        ] {
+            let snap = Snap {
+                key: 1,
+                app: "Shima.SmtcFixture".into(),
+                title: title.into(),
+                artist: "Fixture - Topic".into(),
+                playing,
+                controls: Controls { prev: true, toggle: true, next: true },
+                rate,
+                position_ms: 30_000,
+                duration_ms,
+                updated_ms: 0,
+                art,
+                ..Snap::default()
+            };
+            let shown = Shown { snap, epoch: 1, pos_ms: 30_000, at_ms: 0, paused_since: (!playing).then_some(0), stale_anchor: None };
+            views.push(live_view(serde_json::to_value(music::view(Some(&shown), true, true)).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?)?);
+        }
+        Ok(LiveWorld { views, svg: Arc::from(HELLO_SVG) })
     }
 
     fn faces(&self, cast: Cast, now: i64) -> Vec<Face<'_>> {
@@ -380,6 +415,9 @@ impl LiveWorld {
                 face("needs", "Config", Health::NeedsSettings, None, None),
             ],
             Cast::Clock(_) => vec![face("clock", "Reloj", Health::Running, Some(&self.views[2]), None)],
+            Cast::Music(i) => {
+                vec![face("clock", "Reloj", Health::Running, Some(&self.views[2]), None), face("music", "Música", Health::Running, Some(&self.views[3 + i]), None)]
+            }
             Cast::Nobody => Vec::new(),
         }
     }
@@ -391,6 +429,9 @@ impl LiveWorld {
 enum Cast {
     Demo,
     Clock(&'static str),
+    /// Only the clock and the music built-in, with its view number `n` (art, no art, no
+    /// timeline, a long CJK title, 1.5x, paused).
+    Music(usize),
     Nobody,
 }
 
@@ -401,6 +442,27 @@ struct LiveCase {
     age_ms: i64,
     alerts: Vec<(&'static str, Value)>,
     cast: Cast,
+}
+
+/// A 16:9 24-bit BMP (a video thumbnail's shape) for the music cases' art.
+fn test_bmp() -> Vec<u8> {
+    let (w, h) = (160u32, 90u32);
+    let mut b = Vec::with_capacity((54 + w * h * 3) as usize);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&(54 + w * h * 3).to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    for v in [54u32, 40, w, h] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&[1, 0, 24, 0]);
+    b.extend_from_slice(&[0; 24]);
+    for y in 0..h {
+        for x in 0..w {
+            let disc = (x as i32 - 80).pow(2) + (y as i32 - 45).pow(2) < 30 * 30;
+            b.extend_from_slice(&if disc { [0x4E, 0xC1, 0xF2] } else { [(y * 255 / h) as u8, 0x40, (x * 255 / w) as u8] });
+        }
+    }
+    b
 }
 
 fn live_cases() -> Vec<LiveCase> {
@@ -442,6 +504,16 @@ fn live_cases() -> Vec<LiveCase> {
         LiveCase { name: "live-page-clock-12h", ui: page("clock"), age_ms: 0, alerts: vec![], cast: Cast::Clock(CLOCK_12H) },
         LiveCase { name: "live-page-clock-24h", ui: page("clock"), age_ms: 0, alerts: vec![], cast: Cast::Clock(CLOCK_24H) },
         LiveCase { name: "live-pill-empty", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Nobody },
+        LiveCase { name: "live-pill-music-art", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(0) },
+        LiveCase { name: "live-page-music-art", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(0) },
+        LiveCase { name: "live-pill-music-no-art", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(1) },
+        LiveCase { name: "live-page-music-no-art", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(1) },
+        LiveCase { name: "live-page-music-no-duration", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(2) },
+        LiveCase { name: "live-pill-music-cjk", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(3) },
+        LiveCase { name: "live-page-music-cjk", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(3) },
+        // 10 s after the view at 1.5x: 0:30 + 0:15 = 0:45.
+        LiveCase { name: "live-page-music-rate", ui: page("music"), age_ms: 10_000, alerts: vec![], cast: Cast::Music(4) },
+        LiveCase { name: "live-pill-music-paused", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(5) },
     ]
 }
 
@@ -521,7 +593,7 @@ fn run_inner(out: &Path) -> Result<bool> {
     let dark = Theme::dark();
     let world = LiveWorld::new()?;
     let mut cases = Vec::new();
-    let mut clock_reads = Vec::new();
+    let (mut clock_reads, mut music_reads) = (Vec::new(), Vec::new());
     for c in live_cases() {
         let themes: Vec<(&str, &Theme)> = match c.name {
             "live-pill-owner" | "live-page-tabs" | "live-banner-actions" => vec![("", &dark), ("-hc-black", &hc_black), ("-hc-white", &hc_white)],
@@ -537,6 +609,23 @@ fn run_inner(out: &Path) -> Result<bool> {
                 let text = frame.boxes.iter().find(|b| b.id == "time").and_then(|b| b.label.clone()).unwrap_or_default();
                 let pass = CLOCK_READS.iter().any(|(l, head, tail)| *l == locale && text.starts_with(head) && text.ends_with(tail) && !text.contains(":51"));
                 clock_reads.push(json!({"locale": locale, "text": text, "pass": pass}));
+            }
+            if let Cast::Music(i) = c.cast {
+                // What the music cases must show: the art on the pill (an image, not the glyph), the
+                // pause glyph on the paused pill only (a page has its own Pause control), and the
+                // page's position advanced at the view's rate.
+                let texts: Vec<&str> = frame.prims.iter().filter_map(|p| if let Prim::Text { text, .. } = p { Some(text.as_str()) } else { None }).collect();
+                let images = frame.prims.iter().filter(|p| matches!(p, Prim::Image { .. })).count();
+                let pause = icons::codepoint("Pause");
+                let paused = frame.prims.iter().any(|p| matches!(p, Prim::Glyph { cp, .. } if Some(*cp) == pause));
+                let pass = match (c.name, i) {
+                    ("live-page-music-rate", _) => texts.contains(&"0:45"),
+                    ("live-pill-music-paused", _) => images == 1 && paused,
+                    (_, 1) => images == 0,
+                    (_, 2) if c.ui.expanded => !texts.contains(&"0:30"),
+                    _ => images == 1,
+                } && (c.ui.expanded || paused == (i == 5));
+                music_reads.push(json!({"case": c.name, "images": images, "pause_glyph": paused, "pass": pass}));
             }
         }
     }
@@ -567,6 +656,7 @@ fn run_inner(out: &Path) -> Result<bool> {
     let severity_ok = crit_px >= 0.6 * warn_px;
     all_ok &= severity_ok;
     all_ok &= clock_reads.len() == CLOCK_READS.len() && clock_reads.iter().all(|r| r["pass"] == true);
+    all_ok &= !music_reads.is_empty() && music_reads.iter().all(|r| r["pass"] == true);
     let (fixed, at) = (WinFormat::fixed(CLOCK_12H), civil(civil_ms(2027, 1, 15, 14, 5, 9, 0)));
     let time_pictures: Vec<Value> = TIME_PICTURES
         .iter()
@@ -587,6 +677,7 @@ fn run_inner(out: &Path) -> Result<bool> {
         "hostile_svgs": hostile,
         "severity_glyphs": {"warn_px": warn_px.round(), "crit_px": crit_px.round(), "pass": severity_ok},
         "clock_reads": clock_reads,
+        "music_reads": music_reads,
         "time_pictures": time_pictures,
         "system_accent": accent.map(hex),
         "cases_failed": failed(&cases),

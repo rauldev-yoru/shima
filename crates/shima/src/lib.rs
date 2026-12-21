@@ -6,10 +6,11 @@
 //! * [`host`]: the plugin host (processes, supervision, logs); a Job Object backend on Windows
 //!   and a `std::process` stand-in elsewhere, so its logic is tested on Linux; built-in plugins
 //!   run on threads through its in-process transport.
-//! * [`builtin`]: the plugins compiled into Shima (the clock), on the same SDK as any plugin.
+//! * [`builtin`]: the plugins compiled into Shima (the clock, music), on the same SDK as any plugin.
 //! * [`ui`]: what the island shows (pill, tabs, banner, scheme question), what clicks do and the
 //!   mouse's hover intent, portable and tested on Linux; [`strings`]: the island's own words.
 //! * [`check`]: `--plugin-check`, the protocol conformance runner (any OS).
+//! * `imaging` (Windows only): picture decoding shared by the painter and the music art.
 //! * `island` (Windows only): the DirectComposition + Direct2D window, the component painter
 //!   and `--selftest`.
 //! * Settings run in the separate `shima-settings.exe` (egui), so this process never links egui.
@@ -19,6 +20,8 @@ pub mod check;
 pub mod host;
 #[cfg(windows)]
 pub mod identity;
+#[cfg(windows)]
+pub mod imaging;
 #[cfg(windows)]
 pub mod island;
 pub mod model;

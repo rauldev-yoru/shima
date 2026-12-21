@@ -2768,6 +2768,7 @@ dependencies = [
 name = "shima"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "libc",
  "serde_json",
  "shima-core",
@@ -2817,6 +2818,14 @@ dependencies = [
  "shima-store",
  "windows",
  "winresource",
+]
+
+[[package]]
+name = "shima-smtc-fixture"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-future",
 ]
 
 [[package]]

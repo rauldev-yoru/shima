@@ -9,7 +9,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_BYTES: u64 = 1 << 20;
 pub const MAX_LINE: usize = 8 * 1024;
@@ -61,7 +60,7 @@ impl RotatingLog {
     /// One line: `<unix ms> <source> <text>`. Control characters but tab become U+FFFD, so a
     /// plugin can't forge extra lines. Write errors are dropped: logging never stops a plugin.
     pub fn line(&mut self, source: &str, text: &str) {
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let ms = shima_core::time::wall_ms();
         // Before cutting, so a secret straddling the cut can't leave its head behind; longest
         // first, so a secret that contains another one is replaced whole (no tail left visible).
         let mut longest_first: Vec<&str> = self.secrets.iter().map(|s| s.as_str()).collect();

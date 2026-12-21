@@ -10,6 +10,8 @@
 //!                                   matrix to PNG offscreen, with checks in `selftest.json`
 //! `shima.exe --identity-check <out.json>`  package identity + notification access report
 //! `shima.exe --clock-check`         the clock's text now in the user's Windows formats (JSON)
+//! `shima.exe --media-check`         the media sessions Windows reports: app ids, states,
+//!                                   booleans and numbers (JSON lines; never titles or art)
 //! `shima.exe --plugin-check <dir>`  protocol conformance run of one plugin (any OS)
 //! `shima.exe --settings`            start `shima-settings.exe` (egui, separate process)
 
@@ -49,6 +51,8 @@ fn main() {
         }
         #[cfg(windows)]
         Some("--clock-check") => shima::island::locale::check(),
+        #[cfg(windows)]
+        Some("--media-check") => shima::builtin::music::smtc::check(),
         #[cfg(windows)]
         Some("--identity-check") => {
             let out = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| "identity-check.json".into());

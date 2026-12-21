@@ -1,0 +1,8 @@
+{
+ "id": "music",
+ "name": "Música",
+ "description": "La canción que suena en Windows (controles multimedia del sistema): carátula y título en la pastilla, progreso y controles en su página. Solo lee las sesiones de Windows; nada sale de la PC.",
+ "shimaApi": 1,
+ "entry": "builtin",
+ "permissions": ["media"]
+}

@@ -174,6 +174,7 @@
           "description": "Known: text, icon, badge, dot, progress, ring, time, row, kv, button, now_playing, image, empty, stack, section, spacer, divider; an unknown type uses its `fallback` node or is dropped"
         },
         "id": {"type": "string", "maxLength": 128, "pattern": "^[^/:]+$"},
+        "rate": {"type": "number", "minimum": 0.0625, "maximum": 16, "description": "now_playing: playback rate the host advances the position at (1/16..16, default 1)"},
         "fallback": {"$ref": "#/$defs/node"}
       }
     },
@@ -193,7 +194,7 @@
             "relevance": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Highest owns the pill (ties: the user's plugin order). 0 (the default) = fallback claim: owns it only while no other plugin claims above 0, never counted in +N. To claim nothing, omit `pill`"},
             "leading": {"$ref": "#/$defs/node"},
             "center": {"$ref": "#/$defs/node"},
-            "trailing": {"$ref": "#/$defs/node"},
+            "trailing": {"$ref": "#/$defs/node", "description": "badge, dot, ring, time, text or icon"},
             "minimal": {"$ref": "#/$defs/node"},
             "action": {"$ref": "#/$defs/action"}
           }

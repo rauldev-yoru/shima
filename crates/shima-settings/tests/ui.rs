@@ -368,7 +368,7 @@ fn the_built_in_clock_is_listed_integrado_and_the_order_rescan_and_focus_reach_d
     assert!(h.query_by_label(s::REVOKE).is_none() && h.query_by_label(s::OPEN_FOLDER).is_none(), "a built-in is only turned off");
     // Installed plugins come before built-ins until the user moves them.
     click(&mut h, &s::move_up("Reloj"));
-    assert_eq!(f.store().island_settings().plugin_order, ["clock", "hello"]);
+    assert_eq!(f.store().island_settings().plugin_order, ["clock", "hello", "music"]);
     h.get_by_label(&s::list_item(Some(1), "Reloj", s::STATE_ENABLED, true));
     h.snapshot("builtin_order");
     click(&mut h, s::DISABLE);
@@ -385,13 +385,13 @@ fn the_built_in_clock_is_listed_integrado_and_the_order_rescan_and_focus_reach_d
     };
     copy("nuevo");
     click(&mut h, s::RESCAN);
-    h.get_by_label(&s::list_item(Some(3), "nuevo", s::STATE_PENDING, false));
+    h.get_by_label(&s::list_item(Some(4), "nuevo", s::STATE_PENDING, false));
     h.get_by_label(s::RESCAN_DONE);
     h.snapshot("rescan");
     copy("otro");
     h.event(egui::Event::WindowFocused(true));
     h.run();
-    h.get_by_label(&s::list_item(Some(4), "otro", s::STATE_PENDING, false));
+    h.get_by_label(&s::list_item(Some(5), "otro", s::STATE_PENDING, false));
     assert_eq!(env.told(), vec![Notice::IslandSettings, Notice::Reload("clock".into()), Notice::Rescan]);
 }
 
@@ -433,10 +433,11 @@ fn only_plugins_the_island_loads_are_numbered_and_a_folder_named_like_a_built_in
     let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(f.store().plugins_dir().join("hello/shima-plugin.json")).unwrap()).unwrap();
     m["id"] = "clock".into();
     std::fs::write(dir.join("shima-plugin.json"), m.to_string()).unwrap();
-    let mut h = f.harness(&env, Some("clock"));
+    let mut h = f.harness(&env, Some("music"));
     h.get_by_label(&s::list_item(Some(1), "Hello", s::STATE_APPROVED, false));
     h.get_by_label(&s::list_item(Some(2), "Reloj", s::STATE_ENABLED, true));
-    assert!(h.get_by_label(&s::move_down("Reloj")).accesskit_node().is_disabled(), "last of the ranked ones");
+    h.get_by_label(&s::list_item(Some(3), "Música", s::STATE_ENABLED, true));
+    assert!(h.get_by_label(&s::move_down("Música")).accesskit_node().is_disabled(), "last of the ranked ones");
     click(&mut h, &s::list_item(None, "clock", s::STATE_INVALID, false));
     let why = shima_settings::model::entries(f.store(), &env).into_iter().find(|e| e.id == "clock" && !e.builtin).unwrap().manifest.unwrap_err();
     h.get_by_label(&s::invalid_manifest(&why));

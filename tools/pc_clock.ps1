@@ -68,6 +68,8 @@ $fgTaken = $false
 function Fg { if ([ShimaClk]::FgPid() -eq $proc.Id) { $script:fgTaken = $true } }
 function Cap($tag) {
   Settled; Fg
+  # Fail closed: never a capture while the music built-in could show the user's music.
+  if ((Plugin 'music').state -ne 'Disabled') { "SKIPPED capture=$tag music_enabled"; return }
   $st = St; $r = $st.shape_rect; $cw = [int]($r.right - $r.left); $ch = [int]($r.bottom - $r.top)
   $bmp = [Drawing.Bitmap]::new($cw, $ch)
   $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen([int]$r.left, [int]$r.top, 0, 0, [Drawing.Size]::new($cw, $ch)); $g.Dispose()
@@ -93,6 +95,10 @@ function Reads {
 New-Item -ItemType Directory -Force (Join-Path $data 'Local\plugins') | Out-Null
 Copy-Item (Join-Path $root 'plugins\hello') (Join-Path $data 'Local\plugins\hello') -Recurse
 $approved = Run $settings '--approve hello'
+# The music built-in would show the user's own music on the pill (and in the captures): off here,
+# and the run stops unless that was confirmed (Cap checks it again before every capture).
+$musicOff = Run $settings '--disable music'
+if (-not "$musicOff".StartsWith('OK')) { "DISABLE_MUSIC_FAILED $musicOff"; exit 1 }
 # hello's first start on new bytes waits for the antivirus: taken now, before the island shows.
 [void](Run (Join-Path $data 'Local\plugins\hello\hello.exe') '')
 $pre = (Run $Exe '--clock-check') | ConvertFrom-Json

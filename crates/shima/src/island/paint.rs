@@ -371,24 +371,12 @@ impl Painter {
         }
     }
 
-    /// PNG/JPEG bytes from the view (validated: [`decode_image_src`] only passes those two),
-    /// decoded by Windows' own codec for that container. Sniffing (CreateDecoderFromStream) would
-    /// let any installed third-party codec parse plugin-supplied bytes.
+    /// PNG/JPEG bytes from the view (validated: [`decode_image_src`] only passes those two).
     fn decode(&self, rt: &ID2D1RenderTarget, src: &str) -> Result<ID2D1Bitmap> {
         let bytes = decode_image_src(src).ok().flatten().ok_or_else(|| Error::from_hresult(E_FAIL))?;
-        let container = if bytes.starts_with(b"\x89PNG") { &GUID_ContainerFormatPng } else { &GUID_ContainerFormatJpeg };
         let wic = self.wic()?;
+        let (frame, _) = crate::imaging::first_frame(&wic, &bytes, MAX_IMAGE_PX)?;
         unsafe {
-            let stream = wic.CreateStream()?;
-            stream.InitializeFromMemory(&bytes)?;
-            let decoder = wic.CreateDecoder(container, &GUID_VendorMicrosoftBuiltIn)?;
-            decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand)?;
-            let frame = decoder.GetFrame(0)?;
-            let (mut w, mut h) = (0u32, 0u32);
-            frame.GetSize(&mut w, &mut h)?;
-            if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
-                return Err(Error::from_hresult(E_FAIL));
-            }
             let conv = wic.CreateFormatConverter()?;
             conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
             rt.CreateBitmapFromWicBitmap(&conv, None)

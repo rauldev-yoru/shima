@@ -4,13 +4,20 @@
 //! them too.
 
 pub mod clock;
+pub mod music;
 
 use crate::host::Builtin;
 use crate::host::inproc::Run;
 
+/// Spanish unless the host's `locale` is English: the same rule as the host's `time` nodes.
+pub fn is_es(locale: &str) -> bool {
+    shima_core::time::Lang::from_locale(Some(locale)) == shima_core::time::Lang::Es
+}
+
 fn run_of(id: &str) -> Option<Run> {
     match id {
         clock::ID => Some(clock::run),
+        music::ID => Some(music::run),
         _ => None,
     }
 }

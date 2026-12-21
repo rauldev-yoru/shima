@@ -109,12 +109,14 @@ tools/test_pc.py                    path guard tests of tools/pc.py (run by ./de
 ```
 
 Build (server only, never on the PC): `./dev.sh test`, `./dev.sh clippy`, `./dev.sh build-win`,
-`./dev.sh plugin-check` (conformance of both examples)
+`./dev.sh plugin-check` (conformance of both examples), `./dev.sh build-dist` (what ships:
+`[profile.dist]` = release + fat LTO, 1 codegen unit, `opt-level = "s"`; minutes cold, so the
+PC dev loop builds the light `release` profile)
 (wrap heavy builds: `systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=512M nice -n 19 env CARGO_BUILD_JOBS=4 ./dev.sh ...`).
 On the PC: `./dev.sh pc-selftest` (offscreen PNG matrix, fetched into `.pc-captures/selftest-<ts>/`)
 `./dev.sh pc-plugins` (island with hello, a crash-looping hello, a hanging hello and hello-py
 for ~30 s: asserts Running / Failed after backoff / hang killed / clean quit from the pipe's
-`plugins`) and `./dev.sh pc-measure [warp|hw|both]` (island RAM/CPU per D3D driver with hello loaded; default `warp`, started
+`plugins`) and `./dev.sh pc-measure [warp|hw|both] [dist]` (island RAM/CPU per D3D driver with hello loaded, of a dist build with `dist`; default `warp`, started
 without flags to prove the default; the island is always closed afterwards, killed if `quit`
 fails), `./dev.sh pc-island` (the live island driven only through the pipe: plugin views, clicks,
 hover intent, host alerts, settings hand-off, idle frames, focus; captures with the corners

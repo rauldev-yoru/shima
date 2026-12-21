@@ -21,3 +21,14 @@ winresource = { version = "0.1.34", default-features = false }
 
 [profile.release]
 strip = true
+
+# Shipped builds (`./dev.sh build-dist`, release packaging): size over peak speed. Measured with
+# `pc-measure warp dist`: `s` makes shima.exe 21 % smaller than `3` (1.74 vs 2.21 MiB) with the
+# same CPU per animated frame within the run-to-run noise (1.5-2.2 ms, WARP at 279 Hz) and 0 idle.
+# `release` stays light so the PC dev loop builds in seconds, not minutes. panic stays `unwind`:
+# a panicking reader or spawner thread must not take the island down with it.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"

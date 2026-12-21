@@ -8,15 +8,18 @@
 #   ./dev.sh fmt-check          cargo fmt --all --check (rustfmt.toml)
 #   ./dev.sh build-win          xwin release build of shima.exe + shima-settings.exe + the hello
 #                               example plugin (sizes)
+#   ./dev.sh build-dist         the same with [profile.dist], what ships (fat LTO, 1 codegen unit,
+#                               size-optimised; minutes cold, so the PC dev loop uses release)
 #   ./dev.sh plugin-check       debug build of shima + hello, then `shima --plugin-check` (protocol
 #                               conformance; cut at 60 s, `timeout` 120 s) on the Rust example
 #                               (SDK) and the Python one (no SDK)
 #   ./dev.sh pc-selftest        build-win -> pc-stop -> push both exes -> shima.exe --selftest
 #                               (offscreen, no window) -> pc.py fetch of the PNG/JSON folder into
 #                               .pc-captures/ -> summary of selftest.json
-#   ./dev.sh pc-measure [warp|hw|both]
-#                               build-win -> pc-stop -> push shima.exe, tools/measure_island.ps1
-#                               and the hello plugin -> run it on the PC with hello loaded
+#   ./dev.sh pc-measure [warp|hw|both] [dist]
+#                               build-win (build-dist with `dist`) -> pc-stop -> push shima.exe,
+#                               tools/measure_island.ps1 and the hello plugin -> run it on the PC
+#                               with hello loaded
 #                               (SHIMA_DEV=1, throwaway SHIMA_DATA_DIR; shows the island for ~1.5
 #                               min per driver, never takes the focus; default warp = the island's
 #                               default driver, started without flags) -> MEASURE {json} per driver
@@ -100,9 +103,12 @@ if [[ -z "${CARGO_TARGET_DIR:-}" ]] && [[ -w /mnt/fast-disk-2/dev ]]; then
   export CARGO_TARGET_DIR=/mnt/fast-disk-2/dev/cargo-target/shima  # AGENTS.md fast-disk rule
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-WIN_EXE="$TARGET_DIR/$TARGET/release/$APP.exe"
-WIN_SETTINGS_EXE="$TARGET_DIR/$TARGET/release/$APP-settings.exe"
-WIN_HELLO_EXE="$TARGET_DIR/$TARGET/release/hello.exe"
+# Shipped builds use [profile.dist]: `build-dist`, and `pc-measure … dist` to measure one.
+PROFILE=release
+if [[ "${1:-}" == build-dist || ( "${1:-}" == pc-measure && " ${*:2} " == *" dist "* ) ]]; then PROFILE=dist; fi
+WIN_EXE="$TARGET_DIR/$TARGET/$PROFILE/$APP.exe"
+WIN_SETTINGS_EXE="$TARGET_DIR/$TARGET/$PROFILE/$APP-settings.exe"
+WIN_HELLO_EXE="$TARGET_DIR/$TARGET/$PROFILE/hello.exe"
 SNAP_DIR=crates/shima-settings/tests/snapshots
 CAPTURES="$ROOT/.pc-captures"
 LOG_DIR="${TMPDIR:-/tmp}/shima-dev"
@@ -187,9 +193,9 @@ cmd_clippy() {
   return $rc
 }
 
-build_win() { # xwin release build of both exes; prints their sizes
+build_win() { # xwin build ($PROFILE) of both exes and hello; prints their sizes
   local t0; t0=$(now)
-  if cargo xwin build --release --target $TARGET -p shima -p shima-settings -p shima-example-hello --color never >"$LOG_DIR/xwin-build.log" 2>&1; then
+  if cargo xwin build --profile $PROFILE --target $TARGET -p shima -p shima-settings -p shima-example-hello --color never >"$LOG_DIR/xwin-build.log" 2>&1; then
     line PASS "${1:-build-win}" "shima.exe=$(stat -c %s "$WIN_EXE") shima-settings.exe=$(stat -c %s "$WIN_SETTINGS_EXE") hello.exe=$(stat -c %s "$WIN_HELLO_EXE")" "$t0"
   else
     grep -E '^error' -A8 "$LOG_DIR/xwin-build.log" | head -40
@@ -253,8 +259,10 @@ cmd_pc_selftest() {
 }
 
 cmd_pc_measure() {
-  local drv=${1:-warp}
-  case "$drv" in hw|warp|both) ;; *) echo "usage: ./dev.sh pc-measure [warp|hw|both]"; return 2 ;; esac
+  local drv=warp a
+  for a in "$@"; do
+    case "$a" in hw|warp|both) drv=$a ;; dist) ;; *) echo "usage: ./dev.sh pc-measure [warp|hw|both] [dist]"; return 2 ;; esac
+  done
   local T0 out rc=0; T0=$(now)
   build_win pc-build || return 1
   cmd_pc_stop || return 1
@@ -284,7 +292,7 @@ cmd_pc_measure() {
   [ "$got" -eq "$expected" ] || rc=1
   [ -z "$stolen" ] || rc=1
   [ -z "$wrong" ] || rc=1
-  local info="drivers=$got/$expected renderer_mismatch=[${wrong}] took_foreground=[${stolen}] idle_not_zero=[${busy}] killed_after_quit=$left log=$LOG_DIR/pc-measure.log"
+  local info="profile=$PROFILE drivers=$got/$expected renderer_mismatch=[${wrong}] took_foreground=[${stolen}] idle_not_zero=[${busy}] killed_after_quit=$left log=$LOG_DIR/pc-measure.log"
   if [ $rc -eq 0 ]; then line PASS pc-measure "$info" "$t0"; else line FAIL pc-measure "$info" "$t0"; fi
   return $rc
 }
@@ -584,13 +592,14 @@ case "${1:-}" in
   clippy) cmd_clippy ;;
   fmt-check) cmd_fmt_check ;;
   build-win) build_win ;;
+  build-dist) build_win build-dist ;;
   plugin-check) cmd_plugin_check ;;
   pc-plugins) cmd_pc_plugins ;;
   pc-consent) cmd_pc_consent ;;
   pc-island) cmd_pc_island ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
-  pc-measure) shift; cmd_pc_measure "${1:-}" ;;
+  pc-measure) shift; cmd_pc_measure "$@" ;;
   pc-stop) cmd_pc_stop ;;
   *) sed -n '2,/^[^#]/{/^#/p}' "$0"; exit 2 ;;
 esac

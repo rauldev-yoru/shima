@@ -29,6 +29,10 @@
           "then": {"properties": {"params": {"type": "object", "maxProperties": 0}}}
         },
         {
+          "if": {"properties": {"method": {"const": "action/invoke"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "the opaque id of the command the user clicked"}}}}}
+        },
+        {
           "if": {"properties": {"method": {"const": "secrets/get"}}},
           "then": {"properties": {"params": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}}}}
         },
@@ -55,6 +59,10 @@
         {
           "if": {"properties": {"method": {"const": "ui/update"}}},
           "then": {"properties": {"params": {"$ref": "#/$defs/view"}}}
+        },
+        {
+          "if": {"properties": {"method": {"const": "host/visibility"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["visible"], "properties": {"visible": {"type": "boolean"}}}}}
         },
         {
           "if": {"properties": {"method": {"const": "alert/clear"}}},
@@ -151,7 +159,11 @@
     "action": {
       "type": "object",
       "required": ["kind"],
-      "properties": {"kind": {"enum": ["open_url", "open_uri", "copy", "command", "open_page", "host"]}}
+      "properties": {
+        "kind": {"enum": ["open_url", "open_uri", "copy", "command", "open_page", "host"]},
+        "text_to_copy": {"type": "string", "maxLength": 4096, "description": "copy: the text (needs clipboard.write)"},
+        "sensitive": {"type": "boolean", "default": false, "description": "copy: a secret (one-time code, token): kept out of Windows' clipboard history, cloud sync and clipboard monitors"}
+      }
     },
     "node": {
       "type": "object",
@@ -161,7 +173,7 @@
           "type": "string",
           "description": "Known: text, icon, badge, dot, progress, ring, time, row, kv, button, now_playing, image, empty, stack, section, spacer, divider; an unknown type uses its `fallback` node or is dropped"
         },
-        "id": {"type": "string", "maxLength": 128, "pattern": "^[^/]+$"},
+        "id": {"type": "string", "maxLength": 128, "pattern": "^[^/:]+$"},
         "fallback": {"$ref": "#/$defs/node"}
       }
     },
@@ -193,7 +205,7 @@
             "type": "object",
             "required": ["id", "title"],
             "properties": {
-              "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^/]+$"},
+              "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^/:]+$"},
               "title": {"type": "string"},
               "icon": {"type": "object", "required": ["glyph"]},
               "attention": {"type": "boolean"},
@@ -227,7 +239,7 @@
               {
                 "type": "object",
                 "required": ["id", "text"],
-                "properties": {"id": {"type": "string", "pattern": "^[^/]{1,128}$"}, "text": {"type": "string"}}
+                "properties": {"id": {"type": "string", "pattern": "^[^/:]{1,128}$"}, "text": {"type": "string"}}
               }
             ]
           }

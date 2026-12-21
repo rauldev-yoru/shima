@@ -15,10 +15,32 @@
 #                               (offscreen, no window) -> pc.py fetch of the PNG/JSON folder into
 #                               .pc-captures/ -> summary of selftest.json
 #   ./dev.sh pc-measure [warp|hw|both]
-#                               build-win -> pc-stop -> push shima.exe + tools/measure_island.ps1
-#                               -> run it on the PC (shows the island for ~1.5 min per driver,
-#                               never takes the focus; default warp = the island's default
-#                               driver, started without flags) -> MEASURE {json} per driver + table
+#                               build-win -> pc-stop -> push shima.exe, tools/measure_island.ps1
+#                               and the hello plugin -> run it on the PC with hello loaded
+#                               (SHIMA_DEV=1, throwaway SHIMA_DATA_DIR; shows the island for ~1.5
+#                               min per driver, never takes the focus; default warp = the island's
+#                               default driver, started without flags) -> MEASURE {json} per driver
+#                               + table (idle = collapsed with the plugin running)
+#   ./dev.sh pc-island          build-win -> pc-stop -> push both exes, tools/pc_island.ps1 and 5
+#                               plugins (hello, hello-py, hello-fresh = hello.exe with new bytes so
+#                               the antivirus holds its start, hello-crashy, hello-lazy = onDemand
+#                               with a required secret, installed + approved in the data folder) ->
+#                               run the island with SHIMA_DEV=1, --dev-dry-effects
+#                               (open_url/open_uri/copy reported, not performed) and a throwaway
+#                               SHIMA_DATA_DIR, driven ONLY through the control pipe (expand,
+#                               `invoke <box id>`, `hover on|off`, `raise`): the pipe answers while
+#                               a spawn is held, a failed plugin raises one host alert (no mute
+#                               control), pill owner + "+N", 0 frames idle collapsed, a passing
+#                               hover opens nothing and starts no onDemand plugin, a resting one
+#                               opens after the hover time and closes after the grace, the gear and
+#                               the "Falta configurar" alert share ONE shima-settings that selects
+#                               the plugin, the page's plugin told it is visible, a command
+#                               reaches the plugin, the first-use scheme question (cancel, open +
+#                               remembered, then no question), copy, banner warn -> crit ->
+#                               dismissed and a plugin alert's mute menu; no focus taken, nothing
+#                               left (island visible < 2 min). Captures of the shape rect only,
+#                               corners masked here, into .pc-captures/ (and SHIMA_CAPTURE_COPY_DIR
+#                               from the environment or .pc.env when set)
 #   ./dev.sh pc-plugins         build-win -> pc-stop -> push shima.exe, tools/pc_plugins.ps1 and 6
 #                               plugin folders (hello, hello-crashy = --crash-after 0, hello-hang =
 #                               --hang-after 0, hello-py, hello-flood = hello-py --flood, hello-spam
@@ -89,6 +111,15 @@ mkdir -p "$LOG_DIR"
 now() { date +%s.%N; }
 secs() { printf '%.2f' "$(echo "$(now) - $1" | bc)"; }
 line() { echo "$1 $2${3:+ $3} $(secs "$4")s"; }
+
+check() { # $1 = step, $2 = output tag, $3 = extended regex the tag's line must match in $out; sets rc=1 on FAIL
+  local l; l=$(grep "^$2 " <<<"$out" | tail -1)
+  if [ -n "$l" ] && grep -Eq "$3" <<<"$l"; then line PASS "$1" "${l#"$2 "}" "$(now)"; else line FAIL "$1" "${l:-no $2 line}" "$(now)"; rc=1; fi
+}
+
+# A machine value from the environment, else from the untracked .pc.env (read, never sourced: bash
+# would eat the backslashes of Windows paths).
+pc_env() { local v=${!1:-}; [ -n "$v" ] || v=$(sed -n "s/^$1=//p" .pc.env 2>/dev/null | tail -1); echo "$v"; }
 
 run_tests() { # $1 = step name, rest = env assignments
   local step=$1; shift
@@ -213,7 +244,7 @@ cmd_pc_selftest() {
     line FAIL pc-selftest "no selftest.json" "$T0"; return 1
   fi
   local summary result
-  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=\([.cases[] | select(.pass | not)] | length) matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) max_render_ms=\([.matrix[].render_ms] | max)"' "$json")
+  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
   result=$(jq -r .result "$json")
   echo "SELFTEST $json"
   [ "$result" = PASS ] || rc=1
@@ -227,11 +258,16 @@ cmd_pc_measure() {
   local T0 out rc=0; T0=$(now)
   build_win pc-build || return 1
   cmd_pc_stop || return 1
+  $PC stop "$PC_SUBDIR\\measure-plugins\\hello\\hello.exe" >/dev/null 2>&1
+  local src="$LOG_DIR/measure-plugins"
+  rm -rf "$src"; mkdir -p "$src/hello"
+  cp "$WIN_HELLO_EXE" examples/hello/shima-plugin.json examples/hello/icon.svg "$src/hello/"
   pc_push "$WIN_EXE" tools/measure_island.ps1 || return 1
+  $PC push "$src" --to "$PC_SUBDIR" >/dev/null 2>&1 || { line FAIL pc-push-plugin "" "$T0"; return 1; }
   # PC_ROOT lives in pc.py; the script path is spelled for PowerShell (no user name here).
   local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
   local t0; t0=$(now)
-  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\measure_island.ps1\" -Driver $drv" --timeout 600 2>&1) || rc=1
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\measure_island.ps1\" -Driver $drv -Plugins measure-plugins\\hello" --timeout 600 2>&1) || rc=1
   echo "$out" > "$LOG_DIR/pc-measure.log"
   local results; results=$(grep '^RESULT {' <<<"$out" | sed 's/^RESULT /MEASURE /')
   [ -n "$results" ] && echo "$results"
@@ -242,10 +278,13 @@ cmd_pc_measure() {
   # The island must report the driver it was asked for (warp = started with no flag).
   local wrong; wrong=$(grep '^MEASURE' <<<"$results" | sed 's/^MEASURE //' | jq -r 'select(.renderer != "d2d-dcomp-" + .driver) | "\(.driver):\(.renderer)"' | paste -sd, -)
   local left; left=$(grep -c '^KILLED' <<<"$out")
+  # Idle = collapsed with the plugin running: nothing drawn (the plugin's pill doesn't change).
+  local busy; busy=$(grep '^MEASURE' <<<"$results" | sed 's/^MEASURE //' | jq -r 'select(.idle_frames != 0 or .idle_animations != 0 or .plugins_running != 1) | "\(.driver):frames=\(.idle_frames)"' | paste -sd, -)
+  [ -z "$busy" ] || rc=1
   [ "$got" -eq "$expected" ] || rc=1
   [ -z "$stolen" ] || rc=1
   [ -z "$wrong" ] || rc=1
-  local info="drivers=$got/$expected renderer_mismatch=[${wrong}] took_foreground=[${stolen}] killed_after_quit=$left log=$LOG_DIR/pc-measure.log"
+  local info="drivers=$got/$expected renderer_mismatch=[${wrong}] took_foreground=[${stolen}] idle_not_zero=[${busy}] killed_after_quit=$left log=$LOG_DIR/pc-measure.log"
   if [ $rc -eq 0 ]; then line PASS pc-measure "$info" "$t0"; else line FAIL pc-measure "$info" "$t0"; fi
   return $rc
 }
@@ -263,6 +302,7 @@ stage_plugins() {
       '.id = $id | .name = $id | if ($args | length) > 0 then .entry = {command: .entry, args: $args} else . end' \
       examples/hello/shima-plugin.json >"$dest/$name/shima-plugin.json"
   done
+  cp examples/hello/icon.svg "$dest/hello/"
   mkdir -p "$dest/hello-py"; cp examples/hello-py/main.py examples/hello-py/shima-plugin.json "$dest/hello-py/"
   mkdir -p "$dest/hello-flood"; cp examples/hello-py/main.py "$dest/hello-flood/"
   jq '.id = "hello-flood" | .name = "hello-flood" | .entry.args += ["--flood"]' examples/hello-py/shima-plugin.json >"$dest/hello-flood/shima-plugin.json"
@@ -327,9 +367,9 @@ cmd_pc_plugins() {
     local ok info; ok=$(jq -r "$2" <<<"$last"); info=$(jq -r "$3" <<<"$last")
     if [ "$ok" = true ]; then line PASS "$1" "$info" "$(now)"; else line FAIL "$1" "$info" "$(now)"; rc=1; fi
   }
-  local rev0; rev0=$(jq '[.[] | .p.hello.view_rev // 0] | map(select(. > 0)) | first // 0' <<<"$js")
-  step pc-plugin-hello ".hello.state == \"Running\" and .hello.view_rev > $rev0 and .hello.restarts == 0" \
-    "\"state=\(.hello.state) rev=$rev0->\(.hello.view_rev) restarts=\(.hello.restarts) pid=\(.hello.pid)\""
+  # hello ticks only while its page is on screen (hostVisibility): collapsed, it publishes once.
+  step pc-plugin-hello ".hello.state == \"Running\" and .hello.view_rev >= 1 and .hello.restarts == 0 and .hello.visible == false" \
+    "\"state=\(.hello.state) rev=\(.hello.view_rev) restarts=\(.hello.restarts) visible=\(.hello.visible) pid=\(.hello.pid)\""
   local failed_at; failed_at=$(jq '[.[] | select(.p["hello-crashy"].state == "Failed") | .t] | first // -1' <<<"$js")
   step pc-plugin-crashy ".[\"hello-crashy\"].state == \"Failed\" and .[\"hello-crashy\"].restarts == 4 and $failed_at >= 15000" \
     "\"state=\(.[\"hello-crashy\"].state) restarts=\(.[\"hello-crashy\"].restarts) last_backoff_ms=\(.[\"hello-crashy\"].last_backoff_ms) failed_at_ms=$failed_at last_error=\(.[\"hello-crashy\"].last_error | @json)\""
@@ -345,8 +385,9 @@ cmd_pc_plugins() {
   local mem_max; mem_max=$(jq '[.[].m] | max' <<<"$js")
   step pc-plugin-spam ".[\"hello-spam\"].restarts >= 1 and (.[\"hello-spam\"].last_error // \"\" | startswith(\"Flooding\")) and $pipe_max < 1000 and $mem_max < 49152" \
     "\"state=\(.[\"hello-spam\"].state) restarts=\(.[\"hello-spam\"].restarts) last_error=\(.[\"hello-spam\"].last_error | @json) pipe_max_ms=$pipe_max island_private_max_kb=$mem_max\""
-  step pc-plugin-py ".[\"hello-py\"].state == \"Running\" and .[\"hello-py\"].view_rev >= 2" \
-    "\"state=\(.[\"hello-py\"].state) rev=\(.[\"hello-py\"].view_rev) alerts=\(.[\"hello-py\"].alerts | @json)\""
+  local py0; py0=$(jq '[.[] | .p["hello-py"].view_rev // 0] | map(select(. > 0)) | first // 0' <<<"$js")
+  step pc-plugin-py ".[\"hello-py\"].state == \"Running\" and .[\"hello-py\"].view_rev > $py0" \
+    "\"state=\(.[\"hello-py\"].state) rev=$py0->\(.[\"hello-py\"].view_rev) alerts=\(.[\"hello-py\"].alerts | @json)\""
   local chk; chk=$(grep '^CHECK ' <<<"$out" | sed 's/^CHECK //')
   if grep -q '^RESULT PASS' <<<"$chk"; then line PASS pc-plugin-check-win "pass=$(grep -c '^PASS' <<<"$chk")" "$(now)"
   else echo "$chk"; line FAIL pc-plugin-check-win "" "$(now)"; rc=1; fi
@@ -396,12 +437,10 @@ cmd_pc_consent() {
   fi
   grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-consent-run "no STARTED log=$LOG_DIR/pc-consent.log" "$t0"; return 1; }
   line PASS pc-consent-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
-  check() { # $1 = step, $2 = output tag, $3 = extended regex the tag's line must match
-    local l; l=$(grep "^$2 " <<<"$out" | tail -1)
-    if [ -n "$l" ] && grep -Eq "$3" <<<"$l"; then line PASS "$1" "${l#"$2 "}" "$(now)"; else line FAIL "$1" "${l:-no $2 line}" "$(now)"; rc=1; fi
-  }
   check pc-consent-orphan ORPHAN 'first_approve=True record_kept=True state=Pending consent=pending'
-  check pc-consent-pipe-denied PROBE_PIPE 'ok=True approved=True lines=2 denied=2 island_alive=True hello_state=Pending'
+  check pc-consent-pipe-denied PROBE_PIPE 'ok=True approved=True lines=3 denied=3 island_alive=True hello_state=Pending settings_pipe=True'
+  # A pipe squatter gets nothing from a settings launch, which opens its own window.
+  check pc-consent-settings-squatter SQUAT 'connected=True bytes_to_squatter=0 own_window=True'
   check pc-consent-pending PENDING 'state=Pending consent=pending pid= running_hello=0$'
   check pc-consent-refused-cli REFUSED_APPROVE 'exit=2 data_dir_hint=True fake_profile_written=False consent=pending'
   check pc-consent-refused-dev-plugin REFUSED_PLUGIN 'exit=2 dev_hint=True island_alive=True running_hello=0'
@@ -418,6 +457,86 @@ cmd_pc_consent() {
   check pc-consent-cleanup CLEANUP 'data_removed=True'
   if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-consent-killed "" "$(now)"; rc=1; fi
   if [ $rc -eq 0 ]; then line PASS pc-consent "log=$LOG_DIR/pc-consent.log" "$T0"; else line FAIL pc-consent "log=$LOG_DIR/pc-consent.log" "$T0"; fi
+  return $rc
+}
+
+cmd_pc_island() {
+  local T0 t0 out rc=0 n; T0=$(now)
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  for n in hello hello-fresh hello-crashy hello-lazy; do $PC stop "$PC_SUBDIR\\plugins\\$n\\hello.exe" >/dev/null 2>&1; done
+  local src="$LOG_DIR/island-plugins"
+  stage_plugins "$src" "$WIN_HELLO_EXE"
+  rm -rf "$src/hello-hang" "$src/hello-flood" "$src/hello-spam"
+  # hello-py swaps its two buttons on a click: the click-by-position check.
+  jq '.entry.args += ["--swap-buttons"]' examples/hello-py/shima-plugin.json >"$src/hello-py/shima-plugin.json"
+  # Same program, new bytes: the antivirus holds its first start inside CreateProcessW.
+  mkdir -p "$src/hello-fresh"
+  cp "$WIN_HELLO_EXE" examples/hello/icon.svg "$src/hello-fresh/"
+  head -c 4096 /dev/urandom >>"$src/hello-fresh/hello.exe"
+  jq '.id = "hello-fresh" | .name = "Hello (nuevo)"' examples/hello/shima-plugin.json >"$src/hello-fresh/shima-plugin.json"
+  # Installed (not --plugin) so shima-settings lists it; started on demand, waits for its secret.
+  mkdir -p "$src/hello-lazy"
+  cp "$WIN_HELLO_EXE" "$src/hello-lazy/"
+  jq '.id = "hello-lazy" | .name = "Hello Lazy" | .activation = "onDemand" | .settings.required = ["token"]' examples/hello/shima-plugin.json >"$src/hello-lazy/shima-plugin.json"
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/pc_island.ps1 || return 1
+  t0=$(now)
+  if out=$($PC push "$src"/* --to "$PC_SUBDIR\\plugins" 2>&1); then line PASS pc-push-plugins "dirs=$(ls "$src" | wc -l)" "$t0"
+  else echo "$out"; line FAIL pc-push-plugins "" "$t0"; return 1; fi
+
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_island.ps1"
+  t0=$(now)
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 240 2>&1 | tr -d '\r')
+  local log="$LOG_DIR/pc-island.log"
+  echo "$out" >"$log"
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    # The orphaned script would keep the island on screen (see pc-plugins): stop both now.
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC stop "$PC_SETTINGS_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\island-run" --out "$LOG_DIR/island-run-leftover" --remove 2>&1 | tail -1
+    line FAIL pc-island-run "exec timed out; script, island and data removed log=$log" "$t0"; return 1
+  fi
+  grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-island-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-island-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-island-spawn SPAWN 'fresh_state=Running spawn_ms=[0-9]+ ui_pipe_max_ms=([0-9]{1,2}|[1-9][0-9]{2}) '
+  check pc-island-failed-alert FAILED_ALERT 'shown=True state=Failed alerts=0 mute_control=False dismiss_control=True'
+  check pc-island-owner OWNER 'owner=hello mode=pill'
+  check pc-island-idle IDLE 'frames=0 animations=0 mode=pill'
+  # Hover intent: a pass opens nothing and starts no onDemand plugin; a rest opens after the
+  # system hover time; leaving keeps it open for the grace, then closes it.
+  check pc-island-hover-pass HOVER_PASS 'mode=pill animations=0 lazy=Stopped'
+  check pc-island-hover-rest HOVER_REST 'mode=page rest_ms=([3-9][0-9]{2}|[1-2][0-9]{3}) lazy=NeedsSettings'
+  check pc-island-hover-leave HOVER_LEAVE 'in_grace=page closed=True'
+  # The gear opens one settings window; the "Falta configurar" alert hands its plugin to it.
+  check pc-island-settings SETTINGS 'gear=\[settings\] alert=\[settings --open hello-lazy\] running=1 same_window=True selected=True'
+  check pc-island-visible VISIBLE 'tab=hello hello_visible=True rev=([0-9]+)->'
+  check pc-island-invoke INVOKE 'effect=invoke hello hello.reset counter_reset=True'
+  # Clicks resolve by position: the same spot clicks what moved under it.
+  check pc-island-click-position CLICK_POS 'first=\[invoke hello-py swap\] moved=True second=\[invoke hello-py reset\]'
+  # Not a registered protocol on the PC: reported in the dry run (refused for real).
+  check pc-island-scheme SCHEME 'first=redraw/confirm cancel=redraw/page open=\[dry:open_uri shima-demo://hello remembered=true registered=false\] again=\[dry:open_uri shima-demo://hello remembered=false registered=false\] mode=page'
+  check pc-island-copy COPY 'effect=\[dry:copy [0-9]+ bytes sensitive=false\]'
+  check pc-island-banner BANNER 'crit=@dev/demo/banner mute_control=False dismiss=\[dismiss @dev/demo\] after=pill/ mute=\[mute hello/demo2 OneHour\] end=pill'
+  # The HIGH finding: A's mute menu open, B takes the banner, a click where "Siempre" was.
+  check pc-island-banner-swap BANNER_SWAP 'banner=hello/swapb tap=\[ignored: the surface just changed under the pointer\] menu_open=False muted_b=False alive=True'
+  check pc-island-hold HOLD 'back=hello/swapa hovered_7s=hello/swapa gone_after_leave=True'
+  check pc-island-quit QUIT 'exited=True'
+  check pc-island-left LEFT 'pids=\[\]'
+  check pc-island-focus FOREGROUND 'taken=False'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-island-killed "" "$(now)"; rc=1; fi
+  # The VISIBLE line's revs: hello publishes while its page is on screen, and only then.
+  local revs; revs=$(grep -o 'rev=[0-9]*->[0-9]*' <<<"$(grep '^VISIBLE' <<<"$out")")
+  local r0=${revs#rev=}; r0=${r0%->*}; local r1=${revs##*->}
+  if [ -n "$revs" ] && [ "$r1" -gt "$r0" ]; then line PASS pc-island-ticks-visible "$revs" "$(now)"; else line FAIL pc-island-ticks-visible "${revs:-none}" "$(now)"; rc=1; fi
+  t0=$(now)
+  local caps="$CAPTURES/island-$(date +%Y%m%d-%H%M%S)"
+  local copy; copy=$(pc_env SHIMA_CAPTURE_COPY_DIR)
+  local saved; saved=$(python3 tools/mask_capture.py "$log" "$caps" ${copy:+"$copy"} 2>&1)
+  if grep -q '^CAPTURE' <<<"$saved"; then line PASS pc-island-captures "pngs=$(grep -c "^CAPTURE $caps" <<<"$saved") dir=$caps" "$t0"
+  else echo "$saved"; line FAIL pc-island-captures "" "$t0"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-island "log=$log" "$T0"; else line FAIL pc-island "log=$log" "$T0"; fi
   return $rc
 }
 
@@ -468,11 +587,12 @@ case "${1:-}" in
   plugin-check) cmd_plugin_check ;;
   pc-plugins) cmd_pc_plugins ;;
   pc-consent) cmd_pc_consent ;;
+  pc-island) cmd_pc_island ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
   pc-measure) shift; cmd_pc_measure "${1:-}" ;;
   pc-stop) cmd_pc_stop ;;
-  *) sed -n '2,64p' "$0"; exit 2 ;;
+  *) sed -n '2,/^[^#]/{/^#/p}' "$0"; exit 2 ;;
 esac
 rc=$?
 if [ $rc -eq 0 ]; then echo "RESULT PASS"; else echo "RESULT FAIL"; fi

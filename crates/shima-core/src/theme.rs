@@ -66,6 +66,12 @@ pub struct Theme {
     pub control_active: Rgba,
     /// Behind a modal dialog: dark enough that the page under it can't be mistaken for part of it.
     pub scrim: Rgba,
+    /// Under a hovered row or tab of the island.
+    pub hover: Rgba,
+    /// Width of the island's outline (2 in high contrast).
+    pub rim_w: f32,
+    /// Windows high contrast: system colours, solid fills only, outlined controls.
+    pub hc: bool,
 }
 
 impl Theme {
@@ -87,6 +93,31 @@ impl Theme {
             control_hover: Rgba::hex(0x303036),
             control_active: Rgba::hex(0x3A3A40),
             scrim: Rgba::hex(0x000000).alpha(0.75),
+            hover: Rgba::hex(0xFFFFFF).alpha(0.04).over(Rgba::hex(0x0E0E11)),
+            rim_w: 1.0,
+            hc: false,
+        }
+    }
+
+    /// Windows high contrast (`SPI_GETHIGHCONTRAST`) from the system colours `COLOR_WINDOW`,
+    /// `COLOR_WINDOWTEXT` and `COLOR_HIGHLIGHT`: one text colour for every tone (semantic tints
+    /// would be the low-contrast colours the user turned off), the highlight as accent, solid fills.
+    pub fn high_contrast(window: Rgba, text: Rgba, highlight: Rgba) -> Self {
+        Self {
+            bg: window,
+            rim: text,
+            text,
+            secondary: text,
+            tertiary: text,
+            ok: text,
+            info: text,
+            warn: text,
+            crit: text,
+            accent: highlight,
+            hover: window,
+            rim_w: 2.0,
+            hc: true,
+            ..Self::dark()
         }
     }
 
@@ -117,8 +148,12 @@ impl Theme {
         matches!(t, Tone::Neutral | Tone::Secondary | Tone::Tertiary)
     }
 
-    /// Opaque tinted fill (badges, tracks) for a tone.
+    /// Opaque tinted fill (badges, tracks) for a tone; the background in high contrast (the
+    /// layout outlines those controls instead).
     pub fn fill(&self, t: Tone) -> Rgba {
+        if self.hc {
+            return self.bg;
+        }
         let tint = if Self::is_gray(t) { self.text.alpha(0.10) } else { self.tone(t).alpha(0.18) };
         tint.over(self.bg)
     }
@@ -126,6 +161,7 @@ impl Theme {
     /// Text colour on [`Theme::fill`].
     pub fn on_fill(&self, t: Tone) -> Rgba {
         match t {
+            _ if self.hc => self.text,
             Tone::Neutral => self.text,
             Tone::Secondary | Tone::Tertiary => self.secondary,
             _ => self.tone(t),
@@ -166,9 +202,22 @@ mod tests {
             assert!(contrast(t.tone(tone), t.bg) >= MIN_CONTRAST, "{tone:?} on bg");
             assert!(contrast(t.on_fill(tone), t.fill(tone)) >= MIN_CONTRAST, "{tone:?} on fill");
         }
-        // Dark text on solid tone fills (primary/danger buttons).
+        // Dark text on solid tone fills (primary/danger buttons); every tone on a hovered row.
         assert!(contrast(t.bg, t.accent) >= MIN_CONTRAST);
+        assert!(TONES.iter().all(|&tone| contrast(t.tone(tone), t.hover) >= MIN_CONTRAST));
         assert!(contrast(t.bg, t.crit) >= MIN_CONTRAST);
+    }
+
+    #[test]
+    fn high_contrast_palettes_read_everywhere() {
+        // Windows' "High Contrast Black" / "White": window, window text, highlight.
+        for (w, x, h) in [(0x000000, 0xFFFFFF, 0x1AEBFF), (0xFFFFFF, 0x000000, 0x37006E)] {
+            let t = Theme::high_contrast(Rgba::hex(w), Rgba::hex(x), Rgba::hex(h));
+            for tone in TONES {
+                assert!(contrast(t.tone(tone), t.bg) >= MIN_CONTRAST && contrast(t.on_fill(tone), t.fill(tone)) >= MIN_CONTRAST, "{tone:?}");
+            }
+            assert!(contrast(t.bg, t.accent) >= MIN_CONTRAST, "text on a primary button");
+        }
     }
 
     #[test]

@@ -1,13 +1,16 @@
 //! Snapshot store + diff by stable node id. Each `ui/update` replaces the plugin's whole view;
 //! the host compares it with the last good one and redraws only a visible surface that changed.
 
-use crate::view::{Kind, Node, View, node_path};
+use crate::view::{Kind, Node, Pill, View, node_path};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What changed between two snapshots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dirty {
     pub pill: bool,
+    /// [`crate::layout::Anim::changed`] keys of the pill's nodes that are new or changed: only
+    /// they restart their animation (a pulsing dot beside a ticking text keeps its 3 pulses).
+    pub pill_nodes: BTreeSet<String>,
     /// Page ids whose content (or the shared tab row) changed.
     pub pages: BTreeSet<String>,
     /// Node ids changed, added or removed.
@@ -66,11 +69,26 @@ fn index(v: &View) -> BTreeMap<String, (&str, &Node)> {
     out
 }
 
+/// The pill's nodes by the key the layout animates them under: their id, else their slot path.
+fn pill_index(p: Option<&Pill>) -> BTreeMap<String, &Node> {
+    let Some(p) = p else { return BTreeMap::new() };
+    [(&p.leading, "pill/leading"), (&p.center, "pill/center"), (&p.trailing, "pill/trailing"), (&p.minimal, "pill/minimal")]
+        .into_iter()
+        .filter_map(|(n, path)| n.as_ref().map(|n| (n.id.clone().unwrap_or_else(|| path.to_owned()), n)))
+        .collect()
+}
+
+fn changed_pill_nodes(old: Option<&Pill>, new: Option<&Pill>) -> BTreeSet<String> {
+    let before = pill_index(old);
+    pill_index(new).into_iter().filter(|(k, n)| before.get(k) != Some(n)).map(|(k, _)| k).collect()
+}
+
 pub fn diff(old: Option<&View>, new: &View) -> Dirty {
     let Some(old) = old else {
-        return Dirty { pill: new.pill.is_some(), pages: new.pages.iter().map(|p| p.id.clone()).collect(), nodes: index(new).into_keys().collect() };
+        let (pages, nodes) = (new.pages.iter().map(|p| p.id.clone()).collect(), index(new).into_keys().collect());
+        return Dirty { pill: new.pill.is_some(), pill_nodes: changed_pill_nodes(None, new.pill.as_ref()), pages, nodes };
     };
-    let mut d = Dirty { pill: old.pill != new.pill, ..Default::default() };
+    let mut d = Dirty { pill: old.pill != new.pill, pill_nodes: changed_pill_nodes(old.pill.as_ref(), new.pill.as_ref()), ..Default::default() };
     let header = |v: &View| v.pages.iter().map(|p| (p.id.clone(), p.title.clone(), p.icon.clone(), p.attention)).collect::<Vec<_>>();
     if header(old) != header(new) {
         // The tab row is drawn on every page.

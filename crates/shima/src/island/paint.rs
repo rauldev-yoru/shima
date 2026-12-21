@@ -1,12 +1,14 @@
 //! Paints a `shima_core::layout::Frame` with Direct2D/DirectWrite and measures text for the core
 //! layout with the same DirectWrite formats, so what the layout reserved is what gets drawn.
-//! Icons are Segoe Fluent Icons glyphs (a Windows 11 system font; never bundled).
+//! Icons are Segoe Fluent Icons glyphs (a Windows 11 system font; never bundled) and plugins'
+//! monochrome SVGs (Direct2D's SVG renderer, `ID2D1DeviceContext5`), tinted through an opacity
+//! mask.
 
 use super::render::wide;
 use shima_core::layout::{Font, Frame, Measured, Prim, Rect, TextMeasure};
 use shima_core::theme::{Rgba, Theme};
 use shima_core::validate::{MAX_IMAGE_PX, decode_image_src};
-use shima_core::view::{Align, ImageShape, Weight};
+use shima_core::view::{Align, ImageShape, Tone, Weight};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -16,6 +18,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Error, Interface, PCWSTR, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -59,12 +62,25 @@ struct Format {
     ellipsis: IDWriteInlineObject,
 }
 
-/// Decoded images of one render target. D2D bitmaps belong to the target that made them, so a
-/// new target (another offscreen pass, a recreated device) starts an empty cache.
+/// Decoded images and drawn SVG masks of one render target. D2D bitmaps belong to the target
+/// that made them, so a new target (another offscreen pass, a recreated device) starts an empty
+/// cache.
 struct Bitmaps {
     rt: ID2D1RenderTarget,
-    /// Hash of `src` -> bitmap (`None` = undecodable, so it isn't retried every frame).
+    /// Hash of `src` (or SVG bytes + size) -> bitmap (`None` = undecodable, so it isn't retried
+    /// every frame).
     by_src: HashMap<u64, Option<ID2D1Bitmap>>,
+}
+
+/// Where the island's body goes (DIPs) and its corner radius; `None` in [`Painter::draw`] paints
+/// only the content.
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
 }
 
 const MAX_CACHED_IMAGES: usize = 64;
@@ -73,7 +89,8 @@ pub struct Painter {
     dw: IDWriteFactory,
     pub fonts: IDWriteFontCollection,
     formats: RefCell<HashMap<(u32, Weight, bool), Format>>,
-    wic: IWICImagingFactory,
+    /// Made on first use: most frames have no image or SVG (needs COM on this thread).
+    wic: RefCell<Option<IWICImagingFactory>>,
     bitmaps: RefCell<Option<Bitmaps>>,
     /// Keyed so a plugin can't craft `src` collisions.
     src_hasher: RandomState,
@@ -82,8 +99,7 @@ pub struct Painter {
 }
 
 impl Painter {
-    /// `wic` decodes `image` components (COM must be initialised on this thread).
-    pub fn new(wic: IWICImagingFactory) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         unsafe {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut fonts = None;
@@ -93,7 +109,7 @@ impl Painter {
                 dw,
                 fonts,
                 formats: RefCell::new(HashMap::new()),
-                wic,
+                wic: RefCell::new(None),
                 bitmaps: RefCell::new(None),
                 src_hasher: RandomState::new(),
                 round_caps: RefCell::new(None),
@@ -156,41 +172,50 @@ impl Painter {
         Ok(m)
     }
 
-    /// Paint `frame` with its top-left corner at `origin` (DIPs). `shape` also paints the island
-    /// body and clips the content to it; without it only the content is drawn, unclipped (the
-    /// selftest uses that to catch content escaping its slots).
-    pub fn draw(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, frame: &Frame, theme: &Theme, origin: (f32, f32), shape: bool) -> Result<()> {
+    /// Paint `frame` with its top-left corner at `origin` (DIPs), its content at `alpha`. `body`
+    /// also paints the island's body (the animated shape) and clips the content to it; without it
+    /// only the content is drawn, unclipped (the selftest uses that to catch content escaping its
+    /// slots).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        frame: &Frame,
+        theme: &Theme,
+        origin: (f32, f32),
+        body: Option<Body>,
+        alpha: f32,
+    ) -> Result<()> {
         let (ox, oy) = origin;
-        let body = D2D_RECT_F { left: ox, top: oy, right: ox + frame.w, bottom: oy + frame.h };
         unsafe {
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if shape {
-                let rr = D2D1_ROUNDED_RECT { rect: body, radiusX: frame.radius, radiusY: frame.radius };
+            if let Some(b) = body {
+                let rect = D2D_RECT_F { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h };
+                let r = b.r.min(b.w / 2.0).min(b.h / 2.0);
                 brush.SetColor(&color(theme.bg));
-                rt.FillRoundedRectangle(&rr, brush);
-                let inner = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: body.left + 0.5, top: body.top + 0.5, right: body.right - 0.5, bottom: body.bottom - 0.5 },
-                    radiusX: frame.radius - 0.5,
-                    radiusY: frame.radius - 0.5,
-                };
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush);
+                let i = theme.rim_w / 2.0;
+                let inner = D2D_RECT_F { left: rect.left + i, top: rect.top + i, right: rect.right - i, bottom: rect.bottom - i };
                 brush.SetColor(&color(theme.rim));
-                rt.DrawRoundedRectangle(&inner, brush, 1.0, None);
-                rt.PushAxisAlignedClip(&body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inner, radiusX: r - i, radiusY: r - i }, brush, theme.rim_w, None);
+                rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             rt.SetTransform(&Matrix3x2::translation(ox, oy));
         }
-        let result = frame.prims.iter().try_for_each(|p| self.prim(rt, brush, p, theme));
+        let result = frame.prims.iter().try_for_each(|p| self.prim(rt, brush, p, theme, alpha));
         unsafe {
             rt.SetTransform(&Matrix3x2::identity());
-            if shape {
+            if body.is_some() {
                 rt.PopAxisAlignedClip();
             }
         }
         result
     }
 
-    fn prim(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, p: &Prim, theme: &Theme) -> Result<()> {
+    fn prim(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, p: &Prim, theme: &Theme, alpha: f32) -> Result<()> {
+        let color = |c: Rgba| color(c.alpha(alpha));
         unsafe {
             match p {
                 Prim::Fill { rect, radius, color: c } => {
@@ -225,10 +250,25 @@ impl Painter {
                     rt.DrawText(&ch, &format, &d2d(*rect), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 Prim::Image { rect, src, shape } => {
-                    if self.image(rt, src, *rect, *shape).is_err() {
-                        // Undecodable or not loaded (plugin:// files arrive with the plugin host).
-                        brush.SetColor(&color(theme.fill(shima_core::view::Tone::Neutral)));
+                    if self.image(rt, src, *rect, *shape, alpha).is_err() {
+                        // Undecodable or not loaded (plugin:// files are not resolved yet).
+                        brush.SetColor(&color(theme.fill(Tone::Neutral)));
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: d2d(*rect), radiusX: 4.0, radiusY: 4.0 }, brush);
+                    }
+                }
+                Prim::Stroke { rect, radius, width, color: c } => {
+                    let i = width / 2.0;
+                    let inner = D2D_RECT_F { left: rect.x + i, top: rect.y + i, right: rect.right() - i, bottom: rect.bottom() - i };
+                    brush.SetColor(&color(*c));
+                    rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inner, radiusX: radius - i, radiusY: radius - i }, brush, *width, None);
+                }
+                Prim::Svg { rect, svg, color: c, .. } => {
+                    brush.SetColor(&color(*c));
+                    if self.svg(rt, brush, svg, *rect).is_err() {
+                        // Not an SVG Direct2D can draw: the plugin gets the generic glyph.
+                        let (format, _) = self.format(rect.h, Weight::Regular, true)?;
+                        let ch: Vec<u16> = char::from_u32(shima_core::icons::FALLBACK).map(|c| c.encode_utf16(&mut [0; 2]).to_vec()).unwrap_or_default();
+                        rt.DrawText(&ch, &format, &d2d(*rect), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
             }
@@ -275,9 +315,16 @@ impl Painter {
         Ok(style)
     }
 
-    /// Bitmap of an image `src` for `rt`, decoded once per target (see [`Bitmaps`]).
-    fn bitmap(&self, rt: &ID2D1RenderTarget, src: &str) -> Option<ID2D1Bitmap> {
-        let key = self.src_hasher.hash_one(src);
+    fn wic(&self) -> Result<IWICImagingFactory> {
+        let mut w = self.wic.borrow_mut();
+        if w.is_none() {
+            *w = Some(unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? });
+        }
+        w.clone().ok_or_else(|| Error::from_hresult(E_FAIL))
+    }
+
+    /// `make`'s bitmap for `rt`, made once per target and key (see [`Bitmaps`]).
+    fn cached(&self, rt: &ID2D1RenderTarget, key: u64, make: impl FnOnce() -> Result<ID2D1Bitmap>) -> Option<ID2D1Bitmap> {
         let mut cache = self.bitmaps.borrow_mut();
         if cache.as_ref().is_none_or(|c| c.rt.as_raw() != rt.as_raw()) {
             *cache = Some(Bitmaps { rt: rt.clone(), by_src: HashMap::new() });
@@ -289,9 +336,39 @@ impl Painter {
         if c.by_src.len() >= MAX_CACHED_IMAGES {
             c.by_src.clear();
         }
-        let b = self.decode(rt, src).ok();
+        let b = make().ok();
         c.by_src.insert(key, b.clone());
         b
+    }
+
+    /// A plugin SVG, drawn once per target and size into an offscreen bitmap whose alpha then
+    /// masks `brush`: any colours in the file give way to the tone (monochrome by design).
+    pub fn svg(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, svg: &[u8], rect: Rect) -> Result<()> {
+        let key = self.src_hasher.hash_one((svg, rect.w.to_bits(), rect.h.to_bits()));
+        let mask = self.cached(rt, key, || self.svg_mask(rt, svg, rect)).ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        unsafe {
+            // FillOpacityMask only works on an aliased target.
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.FillOpacityMask(&mask, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&d2d(rect)), None);
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        Ok(())
+    }
+
+    fn svg_mask(&self, rt: &ID2D1RenderTarget, svg: &[u8], rect: Rect) -> Result<ID2D1Bitmap> {
+        let size = D2D_SIZE_F { width: rect.w, height: rect.h };
+        unsafe {
+            let target = rt.CreateCompatibleRenderTarget(Some(&size), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+            let dc: ID2D1DeviceContext5 = target.cast()?;
+            let stream = self.wic()?.CreateStream()?;
+            stream.InitializeFromMemory(svg)?;
+            let doc = dc.CreateSvgDocument(&stream, size)?;
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            dc.DrawSvgDocument(&doc);
+            target.EndDraw(None, None)?;
+            target.GetBitmap()
+        }
     }
 
     /// PNG/JPEG bytes from the view (validated: [`decode_image_src`] only passes those two),
@@ -300,10 +377,11 @@ impl Painter {
     fn decode(&self, rt: &ID2D1RenderTarget, src: &str) -> Result<ID2D1Bitmap> {
         let bytes = decode_image_src(src).ok().flatten().ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let container = if bytes.starts_with(b"\x89PNG") { &GUID_ContainerFormatPng } else { &GUID_ContainerFormatJpeg };
+        let wic = self.wic()?;
         unsafe {
-            let stream = self.wic.CreateStream()?;
+            let stream = wic.CreateStream()?;
             stream.InitializeFromMemory(&bytes)?;
-            let decoder = self.wic.CreateDecoder(container, &GUID_VendorMicrosoftBuiltIn)?;
+            let decoder = wic.CreateDecoder(container, &GUID_VendorMicrosoftBuiltIn)?;
             decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand)?;
             let frame = decoder.GetFrame(0)?;
             let (mut w, mut h) = (0u32, 0u32);
@@ -311,18 +389,19 @@ impl Painter {
             if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
                 return Err(Error::from_hresult(E_FAIL));
             }
-            let conv = self.wic.CreateFormatConverter()?;
+            let conv = wic.CreateFormatConverter()?;
             conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
             rt.CreateBitmapFromWicBitmap(&conv, None)
         }
     }
 
     /// Paint a decoded image through a bitmap brush so the rounded/circle shapes clip it.
-    fn image(&self, rt: &ID2D1RenderTarget, src: &str, rect: Rect, shape: ImageShape) -> Result<()> {
-        let bmp = self.bitmap(rt, src).ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    fn image(&self, rt: &ID2D1RenderTarget, src: &str, rect: Rect, shape: ImageShape, alpha: f32) -> Result<()> {
+        let bmp = self.cached(rt, self.src_hasher.hash_one(src), || self.decode(rt, src)).ok_or_else(|| Error::from_hresult(E_FAIL))?;
         unsafe {
             let size = bmp.GetSize();
             let bb = rt.CreateBitmapBrush(&bmp, None, None)?;
+            bb.SetOpacity(alpha);
             bb.SetTransform(&Matrix3x2 { M11: rect.w / size.width, M12: 0.0, M21: 0.0, M22: rect.h / size.height, M31: rect.x, M32: rect.y });
             match shape {
                 ImageShape::Square => rt.FillRectangle(&d2d(rect), &bb),

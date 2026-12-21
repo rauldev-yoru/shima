@@ -13,6 +13,10 @@
   exe's dir. -Captures adds the F0 checks (click-through hit test + screen captures of the shape
   rect only).
 
+  -Plugins <folder>... (relative to the script's folder) loads those plugins with `--plugin`
+  (SHIMA_DEV=1, a throwaway SHIMA_DATA_DIR removed at the end) and waits until they run and
+  their start-up alerts left the banner, so the idle window is the collapsed island WITH plugins.
+
   Run on the PC after pushing the exe and this script into the same folder, e.g.
     & "$env:USERPROFILE\Projects\wnl-dev\shima\measure_island.ps1" -Driver both
 #>
@@ -21,10 +25,17 @@ param(
   [string]$Exe = $(if ($env:SHIMA_EXE) { $env:SHIMA_EXE } else { Join-Path $PSScriptRoot 'shima.exe' }),
   [int]$IdleSeconds = 60,
   [int]$Cycles = 5,
+  [string[]]$Plugins = @(),
   [switch]$Captures
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $Exe)) { "NO_EXE $Exe"; exit 1 }
+$data = Join-Path (Split-Path $Exe) 'measure-run'
+if ($Plugins.Count -gt 0) {
+  if (Test-Path $data) { Remove-Item $data -Recurse -Force }
+  $env:SHIMA_DATA_DIR = $data
+  $env:SHIMA_DEV = '1'
+}
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -86,7 +97,10 @@ function Measure-Driver($d) {
   }
   $fg0 = [ShimaProbe]::FgPid()
   $start = @{ FilePath = $Exe; WorkingDirectory = (Split-Path $Exe); PassThru = $true }
-  if ($d -eq 'hw') { $start.ArgumentList = @('--d3d', 'hw') }
+  $argv = @()
+  if ($d -eq 'hw') { $argv += @('--d3d', 'hw') }
+  foreach ($p in $Plugins) { $argv += @('--plugin', ('"' + (Join-Path $PSScriptRoot $p) + '"')) }
+  if ($argv.Count -gt 0) { $start.ArgumentList = $argv }
   $proc = Start-Process @start
   $ours = $false
   try {
@@ -99,6 +113,15 @@ function Measure-Driver($d) {
     $ours = (((Q 'state') | ConvertFrom-Json).pid -eq $proc.Id)
     if (-not $ours) { Write-Host "PIPE_NOT_OURS driver=$d"; return $null }
     Write-Host "STARTED driver=$d pid=$($proc.Id) pipe_ms=$($sw.ElapsedMilliseconds)"
+    # Plugins running (a new exe waits out the antivirus) and their start-up alerts off the banner.
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    while ($w.ElapsedMilliseconds -lt 40000) {
+      $list = @((Q 'plugins') | ConvertFrom-Json | ForEach-Object { $_ })
+      $running = @($list | Where-Object { $_.state -eq 'Running' }).Count
+      if ($running -eq $Plugins.Count -and -not ((Q 'state') | ConvertFrom-Json).banner) { break }
+      Start-Sleep -Milliseconds 250
+    }
+    Write-Host "PLUGINS running=$running of=$($Plugins.Count) waited_ms=$($w.ElapsedMilliseconds)"
     Start-Sleep -Seconds 10
 
     $i0 = Snap $proc; Write-Host ("SAMPLE idle_start " + ($i0 | ConvertTo-Json -Compress))
@@ -138,6 +161,8 @@ function Measure-Driver($d) {
       idle_cpu_ms = [math]::Round($i1.cpu_ms - $i0.cpu_ms, 1)
       idle_frames = $i1.state.frames_rendered_total - $i0.state.frames_rendered_total
       idle_animations = $i1.state.animations_started - $i0.state.animations_started
+      idle_mode = $i1.state.mode
+      plugins_running = $running
       idle_private_mb = $i1.private_mb
       idle_ws_mb = $i1.ws_mb
       anim_cycles = $Cycles
@@ -165,9 +190,13 @@ function Measure-Driver($d) {
 
 $drivers = if ($Driver -eq 'both') { @('hw', 'warp') } else { @($Driver) }
 $results = @()
-foreach ($d in $drivers) {
-  $r = Measure-Driver $d
-  if ($r) { "RESULT " + ($r | ConvertTo-Json -Compress); $results += $r }
+try {
+  foreach ($d in $drivers) {
+    $r = Measure-Driver $d
+    if ($r) { "RESULT " + ($r | ConvertTo-Json -Compress); $results += $r }
+  }
+} finally {
+  if ($Plugins.Count -gt 0) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
 }
 "REFRESH_HZ " + ((Get-CimInstance Win32_VideoController | ForEach-Object { $_.CurrentRefreshRate }) -join ',')
 $results | Format-Table driver, renderer, idle_private_mb, idle_ws_mb, idle_cpu_ms, idle_frames, anim_peak_private_mb, anim_peak_ws_mb, anim_cpu_ms_per_frame, took_foreground -AutoSize | Out-String -Width 200

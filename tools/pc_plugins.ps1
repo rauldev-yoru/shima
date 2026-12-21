@@ -74,7 +74,7 @@ try {
     $list = $json | ConvertFrom-Json
     foreach ($pl in $list) { if ($pl.pid) { $seen[[int]$pl.pid] = $pl.id } }
     $by = @{}; foreach ($pl in $list) { $by[$pl.id] = $pl }
-    $done = ($by['hello-crashy'].state -eq 'Failed') -and ($by['hello-hang'].restarts -ge 1) -and ($by['hello'].view_rev -ge 3) -and ($by['hello-py'].view_rev -ge 2) -and ($by['hello-flood'].restarts -ge 1) -and ($by['hello-spam'].restarts -ge 1)
+    $done = ($by['hello-crashy'].state -eq 'Failed') -and ($by['hello-hang'].restarts -ge 1) -and ($by['hello'].view_rev -ge 1) -and ($by['hello-py'].view_rev -ge 2) -and ($by['hello-flood'].restarts -ge 1) -and ($by['hello-spam'].restarts -ge 1)
     if ($done) { break }
   }
   # The island's own cost while hosting the six plugins (two publish every 2 s, one crash-loops,

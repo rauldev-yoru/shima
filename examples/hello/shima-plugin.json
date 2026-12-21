@@ -1,14 +1,18 @@
 {
   "id": "hello",
   "name": "Hello",
-  "description": "Example plugin built with the shima-plugin SDK: a counter view, one alert, one setting and one secret.",
+  "description": "Example plugin built with the shima-plugin SDK: a counter view with three actions, one alert, one setting, one secret and an SVG icon.",
   "version": "0.1.0",
   "shimaApi": 1,
   "entry": "hello.exe",
   "activation": "startup",
   "permissions": [
     "alerts",
-    "secrets"
+    "secrets",
+    "clipboard.write"
+  ],
+  "uriSchemes": [
+    "shima-demo"
   ],
   "settings": {
     "type": "object",

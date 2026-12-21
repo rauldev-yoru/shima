@@ -1,6 +1,6 @@
 //! Rust SDK for Shima plugins: the stdio loop of protocol v1 (handshake, ping, cancel, shutdown,
-//! `settings/changed`) with typed views and alerts from `shima-core` and helpers for
-//! `secrets/get` / `secrets/set`. No async runtime: one thread reads stdin, the plugin's own code
+//! `settings/changed`, `action/invoke`, `host/visibility`) with typed views and alerts from
+//! `shima-core` and helpers for `secrets/get` / `secrets/set`. No async runtime: one thread reads stdin, the plugin's own code
 //! runs on the caller's thread between timer ticks.
 //!
 //! ```no_run
@@ -42,6 +42,21 @@ pub trait Plugin {
     /// New settings (same shape as `InitializeParams::settings`: values plus `muted`); only
     /// called when [`Plugin::hot_reload`] is true. A secret may have changed too.
     fn settings_changed(&mut self, _host: &mut Host, _settings: &Value) {}
+    /// The user clicked a `command` action of the plugin's view: `id` is its opaque id, all the
+    /// host sends. `false` = not one of ours (the host gets `-32602`).
+    fn action(&mut self, _host: &mut Host, _id: &str) -> bool {
+        false
+    }
+    /// `true` = tell the plugin when its page shows or hides (capability `hostVisibility`), so
+    /// it can publish less while nobody looks. Hidden until the first [`Plugin::visibility`].
+    fn wants_visibility(&self) -> bool {
+        false
+    }
+    /// Its page was shown or hidden; returns the delay to the next [`Plugin::tick`] from now
+    /// (`None` = no ticks until something else asks).
+    fn visibility(&mut self, _host: &mut Host, _visible: bool) -> Option<Duration> {
+        None
+    }
 }
 
 /// The plugin's handle to Shima.
@@ -190,12 +205,21 @@ enum Step {
     Continue,
     Start(InitializeParams),
     Settings(Value),
+    Visibility(bool),
+    /// Answered after the plugin ran it.
+    Action(Value, String),
     /// Answered after the plugin's own cleanup.
     Shutdown(Value),
 }
 
+/// The capabilities a plugin declares in its `initialize` answer.
+struct Caps {
+    hot_reload: bool,
+    visibility: bool,
+}
+
 /// Answer one host message (requests the SDK owns, `MethodNotFound` for the rest).
-fn handle(line: &[u8], name: &str, version: &str, hot_reload: bool) -> Step {
+fn handle(line: &[u8], name: &str, version: &str, caps: Caps) -> Step {
     let msg = match p::parse(line) {
         Ok(m) => m,
         Err((id, e)) => {
@@ -208,16 +232,21 @@ fn handle(line: &[u8], name: &str, version: &str, hot_reload: bool) -> Step {
     let (id, method, params) = match msg {
         Msg::Request { id, method, params } => (id, method, params),
         Msg::Notification { method, mut params } if method == "settings/changed" => return Step::Settings(params["settings"].take()),
+        Msg::Notification { method, params } if method == "host/visibility" => return Step::Visibility(params["visible"].as_bool() == Some(true)),
         _ => return Step::Continue,
     };
     let (result, step) = match method.as_str() {
         "ping" => (Ok(json!({})), Step::Continue),
         "shutdown" => return Step::Shutdown(id),
+        "action/invoke" => match params.get("id").and_then(Value::as_str) {
+            Some(cmd) => return Step::Action(id, cmd.to_owned()),
+            None => (Err(RpcError::new(Code::InvalidParams, "id missing")), Step::Continue),
+        },
         "initialize" => match serde_json::from_value::<InitializeParams>(params) {
             Ok(init) if init.protocol_version == p::PROTOCOL_VERSION => {
                 let r = InitializeResult {
                     protocol_version: p::PROTOCOL_VERSION,
-                    capabilities: json!({ "settingsHotReload": hot_reload }),
+                    capabilities: json!({ "settingsHotReload": caps.hot_reload, "hostVisibility": caps.visibility }),
                     plugin_info: Info { name: name.into(), version: version.into() },
                 };
                 (Ok(json!(r)), Step::Start(init))
@@ -251,12 +280,22 @@ pub fn run<P: Plugin>(name: &str, version: &str, mut plugin: P) -> i32 {
         match input {
             Incoming::Eof => return 0,
             Incoming::Frame(Frame::Oversize) => host.log("warn", "host line over the size cap dropped"),
-            Incoming::Frame(Frame::Line(l)) => match handle(&l, name, version, plugin.hot_reload()) {
+            Incoming::Frame(Frame::Line(l)) => match handle(&l, name, version, Caps { hot_reload: plugin.hot_reload(), visibility: plugin.wants_visibility() }) {
                 Step::Continue => {}
                 Step::Settings(s) => {
                     if started {
                         plugin.settings_changed(&mut host, &s);
                     }
+                }
+                Step::Visibility(v) => {
+                    if started {
+                        next_tick = plugin.visibility(&mut host, v).map(|d| Instant::now() + d);
+                    }
+                }
+                Step::Action(id, cmd) => {
+                    let known = started && plugin.action(&mut host, &cmd);
+                    let r = if known { Ok(json!({})) } else { Err(RpcError::new(Code::InvalidParams, format!("unknown command {cmd:?}"))) };
+                    send(&p::response(&id, r));
                 }
                 // A repeated `initialize` is answered but starts nothing.
                 Step::Start(init) => {

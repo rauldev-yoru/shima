@@ -505,12 +505,28 @@ pub struct Divider {}
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
-    OpenUrl { url: String },
-    OpenUri { uri: String },
-    Copy { text_to_copy: String },
-    Command { id: String },
-    OpenPage { page: String },
-    Host { verb: HostVerb },
+    OpenUrl {
+        url: String,
+    },
+    OpenUri {
+        uri: String,
+    },
+    /// `sensitive` (a one-time code, a token): kept out of Windows' clipboard history and cloud
+    /// sync.
+    Copy {
+        text_to_copy: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sensitive: bool,
+    },
+    Command {
+        id: String,
+    },
+    OpenPage {
+        page: String,
+    },
+    Host {
+        verb: HostVerb,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

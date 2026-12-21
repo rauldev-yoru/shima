@@ -81,6 +81,8 @@ pub struct SettingsApp {
     island: IslandForm,
     status: Option<Banner>,
     styled: bool,
+    /// Plugins later launches asked to show (`--open` while this window runs).
+    requests: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 fn color(c: Rgba) -> Color32 {
@@ -149,15 +151,28 @@ impl SettingsApp {
             island,
             status: None,
             styled: false,
+            requests: None,
         };
         app.refresh();
         if let Some(id) = open {
-            app.select(id);
-            if app.entry(id).is_some_and(|e| e.manifest.is_ok() && matches!(e.consent, Consent::Pending | Consent::Changed)) {
-                app.consent_for = Some(id.into());
-            }
+            app.open(id);
         }
         app
+    }
+
+    /// Show the plugins that later launches ask for (see `launch::single_instance`).
+    pub fn with_requests(mut self, rx: std::sync::mpsc::Receiver<String>) -> Self {
+        self.requests = Some(rx);
+        self
+    }
+
+    /// Select plugin `id` on the plugins page, with its consent dialog when it waits for one.
+    fn open(&mut self, id: &str) {
+        (self.page, self.status) = (Page::Plugins, None);
+        self.select(id);
+        if self.entry(id).is_some_and(|e| e.manifest.is_ok() && matches!(e.consent, Consent::Pending | Consent::Changed)) {
+            self.consent_for = Some(id.into());
+        }
     }
 
     /// Re-read everything shown from disk and the island (after start and every change).
@@ -180,6 +195,14 @@ impl SettingsApp {
 
     fn entry(&self, id: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// The selected plugin's form holds something not saved yet (a changed setting, a typed
+    /// secret, a mute pattern).
+    fn form_dirty(&self) -> bool {
+        let Some(f) = &self.form else { return false };
+        let saved = self.entry(&f.id).and_then(|e| e.manifest.as_ref().ok()).map(|m| model::drafts(m, &self.store.plugin_settings(&f.id)));
+        saved.is_some_and(|d| d != f.drafts) || f.secrets.values().any(|v| !v.is_empty()) || !f.mute_pattern.is_empty()
     }
 
     fn select(&mut self, id: &str) {
@@ -218,6 +241,20 @@ impl SettingsApp {
 
     /// Draw the whole window. Works in eframe and in an `egui_kittest::Harness`.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let asked: Vec<String> = self.requests.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for id in asked.into_iter().filter(|id| shima_core::manifest::id_ok(id)) {
+            // The island asked because the plugin's state changed since this window last read it.
+            self.refresh();
+            if self.form.as_ref().is_some_and(|f| f.id == id) {
+                continue; // already shown: keep what the user is typing
+            }
+            if self.consent_for.is_some() || self.form_dirty() {
+                // Never swap a consent dialog or an unsaved form from under the user.
+                self.status = Some(Banner { text: s::asked_for(&id), error: false, detail: None });
+                continue;
+            }
+            self.open(&id);
+        }
         let ctx = ui.ctx().clone();
         if !std::mem::replace(&mut self.styled, true) {
             ctx.set_visuals_of(egui::Theme::Dark, visuals());

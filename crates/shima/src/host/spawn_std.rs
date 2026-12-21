@@ -9,7 +9,11 @@ use std::os::fd::AsRawFd;
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub struct StdBackend;
+/// `delay` stands in for an antivirus holding a new exe inside the spawn (tests).
+#[derive(Default)]
+pub struct StdBackend {
+    pub delay: Duration,
+}
 
 pub struct StdChild {
     child: std::process::Child,
@@ -19,7 +23,8 @@ pub struct StdChild {
 impl Backend for StdBackend {
     type Child = StdChild;
 
-    fn spawn(&mut self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<StdChild> {
+    fn spawn(&self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<StdChild> {
+        std::thread::sleep(self.delay);
         let mut child = Command::new(spec.program).args(spec.args).current_dir(spec.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (out, err, stdin) = (child.stdout.take(), child.stderr.take(), child.stdin.take());
         let mut c = StdChild { child, stdin: None };

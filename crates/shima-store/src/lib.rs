@@ -5,6 +5,7 @@
 //! |---|---|
 //! | Installed plugins, one folder per id | `%LOCALAPPDATA%\Shima\plugins\<id>\` |
 //! | Consent records (machine-local, like the plugins they approve) | `%LOCALAPPDATA%\Shima\consent.json` |
+//! | `open_uri` schemes confirmed in the island (written by the island only) | `%LOCALAPPDATA%\Shima\schemes.json` |
 //! | Secrets (DPAPI, per user) | `%LOCALAPPDATA%\Shima\secrets\<id>\` |
 //! | Plugin logs | `%LOCALAPPDATA%\Shima\logs\plugins\` |
 //! | Island settings (quiet hours) | `%APPDATA%\Shima\settings.json` |
@@ -20,9 +21,11 @@ pub mod program;
 pub mod secrets;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
+#[cfg(windows)]
+pub mod winio;
 
 use serde_json::Value;
-use shima_core::consent::ConsentFile;
+use shima_core::consent::{ConsentFile, SchemeFile};
 use shima_core::manifest::{self, Manifest, id_ok};
 use shima_core::settings::{FieldError, IslandSettings, Kind, PluginSettings};
 use std::collections::BTreeMap;
@@ -254,6 +257,22 @@ impl Store {
 
     pub fn save_consent(&self, c: &ConsentFile) -> io::Result<()> {
         write_atomic(&self.consent_file(), &to_json(c))
+    }
+
+    /// The island's confirmed `open_uri` schemes (only the island writes them).
+    pub fn schemes(&self) -> SchemeFile {
+        SchemeFile::parse(&read_or_empty(&self.local.join("schemes.json")))
+    }
+
+    pub fn save_schemes(&self, s: &SchemeFile) -> io::Result<()> {
+        write_atomic(&self.local.join("schemes.json"), &to_json(s))
+    }
+
+    /// The settings window's hand-off pipe for this data folder (one window per folder): a
+    /// stable name, so its first instance is the single-instance guard.
+    pub fn settings_pipe(&self) -> String {
+        let hash = shima_core::manifest::sha256_hex(self.local.to_string_lossy().as_bytes());
+        format!(r"\\.\pipe\shima-settings-{}", &hash[..16])
     }
 
     pub fn plugin_settings(&self, id: &str) -> PluginSettings {

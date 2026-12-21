@@ -4,7 +4,7 @@
 //! layout); the tests below check every fixture on Linux.
 
 use crate::alerts::{AlertQueue, Presence};
-use crate::layout::{self, Ctx, Frame, TextMeasure};
+use crate::layout::{self, BannerState, Body, Ctx, Frame, TextMeasure};
 use crate::pill::PillBoard;
 use crate::theme::Theme;
 use crate::time::{Clock, Lang, parse_iso};
@@ -105,7 +105,7 @@ pub struct Fixture {
     pub views: Vec<serde_json::Value>,
     #[serde(default)]
     pub alerts: Vec<FixtureAlert>,
-    /// Page surface: index of the active tab across all views' pages.
+    /// Page surface: index of the page shown across all views' pages (its plugin's tab is active).
     #[serde(default)]
     pub active: usize,
     #[serde(default)]
@@ -137,7 +137,7 @@ impl Fixture {
 pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure) -> Result<Frame, String> {
     let now = parse_iso(&fx.now).ok_or("bad `now`")?;
     let clock = Clock { now_ms: now, utc_offset_min: fx.utc_offset_min };
-    let ctx = Ctx { theme, measure, clock, received_ms: now, lang: Lang::Es };
+    let ctx = Ctx { theme, measure, clock, received_ms: now, lang: Lang::Es, hover: None, anim: None };
     let views = fx.views()?;
     match fx.surface {
         Surface::Pill => {
@@ -147,12 +147,13 @@ pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure) -> Result
             }
             let owner = board.owner();
             let view = owner.plugin.and_then(|p| views.iter().find(|v| v.plugin == p));
-            Ok(layout::pill(view, owner.others, &ctx))
+            Ok(layout::pill(view, owner.others, 0, &ctx))
         }
         Surface::Page => {
-            let refs: Vec<&View> = views.iter().collect();
-            let (view, page) = views.iter().flat_map(|v| v.pages.iter().map(move |p| (v, p))).nth(fx.active).ok_or("`active` is past the last page")?;
-            Ok(layout::page(&layout::tabs(&refs), fx.active, view, page, fx.stale, &ctx))
+            let (tab, view, page) =
+                views.iter().enumerate().flat_map(|(i, v)| v.pages.iter().map(move |p| (i, v, p))).nth(fx.active).ok_or("`active` is past the last page")?;
+            let tabs: Vec<_> = views.iter().map(|v| layout::plugin_tab(&v.plugin, &v.plugin, Some(v), std::ptr::eq(v, view).then_some(page), None)).collect();
+            Ok(layout::page(&tabs, tab, Body::Page { view, page, stale: fx.stale }, &ctx))
         }
         Surface::Banner => {
             let mut q = AlertQueue::default();
@@ -162,7 +163,7 @@ pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure) -> Result
             }
             let local_min = (now / 60_000 + fx.utc_offset_min as i64).rem_euclid(24 * 60) as u16;
             let (live, waiting) = q.banner(now, local_min, Presence::Free).ok_or("no alert reaches the banner")?;
-            Ok(layout::banner(&live.spec, waiting, fx.expanded, &ctx))
+            Ok(layout::banner(&live.spec, waiting, BannerState { expanded: fx.expanded, mute_menu: false, mutable: true }, &ctx))
         }
     }
 }

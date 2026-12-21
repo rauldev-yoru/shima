@@ -2,10 +2,13 @@
 //! surface. Text is measured through [`TextMeasure`] (DirectWrite on Windows, a fake in tests),
 //! so the Windows renderer only paints what this module decided.
 
+use crate::alerts::MuteFor;
 use crate::icons;
 use crate::theme::{Rgba, Theme, contrast, font_size, gap};
 use crate::time::{self, Clock, Lang};
 use crate::view::*;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const PILL_W: f32 = 180.0;
 pub const PILL_H: f32 = 34.0;
@@ -21,6 +24,47 @@ const ROW_H: f32 = 36.0;
 const TAB_H: f32 = 28.0;
 const BODY_TOP: f32 = 48.0;
 const BODY_BOTTOM: f32 = 14.0;
+/// Alert actions the hovered banner shows (the rest stay on the plugin's page).
+pub const BANNER_ACTIONS: usize = 2;
+/// A `dot` with `pulse` pulses this many times when it appears, then stays still.
+const PULSE_MS: i64 = 900;
+const PULSE_CYCLES: i64 = 3;
+/// An indeterminate `progress` sweeps while visible, at most this long, then holds still.
+pub const INDETERMINATE_MS: i64 = 30_000;
+const SWEEP_MS: i64 = 1_200;
+/// Box ids of the host's own controls.
+pub const SETTINGS_ID: &str = "host:settings";
+pub const BANNER_OPEN_ID: &str = "banner:open";
+pub const CONFIRM_OPEN_ID: &str = "confirm:open";
+pub const CONFIRM_CANCEL_ID: &str = "confirm:cancel";
+
+/// What a click on a box does: a plugin's action, or one of the host's controls.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Action(Action),
+    Tab(usize),
+    Settings,
+    /// The banner itself: open the expanded view on its plugin.
+    OpenAlert,
+    Snooze,
+    MuteMenu,
+    Mute(MuteFor),
+    /// Leave the banner's mute menu.
+    Back,
+    Dismiss,
+    /// The first-use question of an `open_uri` scheme: open (and remember) or cancel.
+    Confirm(bool),
+}
+
+/// Plugin actions with a host verb are the host's banner controls.
+fn target_of(a: &Action) -> Target {
+    match a {
+        Action::Host { verb: HostVerb::Dismiss } => Target::Dismiss,
+        Action::Host { verb: HostVerb::Mute } => Target::MuteMenu,
+        Action::Host { verb: HostVerb::Snooze } => Target::Snooze,
+        a => Target::Action(a.clone()),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Font {
@@ -120,12 +164,31 @@ pub enum Prim {
         src: String,
         shape: ImageShape,
     },
+    /// Outline drawn inside `rect` (high-contrast controls).
+    Stroke {
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        color: Rgba,
+    },
+    /// A plugin's monochrome SVG icon, tinted `color` (a glyph falls in if it can't be drawn).
+    Svg {
+        rect: Rect,
+        svg: Arc<[u8]>,
+        color: Rgba,
+        bg: Rgba,
+    },
 }
 
 impl Prim {
     pub fn bounds(&self) -> Rect {
         match self {
-            Prim::Fill { rect, .. } | Prim::Text { rect, .. } | Prim::Glyph { rect, .. } | Prim::Image { rect, .. } => *rect,
+            Prim::Fill { rect, .. }
+            | Prim::Text { rect, .. }
+            | Prim::Glyph { rect, .. }
+            | Prim::Image { rect, .. }
+            | Prim::Stroke { rect, .. }
+            | Prim::Svg { rect, .. } => *rect,
             Prim::Circle { cx, cy, r, .. } => Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r),
             Prim::Arc { cx, cy, r, width, .. } => {
                 let o = r + width / 2.0;
@@ -136,7 +199,12 @@ impl Prim {
 
     fn shift(&mut self, dy: f32) {
         match self {
-            Prim::Fill { rect, .. } | Prim::Text { rect, .. } | Prim::Glyph { rect, .. } | Prim::Image { rect, .. } => rect.y += dy,
+            Prim::Fill { rect, .. }
+            | Prim::Text { rect, .. }
+            | Prim::Glyph { rect, .. }
+            | Prim::Image { rect, .. }
+            | Prim::Stroke { rect, .. }
+            | Prim::Svg { rect, .. } => rect.y += dy,
             Prim::Circle { cy, .. } | Prim::Arc { cy, .. } => *cy += dy,
         }
     }
@@ -148,7 +216,7 @@ pub struct NodeBox {
     pub id: String,
     pub rect: Rect,
     pub label: Option<String>,
-    pub action: Option<Action>,
+    pub target: Option<Target>,
 }
 
 /// A laid-out surface. Coordinates are DIPs relative to the shape's top-left corner.
@@ -166,6 +234,8 @@ pub struct Frame {
     /// Body nodes that didn't fit the maximum height, or fixed-size nodes in a column narrower than
     /// them, were left out.
     pub overflow: bool,
+    /// Something in it moves at this animation time (a pulse, a sweep): draw it again next frame.
+    pub animating: bool,
 }
 
 impl Frame {
@@ -174,10 +244,15 @@ impl Frame {
         self.prims
             .iter()
             .filter_map(|p| match p {
-                Prim::Text { color, bg, .. } | Prim::Glyph { color, bg, .. } => Some(contrast(*color, *bg)),
+                Prim::Text { color, bg, .. } | Prim::Glyph { color, bg, .. } | Prim::Svg { color, bg, .. } => Some(contrast(*color, *bg)),
                 _ => None,
             })
             .fold(f32::INFINITY, f32::min)
+    }
+
+    /// The first box with a target under (x, y) (DIPs from the surface's top-left corner).
+    pub fn hit(&self, x: f32, y: f32) -> Option<&NodeBox> {
+        self.boxes.iter().find(|b| b.target.is_some() && x >= b.rect.x && y >= b.rect.y && x < b.rect.right() && y < b.rect.bottom())
     }
 }
 
@@ -188,14 +263,63 @@ pub struct Ctx<'a> {
     /// When the laid-out view arrived (playback position is interpolated from it).
     pub received_ms: i64,
     pub lang: Lang,
+    /// Box id under the mouse.
+    pub hover: Option<&'a str>,
+    /// The animation clock (pulses, sweeps); `None` = reduced motion or a still picture (selftest).
+    pub anim: Option<Anim<'a>>,
 }
 
-/// Tab of the expanded surface (one per page of every plugin).
+/// Animation time of what is on screen.
 #[derive(Clone, Copy, Debug)]
-pub struct Tab<'a> {
-    pub title: &'a str,
-    pub icon: Option<&'a IconRef>,
+pub struct Anim<'a> {
+    /// Ms since the surface appeared.
+    pub t: i64,
+    /// Ms since a node (by id, else its path) changed while on screen: a pulse that arrives on a
+    /// page already shown starts its own cycles.
+    pub changed: &'a HashMap<String, i64>,
+}
+
+impl Anim<'_> {
+    fn at(&self, key: &str) -> i64 {
+        self.changed.get(key).copied().unwrap_or(self.t)
+    }
+}
+
+/// One tab of the expanded surface: one per plugin.
+#[derive(Clone, Debug)]
+pub struct TabSpec<'a> {
+    pub id: &'a str,
+    pub title: String,
+    pub glyph: Option<&'a str>,
+    pub svg: Option<Arc<[u8]>>,
     pub attention: bool,
+}
+
+/// The plugin's tab: its name, plus the page shown when it has several; its SVG, else the first
+/// page's glyph.
+pub fn plugin_tab<'a>(id: &'a str, name: &str, view: Option<&'a View>, page: Option<&Page>, svg: Option<Arc<[u8]>>) -> TabSpec<'a> {
+    let pages = view.map_or(&[][..], |v| &v.pages[..]);
+    let title = match page {
+        Some(p) if pages.len() > 1 => format!("{name} · {}", p.title),
+        _ => name.to_owned(),
+    };
+    let glyph = pages.first().and_then(|p| p.icon.as_ref()).map(|i| i.glyph.as_str());
+    TabSpec { id, title, glyph, svg, attention: pages.iter().any(|p| p.attention) }
+}
+
+/// Under the tab row: the active page, or the base `empty` design (plugin stopped, failed, …).
+pub enum Body<'a> {
+    Page { view: &'a View, page: &'a Page, stale: bool },
+    Empty { glyph: &'a str, tone: Tone, text: &'a str },
+}
+
+/// The hovered banner's extra row: its actions, or the mute durations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BannerState {
+    pub expanded: bool,
+    pub mute_menu: bool,
+    /// The alert's source keeps mute rules (a plugin); the host's own alerts have none to keep.
+    pub mutable: bool,
 }
 
 struct Builder<'a> {
@@ -272,13 +396,50 @@ impl<'a> Builder<'a> {
         self.f.prims.push(Prim::Glyph { rect, cp: icons::resolve(name), size, color, bg: self.bg });
     }
 
-    fn mark(&mut self, n: &Node, path: &str, rect: Rect, action: Option<Action>) {
+    fn mark(&mut self, n: &Node, path: &str, rect: Rect, target: Option<Target>) {
         let id = n.id.clone().unwrap_or_else(|| path.to_owned());
-        self.f.boxes.push(NodeBox { id, rect, label: n.label().map(str::to_owned), action });
+        self.f.boxes.push(NodeBox { id, rect, label: n.label().map(str::to_owned), target });
     }
 
-    fn boxed(&mut self, id: String, rect: Rect, label: &str, action: Option<Action>) {
-        self.f.boxes.push(NodeBox { id, rect, label: Some(label.to_owned()), action });
+    fn boxed(&mut self, id: String, rect: Rect, label: &str, target: Target) {
+        self.f.boxes.push(NodeBox { id, rect, label: Some(label.to_owned()), target: Some(target) });
+    }
+
+    fn hovered(&self, id: &str) -> bool {
+        self.ctx.hover == Some(id)
+    }
+
+    /// A filled control; outlined in high contrast (its fill is the background there), thicker
+    /// when hovered.
+    fn chip(&mut self, rect: Rect, radius: f32, fill: Rgba, hot: bool) {
+        self.fill(rect, radius, fill);
+        if self.theme().hc {
+            let width = if hot { 2.0 } else { 1.0 };
+            self.f.prims.push(Prim::Stroke { rect, radius, width, color: self.theme().text });
+        }
+    }
+
+    /// A hovered control's fill.
+    fn lift(&self, c: Rgba) -> Rgba {
+        if self.theme().hc { c } else { Rgba::hex(0xFFFFFF).alpha(0.08).over(c) }
+    }
+
+    /// A status dot; `pulse` breathes a halo while the animation time is in its first cycles.
+    fn dot(&mut self, key: &str, cx: f32, cy: f32, d: &Dot) {
+        let color = self.theme().tone(d.tone);
+        if let Some(t) = self.ctx.anim.map(|a| a.at(key)).filter(|&t| d.pulse && t < PULSE_MS * PULSE_CYCLES) {
+            let p = (t % PULSE_MS) as f32 / PULSE_MS as f32;
+            self.f.prims.push(Prim::Circle { cx, cy, r: 4.0 + 2.0 * p, color: color.alpha(0.5 * (1.0 - p)) });
+            self.f.animating = true;
+        }
+        self.f.prims.push(Prim::Circle { cx, cy, r: 4.0, color });
+    }
+
+    fn icon(&mut self, rect: Rect, glyph: Option<&str>, svg: Option<&Arc<[u8]>>, color: Rgba) {
+        match svg {
+            Some(svg) => self.f.prims.push(Prim::Svg { rect, svg: svg.clone(), color, bg: self.bg }),
+            None => self.glyph(rect, glyph.unwrap_or("Puzzle"), rect.h, color),
+        }
     }
 
     fn time_text(&mut self, t: &Time) -> String {
@@ -315,11 +476,11 @@ impl<'a> Builder<'a> {
                 18.0
             }
             Kind::Dot(d) => {
-                self.f.prims.push(Prim::Circle { cx: x + 4.0, cy: y + 6.0, r: 4.0, color: th.tone(d.tone) });
+                self.dot(n.id.as_deref().unwrap_or(path), x + 4.0, y + 6.0, d);
                 12.0
             }
             Kind::Progress(p) => {
-                self.progress(Rect::new(x, y + 4.0, w, 4.0), p);
+                self.progress(n.id.as_deref().unwrap_or(path), Rect::new(x, y + 4.0, w, 4.0), p);
                 12.0
             }
             Kind::Ring(r) => self.ring(x, y, w, r),
@@ -336,7 +497,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Kv(k) => self.kv(path, x, y, w, k),
             Kind::Button(b) => {
-                let bw = self.button_width(b, w);
+                let bw = self.button_width(b.text.as_deref(), b.icon.is_some(), w);
                 self.button(n, path, Rect::new(x, y, bw, 28.0), b, b.style);
                 28.0
             }
@@ -346,14 +507,7 @@ impl<'a> Builder<'a> {
                 self.f.prims.push(Prim::Image { rect: Rect::new(x, y, s, s), src: i.src.clone(), shape: i.shape });
                 s
             }
-            Kind::Empty(e) => {
-                let glyph = e.icon.as_ref().map_or("Info", |i| i.glyph.as_str());
-                self.glyph(Rect::new(x + (w - 32.0) / 2.0, y + 12.0, 32.0, 32.0), glyph, 32.0, th.tertiary);
-                let font = Font::of(TextStyle::Body, Weight::Regular);
-                let m = self.measure(&e.text, font, w, 2);
-                self.text(Rect::new(x, y + 52.0, w, m.h), &e.text, font, Align::Center, 2, th.secondary);
-                52.0 + m.h + 12.0
-            }
+            Kind::Empty(e) => self.empty(x, y, w, e.icon.as_ref().map_or("Info", |i| i.glyph.as_str()), Tone::Tertiary, &e.text),
             Kind::Stack(s) => self.stack(path, x, y, w, s),
             Kind::Section(s) => self.section(path, x, y, w, s),
             Kind::Spacer(s) => s.size.unwrap_or(8.0),
@@ -369,6 +523,16 @@ impl<'a> Builder<'a> {
         h
     }
 
+    /// The base `empty` design: a large glyph over one or two centred lines.
+    fn empty(&mut self, x: f32, y: f32, w: f32, glyph: &str, tone: Tone, text: &str) -> f32 {
+        let th = *self.theme();
+        self.glyph(Rect::new(x + (w - 32.0) / 2.0, y + 12.0, 32.0, 32.0), glyph, 32.0, th.tone(tone));
+        let font = Font::of(TextStyle::Body, Weight::Regular);
+        let m = self.measure(text, font, w, 2);
+        self.text(Rect::new(x, y + 52.0, w, m.h), text, font, Align::Center, 2, th.secondary);
+        52.0 + m.h + 12.0
+    }
+
     fn badge_width(&self, b: &Badge) -> f32 {
         let m = self.measure(&b.text, Font::of(TextStyle::Caption, Weight::Semibold), 64.0, 1);
         (m.w + 12.0).max(18.0)
@@ -378,14 +542,14 @@ impl<'a> Builder<'a> {
         let th = *self.theme();
         let w = self.badge_width(b).min(max_w);
         let fill = th.fill(b.tone);
-        self.fill(Rect::new(x, y, w, 18.0), 9.0, fill);
+        self.chip(Rect::new(x, y, w, 18.0), 9.0, fill, false);
         let saved = std::mem::replace(&mut self.bg, fill);
         self.line((x + 6.0, y + 9.0, w - 12.0), &b.text, Font::of(TextStyle::Caption, Weight::Semibold), Align::Center, th.on_fill(b.tone));
         self.bg = saved;
         w
     }
 
-    fn progress(&mut self, r: Rect, p: &Progress) {
+    fn progress(&mut self, key: &str, r: Rect, p: &Progress) {
         let th = *self.theme();
         let color = if p.tone == Tone::Neutral { th.accent } else { th.tone(p.tone) };
         let track = th.fill(Tone::Neutral);
@@ -403,8 +567,19 @@ impl<'a> Builder<'a> {
             }
         }
         if p.value.is_none() {
-            // Indeterminate: a static segment here; the island animates it only while visible.
-            self.fill(Rect::new(r.x + r.w * 0.35, r.y, r.w * 0.3, r.h), r.h / 2.0, color);
+            // Indeterminate: a segment sweeping while visible (bounded), else held mid-track.
+            let seg = r.w * 0.3;
+            let left = match self.ctx.anim.map(|a| a.at(key)).filter(|&t| t < INDETERMINATE_MS) {
+                Some(t) => {
+                    self.f.animating = true;
+                    r.x - seg + (t % SWEEP_MS) as f32 / SWEEP_MS as f32 * (r.w + seg)
+                }
+                None => r.x + r.w * 0.35,
+            };
+            let (l, rr) = (left.max(r.x), (left + seg).min(r.right()));
+            if rr - l > 0.5 {
+                self.fill(Rect::new(l, r.y, rr - l, r.h), r.h / 2.0, color);
+            }
         }
     }
 
@@ -454,7 +629,7 @@ impl<'a> Builder<'a> {
             Kind::Badge(b) => {
                 self.badge(x, cy - 9.0, b, w);
             }
-            Kind::Dot(d) => self.f.prims.push(Prim::Circle { cx: x + 4.0, cy, r: 4.0, color: th.tone(d.tone) }),
+            Kind::Dot(d) => self.dot(n.id.as_deref().unwrap_or(path), x + 4.0, cy, d),
             Kind::Time(t) => {
                 let s = self.time_text(t);
                 let tone = if t.tone == Tone::Neutral { Tone::Secondary } else { t.tone };
@@ -473,6 +648,11 @@ impl<'a> Builder<'a> {
     fn row(&mut self, n: &Node, path: &str, x: f32, y: f32, w: f32, r: &Row) {
         let th = *self.theme();
         let cy = y + ROW_H / 2.0;
+        let saved = self.bg;
+        if r.action.is_some() && self.hovered(n.id.as_deref().unwrap_or(path)) {
+            self.chip(Rect::new(x, y, w, ROW_H), 8.0, th.hover, true);
+            self.bg = th.hover;
+        }
         let mut tx = x;
         if let Some(i) = &r.icon {
             self.glyph(Rect::new(x, cy - 10.0, 20.0, 20.0), &i.glyph, 16.0, th.tone(i.tone));
@@ -498,7 +678,8 @@ impl<'a> Builder<'a> {
                 self.line((tx, cy, tw), &r.title, title_font, Align::Start, th.text);
             }
         }
-        self.mark(n, path, Rect::new(x, y, w, ROW_H), r.action.clone());
+        self.bg = saved;
+        self.mark(n, path, Rect::new(x, y, w, ROW_H), r.action.as_ref().map(target_of));
     }
 
     fn kv(&mut self, path: &str, x: f32, y: f32, w: f32, k: &Kv) -> f32 {
@@ -519,34 +700,54 @@ impl<'a> Builder<'a> {
         yy - y - 2.0
     }
 
-    fn button_width(&self, b: &Button, max_w: f32) -> f32 {
-        let text_w = b.text.as_deref().map_or(0.0, |t| self.measure(t, Font::of(TextStyle::Body, Weight::Semibold), max_w, 1).w);
-        let icon_w = if b.icon.is_some() { 16.0 } else { 0.0 };
-        let both = if b.icon.is_some() && b.text.is_some() { 6.0 } else { 0.0 };
+    fn button_width(&self, text: Option<&str>, icon: bool, max_w: f32) -> f32 {
+        let text_w = text.map_or(0.0, |t| self.measure(t, Font::of(TextStyle::Body, Weight::Semibold), max_w, 1).w);
+        let icon_w = if icon { 16.0 } else { 0.0 };
+        let both = if icon && text.is_some() { 6.0 } else { 0.0 };
         (24.0 + text_w + icon_w + both).max(28.0).min(max_w)
     }
 
-    fn button(&mut self, n: &Node, path: &str, r: Rect, b: &Button, style: ButtonStyle) {
+    /// A button's pill: lifted while hovered; `ghost` = no fill until hovered (icon controls).
+    fn button_face(&mut self, id: &str, r: Rect, text: Option<&str>, glyph: Option<&str>, style: ButtonStyle, ghost: bool) {
         let th = *self.theme();
         let (fill, fg) = match style {
             ButtonStyle::Neutral => (th.fill(Tone::Neutral), th.text),
             ButtonStyle::Primary => (th.accent, th.bg),
             ButtonStyle::Danger => (th.crit, th.bg),
         };
-        self.fill(r, r.h / 2.0, fill);
+        let hot = self.hovered(id);
+        let fill = match (hot, ghost) {
+            (true, _) => self.lift(fill),
+            (false, true) => self.bg,
+            (false, false) => fill,
+        };
+        if !ghost || hot {
+            self.chip(r, r.h / 2.0, fill, hot);
+        }
         let saved = std::mem::replace(&mut self.bg, fill);
         let cy = r.y + r.h / 2.0;
         let mut x = r.x + 12.0;
-        if let Some(i) = &b.icon {
-            let cx = if b.text.is_none() { r.x + (r.w - 16.0) / 2.0 } else { x };
-            self.glyph(Rect::new(cx, cy - 8.0, 16.0, 16.0), &i.glyph, 16.0, fg);
+        if let Some(g) = glyph {
+            let cx = if text.is_none() { r.x + (r.w - 16.0) / 2.0 } else { x };
+            self.glyph(Rect::new(cx, cy - 8.0, 16.0, 16.0), g, 16.0, fg);
             x += 22.0;
         }
-        if let Some(t) = &b.text {
+        if let Some(t) = text {
             self.line((x, cy, r.right() - 12.0 - x), t, Font::of(TextStyle::Body, Weight::Semibold), Align::Start, fg);
         }
         self.bg = saved;
-        self.mark(n, path, r, Some(b.action.clone()));
+    }
+
+    fn button(&mut self, n: &Node, path: &str, r: Rect, b: &Button, style: ButtonStyle) {
+        let id = n.id.clone().unwrap_or_else(|| path.to_owned());
+        self.button_face(&id, r, b.text.as_deref(), b.icon.as_ref().map(|i| i.glyph.as_str()), style, false);
+        self.mark(n, path, r, Some(target_of(&b.action)));
+    }
+
+    /// A host control (gear, banner controls, confirmation answers).
+    fn control(&mut self, id: &str, r: Rect, (text, glyph): (Option<&str>, Option<&str>), style: ButtonStyle, label: &str, target: Target) {
+        self.button_face(id, r, text, glyph, style, text.is_none());
+        self.boxed(id.to_owned(), r, label, target);
     }
 
     fn now_playing(&mut self, path: &str, x: f32, y: f32, w: f32, np: &NowPlaying) -> f32 {
@@ -578,7 +779,7 @@ impl<'a> Builder<'a> {
         for (glyph, label, cmd) in controls {
             if let Some(id) = cmd {
                 self.glyph(Rect::new(cx + 4.0, y + 14.0, 20.0, 20.0), glyph, 20.0, th.text);
-                self.boxed(node_path(path, glyph), Rect::new(cx, y + 10.0, 28.0, 28.0), label, Some(Action::Command { id: id.clone() }));
+                self.boxed(node_path(path, glyph), Rect::new(cx, y + 10.0, 28.0, 28.0), label, Target::Action(Action::Command { id: id.clone() }));
             }
             cx += 28.0;
         }
@@ -616,7 +817,7 @@ impl<'a> Builder<'a> {
         self.line((x + w - rw, cy, rw), &total, font, Align::Start, th.tertiary);
         let bar = Rect::new(x + lw + 8.0, cy - 2.0, w - lw - rw - 16.0, 4.0);
         let p = Progress { value: Some((pos / dur) as f32), tone: Tone::Neutral, label: None, segments: None };
-        self.progress(bar, &p);
+        self.progress(path, bar, &p);
         72.0
     }
 
@@ -675,7 +876,7 @@ impl<'a> Builder<'a> {
                     header = 18.0;
                 }
                 Kind::Button(b) => {
-                    let bw = self.button_width(b, w / 2.0);
+                    let bw = self.button_width(b.text.as_deref(), b.icon.is_some(), w / 2.0);
                     self.button(t, &tpath, Rect::new(x + w - bw, y, bw, 28.0), b, b.style);
                     title_w -= bw + 8.0;
                     header = 28.0;
@@ -708,7 +909,7 @@ impl<'a> Builder<'a> {
                 let s = (i.size as f32).min(r.h - 4.0).min(20.0);
                 self.glyph(Rect::new(r.x + (r.w - s) / 2.0, cy - s / 2.0, s, s), &i.glyph, s, th.tone(i.tone));
             }
-            Kind::Dot(d) => self.f.prims.push(Prim::Circle { cx: r.x + r.w / 2.0, cy, r: 4.0, color: th.tone(d.tone) }),
+            Kind::Dot(d) => self.dot(n.id.as_deref().unwrap_or(path), r.x + r.w / 2.0, cy, d),
             Kind::Ring(ring) => {
                 let d = r.w.min(r.h) - 8.0;
                 self.ring_arcs(r.x + r.w / 2.0, cy, d / 2.0, 3.0, ring);
@@ -739,12 +940,21 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Closed pill. `owner` is the arbitration winner; `others` the other claimants (`+N`).
+/// Closed pill. `owner` is the arbitration winner; `others` the other claimants (`+N`);
+/// `listed` live alerts off the banner (info ones only ever show here) light a badge dot.
 /// Without an owner the pill shows the clock.
-pub fn pill(owner: Option<&View>, others: usize, ctx: &Ctx) -> Frame {
+pub fn pill(owner: Option<&View>, others: usize, listed: usize, ctx: &Ctx) -> Frame {
     let lang = owner.map_or(ctx.lang, |v| v.locale.as_deref().map_or(ctx.lang, |l| Lang::from_locale(Some(l))));
     let mut b = Builder::new(ctx, lang, PILL_W, PILL_H, PILL_H / 2.0);
-    let inner = Rect::new(12.0, 0.0, PILL_W - 24.0, PILL_H);
+    let mut inner = Rect::new(12.0, 0.0, PILL_W - 24.0, PILL_H);
+    if listed > 0 {
+        let r = Rect::new(inner.right() - 8.0, 0.0, 8.0, PILL_H);
+        b.f.slots.push(r);
+        b.f.prims.push(Prim::Circle { cx: r.x + 4.0, cy: PILL_H / 2.0, r: 3.0, color: ctx.theme.accent });
+        let label = if lang == Lang::Es { format!("{listed} alertas") } else { format!("{listed} alerts") };
+        b.f.boxes.push(NodeBox { id: "pill/alerts".into(), rect: r, label: Some(label), target: None });
+        inner.w -= 12.0;
+    }
     let Some(p) = owner.and_then(|v| v.pill.as_ref()) else {
         let clock = Node {
             id: Some("clock".into()),
@@ -787,77 +997,93 @@ pub fn pill(owner: Option<&View>, others: usize, ctx: &Ctx) -> Frame {
     b.f
 }
 
-/// Tabs for every page of `views`, in order.
-pub fn tabs<'v>(views: &[&'v View]) -> Vec<Tab<'v>> {
-    views.iter().flat_map(|v| v.pages.iter()).map(|p| Tab { title: &p.title, icon: p.icon.as_ref(), attention: p.attention }).collect()
-}
-
-/// Expanded surface: tab row + the active page body. Height grows with the content up to
-/// [`PAGE_MAX_H`]; body nodes that don't fit are left out (no scrolling).
-pub fn page(tabs: &[Tab], active: usize, view: &View, page: &Page, stale: bool, ctx: &Ctx) -> Frame {
-    let lang = view.locale.as_deref().map_or(ctx.lang, |l| Lang::from_locale(Some(l)));
+/// Expanded surface: tab row (one tab per plugin, the settings gear at its end) + the body.
+/// Height grows with the content up to [`PAGE_MAX_H`]; body nodes that don't fit are left out
+/// (no scrolling).
+pub fn page(tabs: &[TabSpec], active: usize, body: Body, ctx: &Ctx) -> Frame {
+    let lang = match &body {
+        Body::Page { view, .. } => view.locale.as_deref().map_or(ctx.lang, |l| Lang::from_locale(Some(l))),
+        Body::Empty { .. } => ctx.lang,
+    };
+    let es = lang == Lang::Es;
     let mut b = Builder::new(ctx, lang, PAGE_W, PAGE_MAX_H, PAGE_R);
     let th = *ctx.theme;
     let bar = Rect::new(PAD, 10.0, PAGE_W - 2.0 * PAD, TAB_H);
     b.f.slots.push(bar);
-    let mut right = bar.right();
-    if stale {
+    let gear = Rect::new(bar.right() - TAB_H, bar.y, TAB_H, TAB_H);
+    b.control(SETTINGS_ID, gear, (None, Some("Settings")), ButtonStyle::Neutral, if es { "Ajustes de Shima" } else { "Shima settings" }, Target::Settings);
+    let mut right = gear.x - 6.0;
+    if matches!(body, Body::Page { stale: true, .. }) {
         let font = Font::of(TextStyle::Caption, Weight::Regular);
-        let label = if lang == Lang::Es { "desactualizado" } else { "stale" };
+        let label = if es { "desactualizado" } else { "stale" };
         let w = b.measure(label, font, 120.0, 1).w;
         b.line((right - w, bar.y + TAB_H / 2.0, w), label, font, Align::Start, th.tertiary);
         b.glyph(Rect::new(right - w - 18.0, bar.y + 7.0, 14.0, 14.0), "Clock", 14.0, th.tertiary);
         right -= w + 26.0;
     }
     let font = Font::of(TextStyle::Footnote, Weight::Semibold);
-    let full: Vec<f32> = tabs.iter().map(|t| 20.0 + b.measure(t.title, font, 160.0, 1).w + if t.icon.is_some() { 22.0 } else { 0.0 }).collect();
+    let has_icon = |t: &TabSpec| t.glyph.is_some() || t.svg.is_some();
+    let full: Vec<f32> = tabs.iter().map(|t| 20.0 + b.measure(&t.title, font, 160.0, 1).w + if has_icon(t) { 22.0 } else { 0.0 }).collect();
     let compact = full.iter().sum::<f32>() + 4.0 * tabs.len() as f32 > right - bar.x;
     let mut x = bar.x;
     for (i, t) in tabs.iter().enumerate() {
-        let icon_only = compact && i != active && t.icon.is_some();
+        let icon_only = compact && i != active;
         let w = if icon_only { 36.0 } else { full[i] };
         if x + w > right {
             b.f.overflow = true;
             break;
         }
         let r = Rect::new(x, bar.y, w, TAB_H);
-        let (color, fill) = if i == active { (th.text, th.fill(Tone::Neutral)) } else { (th.secondary, th.bg) };
-        if i == active {
-            b.fill(r, TAB_H / 2.0, fill);
+        let id = format!("tab:{}", t.id);
+        let hot = b.hovered(&id);
+        let (color, fill) = match (i == active, hot) {
+            (true, _) => (th.text, if hot { b.lift(th.fill(Tone::Neutral)) } else { th.fill(Tone::Neutral) }),
+            (false, true) => (th.text, th.hover),
+            (false, false) => (th.secondary, th.bg),
+        };
+        if i == active || hot {
+            b.chip(r, TAB_H / 2.0, fill, hot);
         }
         let saved = std::mem::replace(&mut b.bg, fill);
         let mut tx = x + 10.0;
-        if let Some(icon) = t.icon {
-            let gx = if icon_only { x + 10.0 } else { tx };
-            b.glyph(Rect::new(gx, bar.y + 6.0, 16.0, 16.0), &icon.glyph, 16.0, color);
+        if has_icon(t) || icon_only {
+            b.icon(Rect::new(tx, bar.y + 6.0, 16.0, 16.0), t.glyph, t.svg.as_ref(), color);
             tx += 22.0;
         }
         if !icon_only {
-            b.line((tx, bar.y + TAB_H / 2.0, r.right() - 10.0 - tx), t.title, font, Align::Start, color);
+            b.line((tx, bar.y + TAB_H / 2.0, r.right() - 10.0 - tx), &t.title, font, Align::Start, color);
         }
         b.bg = saved;
         if t.attention {
             b.f.prims.push(Prim::Circle { cx: r.right() - 5.0, cy: r.y + 5.0, r: 3.0, color: th.warn });
         }
+        b.boxed(id, r, &t.title, Target::Tab(i));
         x += w + 4.0;
     }
     let body_w = PAGE_W - 2.0 * PAD;
-    let limit = PAGE_MAX_H - BODY_BOTTOM;
     let mut y = BODY_TOP;
-    for (i, n) in page.body.iter().enumerate() {
-        let (p0, b0, next0) = (b.f.prims.len(), b.f.boxes.len(), b.f.next_change);
-        let h = b.node(n, &node_path(&page.id, i), PAD, y, body_w);
-        if y + h > limit {
-            b.f.prims.truncate(p0);
-            b.f.boxes.truncate(b0);
-            b.f.next_change = next0;
-            b.f.overflow = true;
-            break;
+    match body {
+        Body::Page { page, .. } => {
+            let limit = PAGE_MAX_H - BODY_BOTTOM;
+            for (i, n) in page.body.iter().enumerate() {
+                let (p0, b0, next0, anim0) = (b.f.prims.len(), b.f.boxes.len(), b.f.next_change, b.f.animating);
+                let h = b.node(n, &node_path(&page.id, i), PAD, y, body_w);
+                if y + h > limit {
+                    b.f.prims.truncate(p0);
+                    b.f.boxes.truncate(b0);
+                    (b.f.next_change, b.f.animating) = (next0, anim0);
+                    b.f.overflow = true;
+                    break;
+                }
+                y += h + 8.0;
+            }
+            if !page.body.is_empty() {
+                y -= 8.0;
+            }
         }
-        y += h + 8.0;
+        Body::Empty { glyph, tone, text } => y += b.empty(PAD, y, body_w, glyph, tone, text),
     }
-    let content_bottom = if page.body.is_empty() { BODY_TOP } else { y - 8.0 };
-    b.f.h = (content_bottom + BODY_BOTTOM).clamp(PAGE_MIN_H, PAGE_MAX_H);
+    b.f.h = (y + BODY_BOTTOM).clamp(PAGE_MIN_H, PAGE_MAX_H);
     b.f.slots.push(Rect::new(PAD, BODY_TOP, body_w, b.f.h - BODY_TOP - BODY_BOTTOM));
     b.f
 }
@@ -866,15 +1092,18 @@ fn default_glyph(s: Severity) -> (&'static str, Tone) {
     match s {
         Severity::Info => ("Info", Tone::Info),
         Severity::Warn => ("Warning", Tone::Warn),
-        Severity::Crit => ("StatusCircleErrorX", Tone::Crit),
+        // A full-size glyph like warn's triangle: crit must read at least as loud.
+        Severity::Crit => ("Error", Tone::Crit),
     }
 }
 
-/// Alert banner: icon, title, one body line and `+N` waiting; `expanded` (hover) adds the
-/// alert's action buttons.
-pub fn banner(a: &AlertSpec, plus_n: usize, expanded: bool, ctx: &Ctx) -> Frame {
+/// Alert banner: icon, title, one body line and `+N` waiting. Hovered (`expanded`) it adds a row
+/// with up to [`BANNER_ACTIONS`] of the alert's actions and the host's snooze / mute / dismiss,
+/// or the mute durations.
+pub fn banner(a: &AlertSpec, plus_n: usize, st: BannerState, ctx: &Ctx) -> Frame {
     let th = *ctx.theme;
-    let h = if expanded && !a.actions.is_empty() { BANNER_EXPANDED_H } else { BANNER_H };
+    let es = ctx.lang == Lang::Es;
+    let h = if st.expanded { BANNER_EXPANDED_H } else { BANNER_H };
     let mut b = Builder::new(ctx, ctx.lang, BANNER_W, h, BANNER_H / 2.0);
     let band = Rect::new(PAD, 0.0, BANNER_W - 2.0 * PAD, BANNER_H);
     b.f.slots.push(band);
@@ -904,28 +1133,87 @@ pub fn banner(a: &AlertSpec, plus_n: usize, expanded: bool, ctx: &Ctx) -> Frame 
         }
     }
     let label = a.label.clone().unwrap_or_else(|| a.title.clone());
-    b.f.boxes.push(NodeBox { id: a.key.clone(), rect: Rect::new(0.0, 0.0, BANNER_W, BANNER_H), label: Some(label), action: None });
-    if h > BANNER_H {
-        let row = Rect::new(PAD, BANNER_H + 6.0, band.w, 32.0);
-        b.f.slots.push(row);
-        let mut x = tx;
-        for (i, act) in a.actions.iter().enumerate() {
-            let btn = Button { text: Some(act.text.clone()), icon: None, action: act.action.clone(), style: ButtonStyle::Neutral, label: None };
-            let w = b.button_width(&btn, f32::INFINITY);
-            if x + w > row.right() {
+    b.f.boxes.push(NodeBox { id: BANNER_OPEN_ID.into(), rect: Rect::new(0.0, 0.0, BANNER_W, BANNER_H), label: Some(label), target: Some(Target::OpenAlert) });
+    if !st.expanded {
+        return b.f;
+    }
+    let row = Rect::new(PAD, BANNER_H + 6.0, band.w, 32.0);
+    b.f.slots.push(row);
+    let y = row.y + 2.0;
+    let mut right = row.right();
+    if st.mute_menu && st.mutable {
+        let mut x = row.x;
+        let font = Font::of(TextStyle::Footnote, Weight::Semibold);
+        let w = b.line((x, y + 14.0, 80.0), if es { "Silenciar" } else { "Mute" }, font, Align::Start, th.secondary);
+        x += w + 10.0;
+        let back = Rect::new(right - 28.0, y, 28.0, 28.0);
+        b.control("banner:back", back, (None, Some("Back")), ButtonStyle::Neutral, if es { "Volver" } else { "Back" }, Target::Back);
+        right = back.x - 8.0;
+        let forever = if es { "Siempre" } else { "Always" };
+        for (id, text, f) in
+            [("banner:mute-1h", "1 h", MuteFor::OneHour), ("banner:mute-8h", "8 h", MuteFor::EightHours), ("banner:mute-forever", forever, MuteFor::Forever)]
+        {
+            let w = b.button_width(Some(text), false, f32::INFINITY);
+            if x + w > right {
                 break;
             }
-            let style = if i == 0 { ButtonStyle::Primary } else { ButtonStyle::Neutral };
-            let node = Node { id: Some(format!("{}/{}", a.key, act.id)), kind: Kind::Button(btn.clone()) };
-            b.button(&node, "", Rect::new(x, row.y + 2.0, w, 28.0), &btn, style);
+            let label = if es { format!("Silenciar: {text}") } else { format!("Mute: {text}") };
+            b.control(id, Rect::new(x, y, w, 28.0), (Some(text), None), ButtonStyle::Neutral, &label, Target::Mute(f));
             x += w + 8.0;
         }
+        return b.f;
+    }
+    let controls: [(&str, &str, &str, &str, Target); 3] = [
+        ("banner:dismiss", "Cancel", "Descartar", "Dismiss", Target::Dismiss),
+        ("banner:mute", "Mute", "Silenciar…", "Mute…", Target::MuteMenu),
+        ("banner:snooze", "Stopwatch", "Posponer 15 min", "Snooze 15 min", Target::Snooze),
+    ];
+    for (id, glyph, label_es, label_en, target) in controls.into_iter().filter(|c| st.mutable || c.4 != Target::MuteMenu) {
+        let r = Rect::new(right - 28.0, y, 28.0, 28.0);
+        b.control(id, r, (None, Some(glyph)), ButtonStyle::Neutral, if es { label_es } else { label_en }, target);
+        right = r.x - 4.0;
+    }
+    right -= 4.0;
+    let mut x = tx;
+    for (i, act) in a.actions.iter().take(BANNER_ACTIONS).enumerate() {
+        let w = b.button_width(Some(&act.text), false, f32::INFINITY);
+        if x + w > right {
+            break;
+        }
+        let style = if i == 0 { ButtonStyle::Primary } else { ButtonStyle::Neutral };
+        let id = format!("action:{}", act.id);
+        b.control(&id, Rect::new(x, y, w, 28.0), (Some(&act.text), None), style, &act.text, target_of(&act.action));
+        x += w + 8.0;
     }
     b.f
 }
 
-#[cfg(test)]
-pub(crate) mod fake {
+/// The first-use question of an `open_uri` scheme (decision Q6), in the island itself: the
+/// question, a note, Cancel and Open.
+pub fn confirm(question: &str, note: &str, ctx: &Ctx) -> Frame {
+    let th = *ctx.theme;
+    let es = ctx.lang == Lang::Es;
+    let mut b = Builder::new(ctx, ctx.lang, BANNER_W, BANNER_EXPANDED_H, BANNER_H / 2.0);
+    let area = Rect::new(PAD + 4.0, 10.0, BANNER_W - 2.0 * PAD - 8.0, BANNER_EXPANDED_H - 20.0);
+    b.f.slots.push(area);
+    b.glyph(Rect::new(area.x, area.y + 2.0, 18.0, 18.0), "OpenInNewWindow", 18.0, th.accent);
+    let tx = area.x + 26.0;
+    let font = Font::of(TextStyle::Body, Weight::Semibold);
+    b.line((tx, area.y + 11.0, area.right() - tx), question, font, Align::Start, th.text);
+    b.line((tx, area.y + 30.0, area.right() - tx), note, Font::of(TextStyle::Caption, Weight::Regular), Align::Start, th.secondary);
+    let (open, cancel) = if es { ("Abrir", "Cancelar") } else { ("Open", "Cancel") };
+    let y = area.bottom() - 28.0;
+    let w = b.button_width(Some(open), false, f32::INFINITY);
+    let r = Rect::new(area.right() - w, y, w, 28.0);
+    b.control(CONFIRM_OPEN_ID, r, (Some(open), None), ButtonStyle::Primary, open, Target::Confirm(true));
+    let cw = b.button_width(Some(cancel), false, f32::INFINITY);
+    b.control(CONFIRM_CANCEL_ID, Rect::new(r.x - 8.0 - cw, y, cw, 28.0), (Some(cancel), None), ButtonStyle::Neutral, cancel, Target::Confirm(false));
+    b.f
+}
+
+/// Text metrics without a font engine, for layout tests here and in the island crate.
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake {
     use super::*;
 
     /// Deterministic metrics: ASCII is half an em wide, everything else a full em.
@@ -954,7 +1242,7 @@ mod tests {
 
     fn ctx<'a>(theme: &'a Theme) -> Ctx<'a> {
         let now = parse_iso(NOW).unwrap();
-        Ctx { theme, measure: &FakeMeasure, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: Lang::Es }
+        Ctx { theme, measure: &FakeMeasure, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: Lang::Es, hover: None, anim: None }
     }
 
     fn view(v: serde_json::Value) -> View {
@@ -965,6 +1253,14 @@ mod tests {
         f.prims.iter().all(|p| f.slots.iter().any(|s| s.contains(&p.bounds(), 0.01)))
     }
 
+    fn one_page(body: serde_json::Value) -> View {
+        view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": body}]}))
+    }
+
+    fn page_of(v: &View, c: &Ctx) -> Frame {
+        page(&[plugin_tab("p", "P", Some(v), Some(&v.pages[0]), None)], 0, Body::Page { view: v, page: &v.pages[0], stale: false }, c)
+    }
+
     #[test]
     fn pill_places_owner_slots_without_overlap_and_counts_others() {
         let th = Theme::dark();
@@ -972,7 +1268,7 @@ mod tests {
             "leading": {"type": "icon", "glyph": "Robot", "tone": "warn", "label": "Agentes"},
             "center": {"type": "text", "text": "2 esperan aprobación ahora mismo", "max_chars": 18},
             "trailing": {"type": "badge", "text": "2", "tone": "warn"}}}));
-        let f = pill(Some(&v), 2, &ctx(&th));
+        let f = pill(Some(&v), 2, 1, &ctx(&th));
         let slots = &f.slots;
         for (i, a) in slots.iter().enumerate() {
             assert!(Rect::new(0.0, 0.0, PILL_W, PILL_H).contains(a, 0.0));
@@ -980,12 +1276,13 @@ mod tests {
         }
         assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text == "+2")));
         assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text.chars().count() == 18 && text.ends_with('…'))));
+        assert!(f.boxes.iter().any(|b| b.id == "pill/alerts"), "the badge of a listed alert");
     }
 
     #[test]
     fn pill_without_owner_shows_the_clock() {
         let th = Theme::dark();
-        let f = pill(None, 0, &ctx(&th));
+        let f = pill(None, 0, 0, &ctx(&th));
         assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text == "14:40")));
     }
 
@@ -994,12 +1291,12 @@ mod tests {
         let th = Theme::dark();
         let rows =
             |n: usize| (0..n).map(|i| json!({"type": "row", "id": format!("r{i}"), "title": "Fila", "action": {"kind": "command", "id": "x"}})).collect::<Vec<_>>();
-        let small = view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": rows(1)}]}));
-        let f = page(&tabs(&[&small]), 0, &small, &small.pages[0], false, &ctx(&th));
+        let small = one_page(json!(rows(1)));
+        let f = page_of(&small, &ctx(&th));
         assert_eq!(f.h, PAGE_MIN_H);
-        assert!(f.boxes.iter().any(|b| b.id == "r0" && b.action.is_some()));
-        let big = view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": rows(12)}]}));
-        let f = page(&tabs(&[&big]), 0, &big, &big.pages[0], false, &ctx(&th));
+        assert!(f.boxes.iter().any(|b| b.id == "r0" && b.target.is_some()));
+        let big = one_page(json!(rows(12)));
+        let f = page_of(&big, &ctx(&th));
         assert!(f.overflow);
         assert!(f.h <= PAGE_MAX_H);
         assert!(inside_slots(&f));
@@ -1008,38 +1305,104 @@ mod tests {
     }
 
     #[test]
+    fn tabs_are_one_per_plugin_with_the_gear_and_a_click_target_each() {
+        let th = Theme::dark();
+        let a = view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "x", "title": "X"}, {"id": "y", "title": "Y"}]}));
+        let tabs = [plugin_tab("a", "Alfa", Some(&a), Some(&a.pages[1]), None), plugin_tab("b", "Beta", None, None, None)];
+        let f = page(&tabs, 1, Body::Empty { glyph: "Error", tone: Tone::Crit, text: "El plugin «Beta» falló" }, &ctx(&th));
+        let targets: Vec<_> = f.boxes.iter().filter_map(|b| b.target.clone().map(|t| (b.id.as_str(), t))).collect();
+        assert_eq!(targets, [(SETTINGS_ID, Target::Settings), ("tab:a", Target::Tab(0)), ("tab:b", Target::Tab(1))]);
+        assert_eq!(tabs[0].title, "Alfa · Y", "a plugin with several pages names the one shown");
+        assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text.contains("falló"))));
+        assert!(inside_slots(&f));
+    }
+
+    #[test]
+    fn hover_lifts_the_row_under_the_mouse() {
+        let th = Theme::dark();
+        let v = one_page(json!([{"type": "row", "id": "r", "title": "Fila", "action": {"kind": "command", "id": "x"}}]));
+        let mut c = ctx(&th);
+        let fills = |f: &Frame| f.prims.iter().filter(|p| matches!(p, Prim::Fill { color, .. } if *color == th.hover)).count();
+        assert_eq!(fills(&page_of(&v, &c)), 0);
+        c.hover = Some("r");
+        assert_eq!(fills(&page_of(&v, &c)), 1);
+    }
+
+    #[test]
     fn visible_time_sets_the_next_change() {
         let th = Theme::dark();
-        let v = view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": [
-            {"type": "time", "until": "2026-12-17T14:41:21-05:00", "format": "countdown"}]}]}));
-        let f = page(&tabs(&[&v]), 0, &v, &v.pages[0], false, &ctx(&th));
+        let v = one_page(json!([{"type": "time", "until": "2026-12-17T14:41:21-05:00", "format": "countdown"}]));
+        let f = page_of(&v, &ctx(&th));
         assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text == "30 s")));
         assert_eq!(f.next_change, Some(parse_iso(NOW).unwrap() + 1_000));
     }
 
     #[test]
-    fn expanded_banner_lays_out_actions() {
+    fn pulses_and_sweeps_are_bounded_and_off_without_motion() {
+        let th = Theme::dark();
+        let v = one_page(json!([{"type": "dot", "tone": "crit", "pulse": true, "label": "caído"},
+            {"type": "progress", "label": "copiando"}]));
+        let mut c = ctx(&th);
+        assert!(!page_of(&v, &c).animating, "reduced motion: a still frame");
+        let none = HashMap::new();
+        let at = |t| Some(Anim { t, changed: &none });
+        c.anim = at(100);
+        assert!(page_of(&v, &c).animating);
+        c.anim = at(PULSE_MS * PULSE_CYCLES + 1);
+        assert!(page_of(&v, &c).animating, "the sweep outlives the pulse");
+        c.anim = at(INDETERMINATE_MS);
+        assert!(!page_of(&v, &c).animating, "then everything holds still");
+        // The dot changed 100 ms ago on a page shown long before: it pulses from its own start.
+        let changed = HashMap::from([("a/0".to_owned(), 100)]);
+        c.anim = Some(Anim { t: INDETERMINATE_MS, changed: &changed });
+        assert!(page_of(&v, &c).animating);
+    }
+
+    #[test]
+    fn expanded_banner_shows_two_actions_and_the_host_controls_or_the_mute_menu() {
         let th = Theme::dark();
         let a: AlertSpec = serde_json::from_value(json!({"key": "oom", "severity": "crit", "title": "OOM", "body": "kernel",
             "actions": [{"id": "open", "text": "Abrir", "kind": "open_url", "url": "https://example.org/"},
-                        {"id": "mute", "text": "Silenciar", "kind": "host", "verb": "mute"}]}))
+                        {"id": "copy", "text": "Copiar", "kind": "copy", "text_to_copy": "x"},
+                        {"id": "more", "text": "Más", "kind": "open_page", "page": "p"}]}))
         .unwrap();
-        let closed = banner(&a, 1, false, &ctx(&th));
+        let closed = banner(&a, 1, BannerState::default(), &ctx(&th));
         assert_eq!((closed.h, closed.boxes.len()), (BANNER_H, 1));
-        let open = banner(&a, 1, true, &ctx(&th));
+        let glyph = |f: &Frame| f.prims.iter().find_map(|p| if let Prim::Glyph { cp, size, .. } = p { Some((*cp, *size)) } else { None });
+        assert_eq!(glyph(&closed), Some((icons::resolve("Error"), 20.0)), "crit: a full-size glyph, warn's size");
+        let open = banner(&a, 1, BannerState { expanded: true, mute_menu: false, mutable: true }, &ctx(&th));
         assert_eq!(open.h, BANNER_EXPANDED_H);
-        assert_eq!(open.boxes.iter().filter(|b| b.action.is_some()).count(), 2);
+        let ids: Vec<&str> = open.boxes.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, [BANNER_OPEN_ID, "banner:dismiss", "banner:mute", "banner:snooze", "action:open", "action:copy"]);
+        let host = banner(&a, 1, BannerState { expanded: true, mute_menu: true, mutable: false }, &ctx(&th));
+        assert!(!host.boxes.iter().any(|b| b.id.starts_with("banner:mute")), "the host keeps no mute rules: no control promises one");
+        let menu = banner(&a, 1, BannerState { expanded: true, mute_menu: true, mutable: true }, &ctx(&th));
+        let mutes: Vec<_> = menu
+            .boxes
+            .iter()
+            .filter_map(|b| match b.target {
+                Some(Target::Mute(f)) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mutes, [MuteFor::OneHour, MuteFor::EightHours, MuteFor::Forever]);
+        assert!(inside_slots(&open) && inside_slots(&menu));
     }
 
-    fn one_page(body: serde_json::Value) -> View {
-        view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": body}]}))
+    #[test]
+    fn the_scheme_question_offers_open_and_cancel() {
+        let th = Theme::dark();
+        let f = confirm("¿Abrir demo:// de «Hello»?", "Se recordará para este plugin", &ctx(&th));
+        assert_eq!(f.hit(f.boxes[0].rect.x + 1.0, f.boxes[0].rect.y + 1.0).map(|b| &b.target), Some(&Some(Target::Confirm(true))));
+        assert!(f.boxes.iter().any(|b| b.id == CONFIRM_CANCEL_ID && b.target == Some(Target::Confirm(false))));
+        assert!(inside_slots(&f));
     }
 
     #[test]
     fn now_playing_without_duration_reserves_its_text_lines() {
         let th = Theme::dark();
         let v = one_page(json!([{"type": "now_playing", "title": "Canción", "artist": "Ado", "lyric_line": "letra"}]));
-        let f = page(&tabs(&[&v]), 0, &v, &v.pages[0], false, &ctx(&th));
+        let f = page_of(&v, &ctx(&th));
         let lyric_bottom = f.prims.iter().find_map(|p| match p {
             Prim::Text { rect, text, .. } if text == "letra" => Some(rect.bottom()),
             _ => None,
@@ -1053,8 +1416,8 @@ mod tests {
         let th = Theme::dark();
         let icons: Vec<_> = (0..12).map(|i| json!({"type": "icon", "glyph": "Robot", "size": 32, "label": format!("i{i}")})).collect();
         let v = one_page(json!([{"type": "stack", "dir": "h", "children": icons}]));
-        let f = page(&tabs(&[&v]), 0, &v, &v.pages[0], false, &ctx(&th));
+        let f = page_of(&v, &ctx(&th));
         assert!(f.overflow);
-        assert!(!f.prims.iter().any(|p| matches!(p, Prim::Glyph { .. })));
+        assert!(!f.prims.iter().any(|p| matches!(p, Prim::Glyph { rect, .. } if rect.y >= BODY_TOP)));
     }
 }

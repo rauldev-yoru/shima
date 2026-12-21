@@ -5,6 +5,8 @@
 //!   in `shima-core`.
 //! * [`host`]: the plugin host (processes, supervision, logs); a Job Object backend on Windows
 //!   and a `std::process` stand-in elsewhere, so its logic is tested on Linux.
+//! * [`ui`]: what the island shows (pill, tabs, banner, scheme question), what clicks do and the
+//!   mouse's hover intent, portable and tested on Linux; [`strings`]: the island's own words.
 //! * [`check`]: `--plugin-check`, the protocol conformance runner (any OS).
 //! * `island` (Windows only): the DirectComposition + Direct2D window, the component painter
 //!   and `--selftest`.
@@ -17,5 +19,5 @@ pub mod identity;
 #[cfg(windows)]
 pub mod island;
 pub mod model;
-#[cfg(windows)]
-mod winio;
+pub mod strings;
+pub mod ui;

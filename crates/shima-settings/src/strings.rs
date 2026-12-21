@@ -195,6 +195,11 @@ pub fn orphan_cleaned(id: &str) -> String {
     format!("Registros de «{id}» borrados.")
 }
 
+/// The island asked to show plugin `id` while the user was in the middle of something here.
+pub fn asked_for(id: &str) -> String {
+    format!("Se pidió abrir «{id}»")
+}
+
 /// What is left of a removed plugin: `old · consentimiento, secretos, ajustes y datos`.
 pub fn orphan_row(o: &Orphan) -> String {
     let parts: Vec<&str> =

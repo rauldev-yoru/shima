@@ -81,6 +81,8 @@ enum Kind {
     Initialize,
     Ping,
     Shutdown,
+    /// `action/invoke`: answered or not, it never takes the plugin down.
+    Invoke,
 }
 
 #[derive(Debug)]
@@ -117,6 +119,7 @@ impl Session {
                 Kind::Initialize => self.timeouts.initialize_ms,
                 Kind::Ping => self.timeouts.ping_ms,
                 Kind::Shutdown => self.timeouts.shutdown_ms,
+                Kind::Invoke => p::REQUEST_TIMEOUT_MS,
             };
         self.pending.push(Pending { id: self.next_id, kind, deadline });
         p::request(self.next_id, method, params)
@@ -170,6 +173,7 @@ impl Session {
         };
         match self.pending.remove(i).kind {
             Kind::Ping => Vec::new(),
+            Kind::Invoke => result.err().map(|e| Event::Warn(format!("action/invoke failed: {} {}", e.code, e.message))).into_iter().collect(),
             Kind::Shutdown => {
                 self.phase = Phase::Closed;
                 vec![Event::Closed]
@@ -213,6 +217,10 @@ impl Session {
                     out.push(Event::Closed);
                     return out;
                 }
+                Kind::Invoke => {
+                    out.push(Event::Warn("action/invoke unanswered in 15 s".into()));
+                    out.push(Event::Send(p::notification("$/cancel", json!({"id": q.0}))));
+                }
                 Kind::Ping => {
                     self.ping_failures += 1;
                     out.push(Event::Send(p::notification("$/cancel", json!({"id": q.0}))));
@@ -238,6 +246,19 @@ impl Session {
 
     pub fn next_deadline(&self) -> Option<i64> {
         self.pending.iter().map(|q| q.deadline).chain(self.ping_due()).min()
+    }
+
+    /// `action/invoke {id}`: the opaque id of a `command` the user clicked (only once ready).
+    pub fn invoke(&mut self, id: &str, now: i64) -> Vec<Event> {
+        if self.phase != Phase::Ready {
+            return Vec::new();
+        }
+        vec![Event::Send(self.request(Kind::Invoke, "action/invoke", json!({"id": id}), now))]
+    }
+
+    /// A host notification (`settings/changed`, `host/visibility`), only once ready.
+    pub fn notify(&self, method: &str, params: Value) -> Option<Event> {
+        (self.phase == Phase::Ready).then(|| Event::Send(p::notification(method, params)))
     }
 
     /// Ask the plugin to stop; [`Event::Closed`] follows on the answer or the timeout.
@@ -349,6 +370,20 @@ mod tests {
         let mut s = ready();
         s.shutdown(100);
         assert_eq!(s.on_tick(100 + p::SHUTDOWN_TIMEOUT_MS), [Event::Closed]);
+    }
+
+    #[test]
+    fn an_invoke_carries_only_the_id_and_its_error_or_silence_is_a_warning() {
+        let (mut s, _) = Session::start(&params(), Timeouts::default(), 0);
+        assert!(s.invoke("reset", 1).is_empty(), "not before the handshake");
+        let mut s = ready();
+        let req = sent(&s.invoke("reset", 100))[0].clone();
+        assert_eq!((&req["method"], &req["params"]), (&json!("action/invoke"), &json!({"id": "reset"})));
+        let err = json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32602,"message":"unknown"}}).to_string();
+        assert!(matches!(&s.on_line(err.as_bytes(), 110)[..], [Event::Warn(w)] if w.contains("-32602")));
+        s.invoke("reset", 200);
+        let ev = s.on_tick(200 + p::REQUEST_TIMEOUT_MS);
+        assert!(matches!(&ev[..], [Event::Warn(_), Event::Send(c)] if c.contains("$/cancel")), "{ev:?}");
     }
 
     #[test]

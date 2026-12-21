@@ -174,6 +174,27 @@ fn a_pending_plugin_runs_only_after_the_consent_dialog_is_approved() {
 }
 
 #[test]
+fn a_later_launch_asking_for_a_plugin_selects_it_in_the_running_window() {
+    let (f, env) = (Fixture::new("requests", true), Fake::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (store, env2) = (f.store().clone(), env.clone());
+    let mut h = builder().build_eframe(move |_cc| SettingsApp::new(store, Box::new(env2), None).with_requests(rx));
+    h.run();
+    assert!(h.query_by_label("Hello").is_none(), "nothing selected yet");
+    tx.send("hello".into()).unwrap();
+    h.run();
+    h.get_by_label("Hello");
+    // Typing a secret, then asked again for the same plugin (kept) and for another one: the
+    // window says so instead of dropping what was typed.
+    set_text(&mut h, "Token de ejemplo", "tok-a-medias");
+    tx.send("hello".into()).unwrap();
+    tx.send("otro".into()).unwrap();
+    h.run();
+    h.get_by_label(&s::asked_for("otro"));
+    h.get_by_label("Hello");
+}
+
+#[test]
 fn the_consent_dialog_warns_when_the_program_does_not_resolve() {
     let f = Fixture::new("no-program", false);
     let h = f.harness(&Fake { no_program: true, ..Fake::default() }, Some("hello"));
@@ -279,13 +300,13 @@ fn approve_takes_only_the_manifest_the_dialog_showed() {
     let mut h = f.harness(&env, Some("hello"));
     h.get_by_label(&s::consent_title("Hello"));
     // Changed on disk while the dialog is open (the window doesn't poll).
-    f.edit(|m| m["permissions"].as_array_mut().unwrap().push("clipboard.write".into()));
+    f.edit(|m| m["permissions"].as_array_mut().unwrap().push("media".into()));
     click(&mut h, s::APPROVE);
     assert_eq!((f.consent(), env.told()), (Consent::Pending, vec![]), "nothing approved");
     let (changed, _) = s::refused(&shima_settings::model::Refused::ChangedWhileShown("hello".into()));
     assert!(!h.query_all_by_label(&changed).collect::<Vec<_>>().is_empty());
     // The dialog is back, now with what the manifest asks for.
-    h.get_by_label(&s::permission("clipboard.write"));
+    h.get_by_label(&s::permission("media"));
     click(&mut h, s::APPROVE);
     assert_eq!(f.consent(), Consent::Approved);
 }

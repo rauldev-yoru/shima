@@ -1,5 +1,6 @@
-//! Win32 helpers shared by the control pipe and the plugins' stdin pipe: overlapped I/O with a
-//! deadline, and a security descriptor that admits only the current user.
+//! Win32 helpers shared by the island's pipes (control, plugin stdin) and the settings window's
+//! hand-off pipe: overlapped I/O with a deadline, a security descriptor that admits only the
+//! current user, and the full image path of a process (who is at the other end of a pipe).
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -31,6 +32,59 @@ pub unsafe fn wait_io(h: HANDLE, ev: HANDLE, timeout_ms: u32, start: impl FnOnce
         })?;
     }
     Ok(n)
+}
+
+/// Wait for the next client of the overlapped server pipe `h` (no timeout: idle until one
+/// connects). `false` when the pipe failed.
+///
+/// # Safety
+/// `h` (overlapped server end) and `ev` (manual-reset event) must be valid handles.
+pub unsafe fn accept(h: HANDLE, ev: HANDLE) -> bool {
+    use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows::Win32::System::Pipes::ConnectNamedPipe;
+    let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+    let mut n = 0u32;
+    unsafe {
+        match ConnectNamedPipe(h, Some(&raw mut ov)) {
+            Ok(()) => true,
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => GetOverlappedResultEx(h, &ov, &mut n, u32::MAX, false).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// One request line (up to ~1 KiB), each read bounded by `timeout_ms`; `None` when the client
+/// goes silent or away first.
+///
+/// # Safety
+/// As [`wait_io`].
+pub unsafe fn read_line(h: HANDLE, ev: HANDLE, timeout_ms: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Storage::FileSystem::ReadFile;
+    let mut buf = [0u8; 256];
+    let mut line = Vec::new();
+    loop {
+        let n = unsafe { wait_io(h, ev, timeout_ms, |ov| ReadFile(h, Some(&mut buf), None, Some(ov))).ok()? };
+        line.extend_from_slice(&buf[..n as usize]);
+        if n == 0 || line.contains(&b'\n') || line.len() > 1024 {
+            return Some(line);
+        }
+    }
+}
+
+/// Send `reply` to the client of `h`, then give it (bounded) time to read it and close its end:
+/// `DisconnectNamedPipe` drops unread bytes, and `FlushFileBuffers` could block for ever.
+///
+/// # Safety
+/// As [`wait_io`].
+pub unsafe fn answer(h: HANDLE, ev: HANDLE, timeout_ms: u32, reply: &str) {
+    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    let out = format!("{reply}\n");
+    unsafe {
+        let _ = wait_io(h, ev, timeout_ms, |ov| WriteFile(h, Some(out.as_bytes()), None, Some(ov)));
+        let mut eof = [0u8; 1];
+        let _ = wait_io(h, ev, timeout_ms, |ov| ReadFile(h, Some(&mut eof), None, Some(ov)));
+    }
 }
 
 fn current_user_sid() -> Result<String> {
@@ -76,5 +130,20 @@ impl Drop for UserOnly {
         unsafe {
             let _ = LocalFree(Some(HLOCAL(self.0.0)));
         }
+    }
+}
+
+/// Full path of the program process `pid` runs (`None` when it can't be opened or read).
+pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(p);
+        r.ok()?;
+        Some(std::ffi::OsString::from_wide(&buf[..len as usize]).into())
     }
 }

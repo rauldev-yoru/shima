@@ -26,9 +26,34 @@ pub const MAX_IMAGE_PX: u32 = 128;
 pub const MAX_ID_BYTES: usize = 128;
 const BADGE_MAX_CHARS: usize = 4;
 const RING_MAX_CHARS: usize = 6;
-/// Schemes that hand control to the shell or a browser context; never allowed in `open_uri`,
-/// even when a manifest lists them.
-const DENIED_SCHEMES: [&str; 9] = ["file", "javascript", "data", "vbscript", "shell", "search-ms", "search", "http", "https"];
+/// Schemes that hand control to the shell, a browser context, a help/archive viewer or a remote
+/// terminal; never allowed in `open_uri`, even when a manifest lists them (nor `ms-*` and
+/// `microsoft-*`: `microsoft-edge:` opens any http URL past `open_url`'s https-only rule).
+const DENIED_SCHEMES: [&str; 19] = [
+    "file",
+    "javascript",
+    "data",
+    "vbscript",
+    "shell",
+    "search-ms",
+    "search",
+    "http",
+    "https",
+    "its",
+    "mk",
+    "hcp",
+    "res",
+    "about",
+    "jar",
+    "ldap",
+    "telnet",
+    "rlogin",
+    "tn3270",
+];
+/// Markup a plugin's `icon.svg` may not contain: D2D draws `use` (fan-out within a few KiB) and
+/// base64 `image`s (decoded inside D2D, past the image caps); DTDs/entities, styles, scripts and
+/// foreign content have no place in a monochrome glyph.
+const SVG_DENIED: [&str; 9] = ["<!doctype", "<!entity", "<use", "<image", "href", "url(", "<style", "<foreignobject", "<script"];
 /// ShellExecute passes the URI to its handler as `"%1"`: these would end the quoted argument or
 /// start new ones.
 const URI_FORBIDDEN: &str = "\"\\<>^`{|}";
@@ -143,9 +168,10 @@ fn text_cap(at: &str, s: Option<&str>) -> Result<(), Invalid> {
 }
 
 /// Explicit ids: 1-[`MAX_ID_BYTES`] bytes without '/', which joins the positional ids the host
-/// derives (`<page>/<i>/...`), so an explicit id can't collide with one.
+/// derives (`<page>/<i>/...`), nor ':', which names the host's own boxes (`host:settings`,
+/// `tab:<plugin>`, `banner:*`), so an explicit id can't collide with either.
 fn id(at: &str, s: &str) -> Result<(), Invalid> {
-    if s.is_empty() || s.len() > MAX_ID_BYTES || s.contains('/') {
+    if s.is_empty() || s.len() > MAX_ID_BYTES || s.contains(['/', ':']) {
         return Err(Invalid::BadValue(at.into()));
     }
     Ok(())
@@ -156,12 +182,27 @@ fn inline_kind(n: &Node) -> bool {
     matches!(n.kind, Kind::Badge(_) | Kind::Time(_) | Kind::Dot(_) | Kind::Text(_))
 }
 
-/// A well-formed URI scheme outside [`DENIED_SCHEMES`] and `ms-*`: what `open_uri` may use and
-/// what a plugin manifest may declare.
+/// A well-formed URI scheme outside [`DENIED_SCHEMES`], `ms-*` and `microsoft-*`: what
+/// `open_uri` may use and what a plugin manifest may declare. At least two characters: the shell
+/// takes `c:/...` for a drive path and opens the file.
 pub fn scheme_allowed(scheme: &str) -> bool {
     let s = scheme.to_ascii_lowercase();
-    let well_formed = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-    well_formed && !s.starts_with("ms-") && !DENIED_SCHEMES.contains(&s.as_str())
+    let well_formed = s.len() >= 2 && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    well_formed && !s.starts_with("ms-") && !s.starts_with("microsoft-") && !DENIED_SCHEMES.contains(&s.as_str())
+}
+
+/// A plugin's `icon.svg` the island may hand to D2D: UTF-8 without [`SVG_DENIED`] markup (the
+/// size cap is the host's, applied while reading).
+pub fn icon_svg(b: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(b) else { return false };
+    let l = s.to_ascii_lowercase();
+    !SVG_DENIED.iter().any(|t| l.contains(t))
+}
+
+/// The same rules again for an action about to run (a click): the host never acts on a value it
+/// didn't check right before.
+pub fn check_action(a: &Action, schemes: Schemes) -> Result<(), Invalid> {
+    action("action", a, None, schemes)
 }
 
 fn action(at: &str, a: &Action, pages: Option<&[String]>, schemes: Schemes) -> Result<(), Invalid> {
@@ -181,7 +222,7 @@ fn action(at: &str, a: &Action, pages: Option<&[String]>, schemes: Schemes) -> R
                 return bad();
             }
         }
-        Action::Copy { text_to_copy } if text_to_copy.len() > MAX_COPY_BYTES => return bad(),
+        Action::Copy { text_to_copy, .. } if text_to_copy.len() > MAX_COPY_BYTES => return bad(),
         Action::Command { id } if id.is_empty() || id.len() > MAX_ID_BYTES => return bad(),
         Action::OpenPage { page } if pages.is_some_and(|p| !p.contains(page)) => return bad(),
         _ => {}
@@ -575,6 +616,9 @@ mod tests {
             json!({"kind": "open_url", "url": "https://user@evil"}),
             json!({"kind": "open_uri", "uri": "ms-settings:privacy"}),
             json!({"kind": "open_uri", "uri": "file:///C:/x"}),
+            json!({"kind": "open_uri", "uri": "c:/Users/u/Downloads/x.exe"}),
+            json!({"kind": "open_uri", "uri": "microsoft-edge:http://example.org"}),
+            json!({"kind": "open_uri", "uri": "telnet://example.org"}),
             json!({"kind": "open_uri", "uri": "demo://x\" --evil"}),
             json!({"kind": "open_uri", "uri": "demo://a b"}),
             json!({"kind": "open_url", "url": "https://example.org/a\\b"}),
@@ -594,9 +638,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_ids_are_short_and_cannot_mimic_positional_ids() {
+    fn explicit_ids_are_short_and_cannot_mimic_positional_or_host_ids() {
         for bad in [
             json!({"shima": "view/1", "rev": 1, "pages": [{"id": "main", "title": "M", "body": [{"type": "text", "id": "main/0", "text": "x"}]}]}),
+            json!({"shima": "view/1", "rev": 1, "pages": [{"id": "main", "title": "M", "body": [{"type": "text", "id": "host:settings", "text": "x"}]}]}),
             json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a/b", "title": "M"}]}),
             json!({"shima": "view/1", "rev": 1, "pages": [{"id": "x".repeat(MAX_ID_BYTES + 1), "title": "M"}]}),
             json!({"shima": "view/1", "plugin": "a/b", "rev": 1}),
@@ -639,6 +684,20 @@ mod tests {
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03];
         jpeg.resize(32, 0);
         assert_eq!(image_dims(&jpeg), Some((3, 2)));
+    }
+
+    #[test]
+    fn plugin_svgs_with_references_dtds_or_scripts_are_refused() {
+        assert!(icon_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 1h14v14H1z"/></svg>"#));
+        for bad in [
+            &br#"<!DOCTYPE svg [<!ENTITY a "x">]><svg/>"#[..],
+            br##"<svg><defs><g id="a"/></defs><USE href="#a"/></svg>"##,
+            br#"<svg><image href="data:image/png;base64,AAAA"/></svg>"#,
+            br##"<svg><path style="fill:url(#g)"/></svg>"##,
+            b"<svg>\xff</svg>",
+        ] {
+            assert!(!icon_svg(bad), "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

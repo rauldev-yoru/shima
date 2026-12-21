@@ -30,12 +30,17 @@ Machine-readable: [`schemas/shima-plugin.schema.json`](../schemas/shima-plugin.s
 | `minShimaVersion` | string? | refused on an older Shima |
 | `entry` | string \| object | `"bin/plugin.exe"` (relative, no `..`, no drive; must also resolve inside the folder once junctions/symlinks are followed) or `{"command": "python" \| "node" \| "uv" \| "<rel>.exe", "args": [...]}` (≤ 16 args, each ≤ 1024 characters, no NUL, the quoted command line within Windows' 32767 with room for the program path) |
 | `activation` | `startup` \| `onDemand` | default `startup`; `onDemand` starts the first time the island expands |
-| `permissions` | string[] | enforced by the host: `alerts`, `secrets`, `secrets.write`; consented now, their methods come later: `notifications.read`, `media`, `openUrl`, `clipboard.write`; declarative only (a native process can't be held to them): `network`, `files.read`, `files.write` |
-| `uriSchemes` | string[] | custom schemes `open_uri` actions may use (no `http(s)`, `file`, `ms-*`, `shell`, …) |
+| `permissions` | string[] | enforced by the host: `alerts`, `secrets`, `secrets.write`, `clipboard.write` (the `copy` action); consented now, their methods come later: `notifications.read`, `media`, `openUrl`; declarative only (a native process can't be held to them): `network`, `files.read`, `files.write` |
+| `uriSchemes` | string[] | custom schemes `open_uri` actions may use (no `http(s)`, `file`, `ms-*`, `shell`, …). Consented with the plugin, and confirmed once more in the island the first time each is used |
 | `limits` | object? | Job Object caps for the whole plugin (all its processes together), range (default): `memoryMB` 16–1024 (256), `cpuPercent` 1–50 (10) of the whole machine, hard cap, `processes` 1–16 (8) active at once |
 | `settings` | object? | settings schema ([Settings](#settings)); its `writeOnly` properties are the secrets the plugin may read (they need the `secrets` permission) |
 
-Unknown fields are rejected. Example:
+Unknown fields are rejected. An optional `icon.svg` (monochrome, at most 8 KiB, UTF-8) in the
+plugin folder is the plugin's tab icon: the host draws it with Direct2D's SVG renderer and tints
+it with the theme (only its shape counts). It is refused (read with the cap, never past it) when
+it contains `<!DOCTYPE`, `<!ENTITY`, `<use`, `<image`, `href`, `url(`, `<style`, `<foreignObject`
+or `<script`: plain paths and shapes only. Without it, refused, or if Direct2D can't draw it, the
+tab uses the first page's glyph, else no icon (`Puzzle` where tabs shrink to their icon). Example:
 
 ```json
 {"id": "hello-py", "name": "Hello (Python)", "version": "0.1.0", "shimaApi": 1,
@@ -97,10 +102,12 @@ Version mismatch: the plugin answers `initialize` with
 
 | Method | Dir | Kind | Params → result | Permission |
 |---|---|---|---|---|
-| `initialize` | H→P | request | `{protocolVersion, host:{name,version}, plugin:{id, dataDir}, capabilities, locale, theme, settings}` → `{protocolVersion, capabilities:{settingsHotReload?}, pluginInfo:{name,version}}` | — |
+| `initialize` | H→P | request | `{protocolVersion, host:{name,version}, plugin:{id, dataDir}, capabilities, locale, theme, settings}` → `{protocolVersion, capabilities:{settingsHotReload?, hostVisibility?}, pluginInfo:{name,version}}` | — |
 | `initialized` | H→P | notification | `{}` | — |
 | `shutdown` | H→P | request | `{}` → `null` | — |
 | `ping` | both | request | `{}` → `{}` | — |
+| `action/invoke` | H→P | request | `{id}` → anything (`{}`); the opaque id of a `command` action the user clicked, nothing else. An error answer (unknown id: `-32602`) or no answer in 15 s is logged, never a crash | — |
+| `host/visibility` | H→P | notification | `{visible}`: the plugin's page went on / off screen. Only to plugins that answered `initialize` with `hostVisibility: true`; hidden until the first `{visible: true}`. Lets a plugin publish less while nobody looks | — |
 | `$/cancel` | both | notification | `{id}`; the receiver still answers the request (result or `-32800`) | — |
 | `ui/update` | P→H | notification | full `view/1` snapshot (below) | — |
 | `alert/raise` | P→H | request | `alert/1` (below) → `{accepted}` (`false` = muted by the user) | `alerts` |
@@ -111,8 +118,7 @@ Version mismatch: the plugin answers `initialize` with
 | `secrets/set` | P→H | request | `{key, value}` → `{}` (`value: null` deletes) | `secrets.write` |
 
 Any other method gets `-32601`. Reserved for later phases (also `-32601` today):
-`action/invoke`, `shell/openUrl`, `clipboard/writeText`, `notifications/posted`,
-`media/changed`, `host/visibility`.
+`shell/openUrl`, `clipboard/writeText`, `notifications/posted`, `media/changed`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"host":{"name":"shima","version":"0.1.0"},"plugin":{"id":"hello","dataDir":"C:\\Users\\me\\AppData\\Roaming\\Shima\\plugins\\hello\\data"},"capabilities":{"alerts":{},"secrets":{}},"locale":"es-PE","theme":"dark","settings":{"greeting":"Hola","muted":[]}}}
@@ -137,6 +143,28 @@ Any other method gets `-32601`. Reserved for later phases (also `-32601` today):
 | `ui/update` = `view/1` | `{"shima":"view/1", "rev", "pill"?, "pages"?}`. Every update is the **whole** view; `rev` must grow (it restarts at 1 after a restart). ≤ 32 KiB, 200 nodes, depth 4, 3 pages, 12 rows / 3 buttons per page. 13 components (`text icon badge dot progress ring time row kv button now_playing image empty`) + layout (`stack section spacer divider`); non-text elements need a `label`. ≤ 4 updates/s (burst 8): extra ones are coalesced, the newest wins |
 | `alert/raise` = `alert/1` | `{key, severity: info\|warn\|crit, title, body?, ttl_s?, sticky?, cooldown_s?, since?, icon?, label?, actions?}`; `key` without `/`; ≤ 4 KiB, ≤ 3 actions; ≤ 10 per minute (`-32003`), an escalation of a live key always passes |
 | identity | the host keys views and alerts by the manifest `id` of the process that sent them; a `plugin` field in the payload is ignored |
+
+## What the island shows
+
+| Surface | Content |
+|---|---|
+| Closed pill | the `pill` of ONE plugin, the one with the highest `relevance` (ties: the earliest claim), and `+N` for the others; no claim (or relevance 0) shows the clock. A small dot when live alerts wait off the banner (`info` alerts only ever show there). Resting the mouse on it for the system hover time (400 ms by default) opens the expanded view on that plugin (its `pill.action` `open_page`, if any) and starts the `onDemand` plugins; a pointer that only passes over it opens and starts nothing. Leaving closes it after 300 ms |
+| Expanded view | one tab per approved plugin (its `icon.svg`, its name; a plugin with several pages names the one shown, and a click on its open tab shows the next) and the settings gear; below, the page, up to 360 DIP tall without scrolling. A plugin that is starting, restarting, stopped, failed or waiting for settings shows that state instead (the base `empty` design); a view older than `stale_after_s` is marked "desactualizado" |
+| Alert banner | the most important alert (severity, then plugin, then age) and `+N`; `warn` pops for its `ttl_s` (at least 6 s), `crit` stays until dismissed, `info` never pops. Default glyphs: `Warning` for warn, `Error` for crit (same size). Hovered (same intent as the pill), it shows up to 2 of its actions and the host's snooze (15 min), mute (1 h / 8 h / for ever: written to the plugin's `muted` list, sent to a hot-reload plugin with `settings/changed`; only on a plugin's alerts) and dismiss (starts `cooldown_s`). A click on it opens the plugin's tab. While the pointer rests on it its time stops (and it stays at least 3 s once the pointer leaves); a click counts only for the alert that was on screen when it was made, and for 400 ms after the banner changes under the pointer clicks on it are ignored (an open mute menu closes with the alert it belonged to) |
+| A plugin's alerts and pill | stay while it restarts after a crash (backoff up to 60 s), so a `crit` does not vanish with one crash and pop again; they are cleared when it ends Failed, is stopped (island quit, disabled, reloaded, a settings change that restarts it) or its consent is revoked |
+| Host alerts | when a plugin ends Failed ("El plugin «name» falló", `warn` with the `Error` glyph; a click opens its tab) or waits for settings ("Falta configurar «name»"; a click opens shima-settings on that plugin, or selects it in the settings window already open) the host raises one `warn` of its own, updated in place if raised again and cleared once the plugin runs again or its manifest is replaced. They offer no mute (the host keeps no mute rules) |
+| Redraws | a change is laid out again only when it touches the surface on screen, and drawn only when the result differs; time nodes, countdowns, the banner's time and staleness are advanced by the host with one one-shot timer; a `dot` with `pulse` pulses 3 times and an indeterminate `progress` sweeps (at most 30 s) only while visible and never with Windows' animations turned off; a node that changes on screen starts again (only that node, at most once a minute). High contrast uses the system colours |
+| Clicks | resolved by the position of the press and the release (the same box under both) on the frame on screen, never by an earlier hover; explicit node, page and alert-action ids may not contain `/` or `:` (`:` names the host's own boxes, e.g. `host:settings`, `tab:<id>`) |
+| Settings window | one per data folder: a second launch hands its `--open <id>` to the running window over a user-only named pipe and exits. A request from a process inside a plugin's Job is refused, and a launch only talks to a pipe served by the same `shima-settings.exe` (anything else squatting the name gets nothing; the launch opens its own window). A request for the plugin already shown keeps what is being typed; with a consent dialog open or unsaved changes the window shows "Se pidió abrir «id»" instead of switching |
+
+| Action (always a click) | What the host does |
+|---|---|
+| `open_url` | checked again (https only, no `user@`, no quotes or spaces) and opened with the default browser (`ShellExecuteW`); a failure is logged with the host only and shown as a short host alert |
+| `open_uri` | checked again against the manifest's `uriSchemes` (at least 2 characters — one letter is a drive for the shell —, never `ms-*`, `microsoft-*`, `shell:`, `file:`, `its:`, `mk:`, `hcp:`, `res:`, `about:`, `jar:`, `ldap:`, `telnet:`, `rlogin:`, `tn3270:`…) and, at click time, against Windows: the scheme must be a registered URL protocol (`HKCR\<scheme>` with `URL Protocol`). The first time a plugin uses a scheme the island asks "¿Abrir <scheme>: de «name»?" (`<scheme>://` when the URI has `//`; Abrir / Cancelar); the yes is kept in the island's own `%LOCALAPPDATA%\Shima\schemes.json` (`{id: {hash, approvedAt, schemes}}`, written only by the island), valid while hash and approval time match the plugin's consent record: revoked or approved again, it is asked again |
+| `copy` | needs `clipboard.write`; at most 4 KiB, as text, from a helper thread (another app holding the clipboard can't freeze the island; 5 tries 20 ms apart, then a short host alert). `"sensitive": true` (a one-time code, a token) also sets `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0` and `CanUploadToCloudClipboard = 0`: kept out of Windows' clipboard history, cloud sync and clipboard monitors |
+| `command` | `action/invoke {id}` to the plugin |
+| `open_page` | shows that page of the plugin |
+| `host` (`dismiss` / `mute` / `snooze`) | the banner's controls |
 
 ## Settings
 
@@ -200,9 +228,9 @@ rejected. `muted` is reserved.
 | Crash | restart after 1, 2, 4 … 60 s; the backoff resets after 10 min running; **5 crashes within 180 s → Failed** (no more restarts). Exit is detected by a wait on the process handle (Job IOCP messages are not guaranteed) or stdout's EOF |
 | Hang | 3 missed pings in a row (~75 s after the last line from the plugin), or stdin not drained (a write waits at most 100 ms) → killed and restarted like a crash |
 | Input budget | per plugin, stdout and stderr separately: 200 lines/s and 1 MiB/s (one second of burst). Past it the host stops reading, so the plugin blocks on its own pipe; stdout over budget for 10 s without recovering = `Flooding` → restarted like a crash. A `ui/update` line over 32 KiB + 256 B is refused (`-32004`) before its view is parsed |
-| UI thread | never blocks on a plugin: one stdin write waits at most 100 ms; a kill doesn't wait (the Job ends the tree), except up to 100 ms for the exit code of a process that is already exiting; plugin events are handled in batches of 64 between input, paint and timers |
+| UI thread | never blocks on a plugin: processes are created on a spawner thread (the antivirus may hold a new exe inside `CreateProcessW` for seconds; starts queue behind it and the plugin's clocks start once it exists); one stdin write waits at most 100 ms; a kill doesn't wait (the Job ends the tree), except up to 100 ms for the exit code of a process that is already exiting; plugin events are handled in batches of 64 between input, paint and timers |
 | Memory | the plugin's processes together over the Job's limit → the plugin is restarted |
-| States (control pipe `\\.\pipe\shima-control`, `plugins`) | `Pending` (not approved, or changed since), `Disabled`, `Stopped`, `Starting`, `Running`, `Restarting`, `Stopping`, `NeedsSettings` (approved, waiting for required settings or secrets), `Failed` + `consent` (`dev`/`pending`/`changed`/`disabled`/`approved`), pid, restarts, last error, view rev, `hot_reload`, live alert keys. `view <id>` (the plugin's last view) is a debugging command. A client process inside any plugin's Job gets `{"ok":false,"error":"denied: …"}` for every command (a plugin runs as the user, so the pipe's DACL alone would let it quit the island or reload plugins) |
+| States (control pipe `\\.\pipe\shima-control`, `plugins`; `boxes` lists what is on screen; with `SHIMA_DEV=1`, `invoke <box id>`, `tap <x> <y>` (press + release at that point of the frame, by position and behind the input guard, like the mouse), `hover on\|off` (through the hover intent: it opens after the hover time, closes after the grace) and `raise <severity> <key> [<plugin>]` drive it like a mouse for tests) | `Pending` (not approved, or changed since), `Disabled`, `Stopped`, `Starting`, `Running`, `Restarting`, `Stopping`, `NeedsSettings` (approved, waiting for required settings or secrets), `Failed` + `consent` (`dev`/`pending`/`changed`/`disabled`/`approved`), pid, restarts, last error, view rev, `hot_reload`, live alert keys. `view <id>` (the plugin's last view) is a debugging command. A client process inside any plugin's Job gets `{"ok":false,"error":"denied: …"}` for every command (a plugin runs as the user, so the pipe's DACL alone would let it quit the island or reload plugins) |
 | Honesty | the manifest does not sandbox a native process: it runs with the user's rights. Shima enforces only what passes through Shima |
 
 ## Checking a plugin
@@ -215,6 +243,8 @@ PASS ui-update first rev=1 views=1
 PASS alert alert/raise valid
 PASS secrets secrets/get key=token answered (1 calls)
 PASS settings-changed plugin answers after settings/changed: true
+PASS host-visibility plugin answers after host/visibility: true
+PASS action-invoke error -32601
 PASS ping / cancel / unknown-method / shutdown / stdout-protocol-only / version-mismatch
 RESULT PASS
 ```
@@ -245,9 +275,12 @@ fn main() { std::process::exit(shima_plugin::run("counter", "0.1.0", Counter(0))
 `Host`: `update(View)`, `raise(&AlertSpec) -> Result<bool>`, `clear(key)`, `log(level, msg)`,
 `get_secret(key) -> Result<Option<String>>`, `set_secret(key, Option<&str>)`. `Plugin` may
 override `hot_reload() -> bool` (declares `settingsHotReload`) and `settings_changed(host,
-&settings)`; `InitializeParams::settings` has the values at start.
+&settings)`, `action(host, id) -> bool` (a clicked `command`; `false` = not ours) and
+`wants_visibility() -> bool` (declares `hostVisibility`) with `visibility(host, visible) ->
+Option<Duration>` (the next tick); `InitializeParams::settings` has the values at start.
 `update` sends at most one view per 250 ms (the host's 4/s); closer calls are coalesced and the
 newest goes out when the interval ends.
-The SDK answers `initialize` / `ping` / `shutdown` / unknown methods itself. Full example:
-`examples/hello` (a `greeting` setting applied live, whether the `token` secret is set;
-`--crash-after <s>` / `--hang-after <s>` exercise supervision).
+The SDK answers `initialize` / `ping` / `shutdown` / `action/invoke` / unknown methods itself.
+Full example: `examples/hello` (a `greeting` setting applied live, whether the `token` secret is
+set, a counter that only ticks while its page is on screen, a `command` / `open_uri` / `copy`
+button each, an `icon.svg`; `--crash-after <s>` / `--hang-after <s>` exercise supervision).

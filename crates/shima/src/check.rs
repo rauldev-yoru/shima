@@ -2,7 +2,8 @@
 //! A scripted fake host (plain `std::process`, no Job) drives the plugin through the handshake
 //! (with the schema's default settings), waits for a valid `ui/update` (and `alert/raise` when it
 //! declares `alerts`), answers `secrets/*` like the host (from an empty in-memory store), sends
-//! `settings/changed` when the plugin declares `settingsHotReload`, checks ping, cancel,
+//! `settings/changed` when the plugin declares `settingsHotReload` and `host/visibility` when it
+//! declares `hostVisibility`, checks that `action/invoke` is answered, ping, cancel,
 //! `MethodNotFound`, a clean shutdown and the version-mismatch answer. One
 //! `PASS|FAIL|SKIP <check> <detail>` line per check, then `RESULT PASS|FAIL`. Writes to the
 //! plugin go through a writer thread and every wait is cut at one global deadline, after which
@@ -244,7 +245,8 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
 
     let t = Instant::now();
     let init = c.call(1, "initialize", initialize(p::PROTOCOL_VERSION, m), Duration::from_millis(p::INITIALIZE_TIMEOUT_MS as u64));
-    let hot_reload = init.as_ref().and_then(|a| a.as_ref().ok()).and_then(|v| v.pointer("/capabilities/settingsHotReload")).and_then(Value::as_bool) == Some(true);
+    let cap = |c: &str| init.as_ref().and_then(|a| a.as_ref().ok()).and_then(|v| v.pointer(&format!("/capabilities/{c}"))).and_then(Value::as_bool) == Some(true);
+    let (hot_reload, visibility) = (cap("settingsHotReload"), cap("hostVisibility"));
     let version = init.as_ref().and_then(|a| a.as_ref().ok()).and_then(|v| v.get("protocolVersion")).and_then(Value::as_u64);
     r.line(Some(version == Some(1)), "handshake", format!("protocolVersion={version:?} {} ms", t.elapsed().as_millis()));
     if version != Some(1) {
@@ -280,6 +282,18 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
     } else {
         r.line(None, "settings-changed", "no settingsHotReload capability (the host restarts it on changes)");
     }
+
+    if visibility {
+        c.send(&p::notification("host/visibility", json!({"visible": true})));
+        let alive = c.call(8, "ping", json!({}), Duration::from_millis(p::PING_TIMEOUT_MS as u64)).is_some_and(|a| a.is_ok());
+        r.line(Some(alive), "host-visibility", format!("plugin answers after host/visibility: {alive}"));
+    } else {
+        r.line(None, "host-visibility", "no hostVisibility capability");
+    }
+    // A command id the plugin never published: any answer (result or error) is conformant.
+    let invoke = c.call(7, "action/invoke", json!({"id": "shima-check"}), Duration::from_millis(p::REQUEST_TIMEOUT_MS as u64));
+    let detail = invoke.as_ref().map_or("no answer".into(), |a| a.as_ref().map_or_else(|e| format!("error {}", e.code), |_| "result".into()));
+    r.line(Some(invoke.is_some()), "action-invoke", detail);
 
     let t = Instant::now();
     let ping = c.call(2, "ping", json!({}), Duration::from_millis(p::PING_TIMEOUT_MS as u64));

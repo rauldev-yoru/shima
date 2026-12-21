@@ -1,41 +1,12 @@
-//! Portable island core: modes, shape targets, spring animation, control-pipe protocol, command
-//! line.
+//! Portable island core: shapes and their spring animation, control-pipe protocol, command
+//! line. What the island shows and how clicks act is `crate::ui`.
 //!
 //! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
 //! island (`crate::island`) only turns these numbers into a window region and Direct2D drawing.
 
-use shima_core::layout::{BANNER_H, BANNER_W, PAGE_MIN_H, PAGE_R, PAGE_W, PILL_H, PILL_W};
+use shima_core::layout::{BANNER_W, PAGE_MAX_H, PAGE_W, PILL_H, PILL_W};
+use shima_core::view::Severity;
 use std::path::PathBuf;
-
-/// What the island shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// Small capsule: clock + status dot.
-    Collapsed,
-    /// Larger rounded panel (hover or `expand`).
-    Expanded,
-    /// Medium capsule with a red dot and a message (`alert`).
-    Alert,
-}
-
-impl Mode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Mode::Collapsed => "collapsed",
-            Mode::Expanded => "expanded",
-            Mode::Alert => "alert",
-        }
-    }
-
-    /// Target shape in DIPs (width, height, corner radius), from the core layout's surfaces.
-    pub fn shape(self) -> Shape {
-        match self {
-            Mode::Collapsed => Shape { w: PILL_W, h: PILL_H, r: PILL_H / 2.0 },
-            Mode::Expanded => Shape { w: PAGE_W, h: PAGE_MIN_H, r: PAGE_R },
-            Mode::Alert => Shape { w: BANNER_W, h: BANNER_H, r: BANNER_H / 2.0 },
-        }
-    }
-}
 
 /// Distance of the island's top edge from the top of the monitor (DIPs).
 pub const TOP_MARGIN: f32 = 6.0;
@@ -50,16 +21,15 @@ pub struct Shape {
     pub r: f32,
 }
 
-/// Fixed window size (DIPs) that holds every shape plus overshoot, so the window never
-/// resizes while animating (only its hit-test region changes).
+/// The closed pill (the island's resting shape).
+pub const PILL: Shape = Shape { w: PILL_W, h: PILL_H, r: PILL_H / 2.0 };
+
+/// Fixed window size (DIPs) that holds the largest surface (the expanded view at its tallest)
+/// plus overshoot, so the window never resizes while animating (only its hit-test region
+/// changes).
 pub fn canvas_dips() -> (f32, f32) {
-    let (mut w, mut h) = (0.0f32, 0.0f32);
-    for m in [Mode::Collapsed, Mode::Expanded, Mode::Alert] {
-        let s = m.shape();
-        w = w.max(s.w);
-        h = h.max(s.h);
-    }
-    ((w * (1.0 + OVERSHOOT_ROOM)).ceil(), (TOP_MARGIN + h * (1.0 + OVERSHOOT_ROOM)).ceil())
+    let w = PILL_W.max(PAGE_W).max(BANNER_W);
+    ((w * (1.0 + OVERSHOOT_ROOM)).ceil(), (TOP_MARGIN + PAGE_MAX_H * (1.0 + OVERSHOOT_ROOM)).ceil())
 }
 
 /// Canvas size in physical pixels for a DPI.
@@ -155,6 +125,9 @@ impl Morph {
         self.h.target = s.h;
         self.r.target = s.r;
     }
+    pub fn target(&self) -> Shape {
+        Shape { w: self.w.target, h: self.h.target, r: self.r.target }
+    }
     pub fn step(&mut self, dt: f32) {
         self.w.step(dt);
         self.h.step(dt);
@@ -177,104 +150,45 @@ impl Morph {
     }
 }
 
-// ---------------------------------------------------------------- island state machine
-
-/// Island state (UI thread). Hover expansion collapses on mouse leave; pipe commands are sticky.
-#[derive(Clone, Debug)]
-pub struct Island {
-    pub mode: Mode,
-    pub morph: Morph,
-    /// Shape when the current transition started (for content fade).
-    pub from: Shape,
-    /// Expanded because the mouse is over it (not because of a command).
-    pub hover_expanded: bool,
-    pub hovering: bool,
-}
-
-impl Default for Island {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Island {
-    pub fn new() -> Self {
-        let s = Mode::Collapsed.shape();
-        Self { mode: Mode::Collapsed, morph: Morph::new(s), from: s, hover_expanded: false, hovering: false }
-    }
-
-    /// Switch mode. Returns true when an animation has to run.
-    pub fn set_mode(&mut self, m: Mode) -> bool {
-        if m == self.mode {
-            return false;
-        }
-        self.mode = m;
-        self.from = self.morph.shape();
-        self.morph.set_target(m.shape());
-        !self.morph.settled()
-    }
-
-    pub fn apply(&mut self, c: &Command) -> bool {
-        match c {
-            Command::Expand => {
-                self.hover_expanded = false;
-                self.set_mode(Mode::Expanded)
-            }
-            Command::Collapse => {
-                self.hover_expanded = false;
-                self.set_mode(Mode::Collapsed)
-            }
-            Command::Alert => {
-                self.hover_expanded = false;
-                self.set_mode(Mode::Alert)
-            }
-            _ => false,
-        }
-    }
-
-    pub fn mouse_enter(&mut self) -> bool {
-        self.hovering = true;
-        if self.mode == Mode::Collapsed {
-            self.hover_expanded = true;
-            return self.set_mode(Mode::Expanded);
-        }
-        false
-    }
-
-    pub fn mouse_leave(&mut self) -> bool {
-        self.hovering = false;
-        if self.mode == Mode::Expanded && self.hover_expanded {
-            self.hover_expanded = false;
-            return self.set_mode(Mode::Collapsed);
-        }
-        false
-    }
-
-    pub fn animating(&self) -> bool {
-        !self.morph.settled()
-    }
-}
-
 // ---------------------------------------------------------------- control pipe protocol
 
 use shima_store::island::Notice;
 pub use shima_store::island::PIPE_NAME;
 
 /// One request line of the island's pipe: a fixed allowlist, anything else is refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     State,
     Expand,
     Collapse,
-    Alert,
     Quit,
     Ping,
     /// Plugin states (answered by the pipe thread, like `state`).
     Plugins,
     /// `view <id>`: the plugin's last applied view (debugging).
     View(String),
+    /// The boxes of what is on screen (id, label, rect, clickable): what `invoke` can click.
+    Boxes,
     /// From shima-settings: `reload <id>`, `settings-changed <id>`, `island-settings`.
     Notice(Notice),
+    /// `job-check <pid>`: does that process run inside a plugin's Job? (shima-settings refuses a
+    /// hand-off from one; answered by the pipe thread.)
+    JobCheck(u32),
+    /// Dev only (`SHIMA_DEV=1`): click box `<id>`, the mouse arriving on / leaving the island
+    /// (through the same hover intent as the real one), raise an alert from the pipe (`raise <sev>
+    /// <key> [<plugin>]`: on behalf of a loaded plugin, so its banner offers mute), press and
+    /// release the button at `tap <x> <y>` (DIPs from the shape's corner, like `boxes`; the same
+    /// path as the mouse's WM_LBUTTONDOWN/UP: by position, behind the input guard). Agents drive
+    /// the island with these instead of the user's mouse.
+    Invoke(String),
+    Hover(bool),
+    Raise(Severity, String, Option<String>),
+    Tap(f32, f32),
+}
+
+/// A box id as `invoke` takes it: printable, no spaces.
+fn token(s: &str) -> Option<String> {
+    (!s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_whitespace() || c.is_control())).then(|| s.to_owned())
 }
 
 impl Command {
@@ -282,17 +196,38 @@ impl Command {
         if let Some(n) = Notice::parse(line) {
             return Some(Self::Notice(n));
         }
-        if let Some(id) = line.trim().strip_prefix("view ") {
-            return shima_core::manifest::id_ok(id).then(|| Self::View(id.to_owned()));
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "state" => Some(Self::State),
-            "expand" => Some(Self::Expand),
-            "collapse" => Some(Self::Collapse),
-            "alert" => Some(Self::Alert),
-            "quit" => Some(Self::Quit),
-            "ping" => Some(Self::Ping),
-            "plugins" => Some(Self::Plugins),
+        let line = line.trim();
+        let (verb, arg) = line.split_once(' ').map_or((line, None), |(v, a)| (v, Some(a.trim())));
+        match (verb.to_ascii_lowercase().as_str(), arg) {
+            ("view", Some(id)) => shima_core::manifest::id_ok(id).then(|| Self::View(id.to_owned())),
+            ("invoke", Some(id)) => token(id).map(Self::Invoke),
+            ("job-check", Some(pid)) => pid.parse().ok().map(Self::JobCheck),
+            ("tap", Some(a)) => {
+                let (x, y) = a.split_once(' ')?;
+                let coord = |v: &str| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=4096.0).contains(v));
+                Some(Self::Tap(coord(x)?, coord(y)?))
+            }
+            ("hover", Some("on")) => Some(Self::Hover(true)),
+            ("hover", Some("off")) => Some(Self::Hover(false)),
+            ("raise", Some(a)) => {
+                let mut parts = a.split(' ');
+                let (sev, key, plugin) = (parts.next()?, parts.next()?, parts.next());
+                if parts.next().is_some() || plugin.is_some_and(|p| !shima_core::manifest::id_ok(p)) {
+                    return None;
+                }
+                let sev = serde_json::from_value(serde_json::Value::String(sev.into())).ok()?;
+                token(key).filter(|k| !k.contains('/')).map(|k| Self::Raise(sev, k, plugin.map(str::to_owned)))
+            }
+            (v, None) => match v {
+                "state" => Some(Self::State),
+                "expand" => Some(Self::Expand),
+                "collapse" => Some(Self::Collapse),
+                "quit" => Some(Self::Quit),
+                "ping" => Some(Self::Ping),
+                "plugins" => Some(Self::Plugins),
+                "boxes" => Some(Self::Boxes),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -302,21 +237,32 @@ impl Command {
             Self::State => "state",
             Self::Expand => "expand",
             Self::Collapse => "collapse",
-            Self::Alert => "alert",
             Self::Quit => "quit",
             Self::Ping => "ping",
             Self::Plugins => "plugins",
             Self::View(_) => "view",
+            Self::Boxes => "boxes",
+            Self::Invoke(_) => "invoke",
+            Self::Hover(_) => "hover",
+            Self::Raise(..) => "raise",
+            Self::Tap(..) => "tap",
+            Self::JobCheck(_) => "job-check",
             Self::Notice(Notice::Reload(_)) => shima_store::island::RELOAD,
             Self::Notice(Notice::SettingsChanged(_)) => shima_store::island::SETTINGS_CHANGED,
             Self::Notice(Notice::IslandSettings) => shima_store::island::ISLAND_SETTINGS,
         }
+    }
+
+    /// Commands that act like the user's mouse: refused unless the island runs with `SHIMA_DEV=1`.
+    pub fn dev_only(&self) -> bool {
+        matches!(self, Self::Invoke(_) | Self::Hover(_) | Self::Raise(..) | Self::Tap(..))
     }
 }
 
 /// What `state` answers. Filled by the UI thread, read by the pipe thread.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// Surface on screen: `pill`, `page`, `banner`, `confirm`.
     pub mode: &'static str,
     pub animating: bool,
     pub hovering: bool,
@@ -328,36 +274,47 @@ pub struct Snapshot {
     pub frames_rendered_total: u64,
     /// Frames since the island last settled (0 = nothing drawn while idle).
     pub frames_since_idle: u64,
-    /// Frames drawn because the clock's minute changed.
-    pub clock_frames: u64,
+    /// Frames drawn by a one-shot timer (the clock's minute, a countdown, a banner leaving).
+    pub timer_frames: u64,
     pub animations_started: u64,
     /// Duration and frame count of the last animation that settled.
     pub last_anim_ms: u32,
     pub last_anim_frames: u64,
     pub pid: u32,
     pub renderer: &'static str,
+    /// Pill owner, open tab, the banner's alert (`plugin/key`).
+    pub owner: Option<String>,
+    pub tab: Option<String>,
+    pub banner: Option<String>,
+    pub high_contrast: bool,
+    pub reduced_motion: bool,
 }
 
 impl Snapshot {
     pub fn to_json(&self) -> String {
-        let r = |t: (i32, i32, i32, i32)| format!("{{\"left\":{},\"top\":{},\"right\":{},\"bottom\":{}}}", t.0, t.1, t.2, t.3);
-        format!(
-            "{{\"mode\":\"{}\",\"animating\":{},\"hovering\":{},\"window_rect\":{},\"shape_rect\":{},\"dpi\":{},\"frames_rendered_total\":{},\"frames_since_idle\":{},\"clock_frames\":{},\"animations_started\":{},\"last_anim_ms\":{},\"last_anim_frames\":{},\"pid\":{},\"renderer\":\"{}\"}}",
-            self.mode,
-            self.animating,
-            self.hovering,
-            r(self.window),
-            r(self.shape),
-            self.dpi,
-            self.frames_rendered_total,
-            self.frames_since_idle,
-            self.clock_frames,
-            self.animations_started,
-            self.last_anim_ms,
-            self.last_anim_frames,
-            self.pid,
-            self.renderer
-        )
+        let r = |t: (i32, i32, i32, i32)| serde_json::json!({"left": t.0, "top": t.1, "right": t.2, "bottom": t.3});
+        serde_json::json!({
+            "mode": self.mode,
+            "animating": self.animating,
+            "hovering": self.hovering,
+            "window_rect": r(self.window),
+            "shape_rect": r(self.shape),
+            "dpi": self.dpi,
+            "frames_rendered_total": self.frames_rendered_total,
+            "frames_since_idle": self.frames_since_idle,
+            "timer_frames": self.timer_frames,
+            "animations_started": self.animations_started,
+            "last_anim_ms": self.last_anim_ms,
+            "last_anim_frames": self.last_anim_frames,
+            "pid": self.pid,
+            "renderer": self.renderer,
+            "owner": self.owner,
+            "tab": self.tab,
+            "banner": self.banner,
+            "high_contrast": self.high_contrast,
+            "reduced_motion": self.reduced_motion,
+        })
+        .to_string()
     }
 }
 
@@ -398,15 +355,21 @@ impl D3dDriver {
 
 // ---------------------------------------------------------------- command line
 
-/// Island mode arguments: `[--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]`.
-/// Installed plugins are discovered and run with the user's consent; `--plugin <dir>` is a dev
-/// path that loads a folder WITHOUT consent, so it is refused unless `SHIMA_DEV=1`.
+/// Island mode arguments: `[--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]
+/// [--dev-dry-effects]`. Installed plugins are discovered and run with the user's consent;
+/// `--plugin <dir>` is a dev path that loads a folder WITHOUT consent, so it is refused unless
+/// `SHIMA_DEV=1`, like the control pipe's dev commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IslandArgs {
     pub d3d: Option<String>,
     pub plugins: Vec<PathBuf>,
     /// Dev/test only: ping a silent plugin after this instead of 60 s (hang detection in tests).
     pub ping_idle_ms: Option<i64>,
+    /// Dev/test only: open_url / open_uri / copy are reported, not performed (a test on the
+    /// user's PC must not open apps or overwrite the clipboard).
+    pub dry_effects: bool,
+    /// `SHIMA_DEV=1`: the pipe's dev commands work.
+    pub dev: bool,
 }
 
 impl IslandArgs {
@@ -415,7 +378,7 @@ impl IslandArgs {
 
     /// `dev`: [`Self::DEV_ENV`] is `1`.
     pub fn parse(args: &[String], dev: bool) -> Result<Self, String> {
-        let mut out = IslandArgs::default();
+        let mut out = IslandArgs { dev, ..IslandArgs::default() };
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
@@ -424,6 +387,8 @@ impl IslandArgs {
                 "--plugin" if !dev => return Err(format!("--plugin loads a folder WITHOUT consent: development only, set {}=1", Self::DEV_ENV)),
                 "--plugin" => out.plugins.push(value()?.into()),
                 "--dev-ping-idle-ms" => out.ping_idle_ms = Some(value()?.parse().ok().filter(|&v: &i64| v > 0).ok_or("--dev-ping-idle-ms takes a positive number")?),
+                "--dev-dry-effects" if !dev => return Err(format!("--dev-dry-effects is for test runs: set {}=1", Self::DEV_ENV)),
+                "--dev-dry-effects" => out.dry_effects = true,
                 other => {
                     return Err(format!(
                         "unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --plugin-check <dir> or --settings"
@@ -449,15 +414,17 @@ mod tests {
     }
 
     #[test]
-    fn island_args_take_repeated_plugins_and_reject_unknown_flags() {
-        let a = |v: &[&str]| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true);
-        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000"]).unwrap();
-        assert_eq!(got, IslandArgs { d3d: Some("hw".into()), plugins: vec!["a".into(), "b".into()], ping_idle_ms: Some(1000) });
-        assert!(a(&["--plugin"]).is_err());
-        assert!(a(&["--dev-ping-idle-ms", "0"]).is_err());
-        assert!(a(&["--bogus"]).is_err());
-        let err = IslandArgs::parse(&["--plugin".into(), "a".into()], false).unwrap_err();
-        assert!(err.contains("SHIMA_DEV=1"), "a dev plugin skips consent: refused outside dev runs");
+    fn island_args_take_repeated_plugins_and_dev_flags_only_in_dev_runs() {
+        let a = |v: &[&str], dev| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), dev);
+        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000", "--dev-dry-effects"], true).unwrap();
+        let want = IslandArgs { d3d: Some("hw".into()), plugins: vec!["a".into(), "b".into()], ping_idle_ms: Some(1000), dry_effects: true, dev: true };
+        assert_eq!(got, want);
+        assert!(a(&["--plugin"], true).is_err());
+        assert!(a(&["--dev-ping-idle-ms", "0"], true).is_err());
+        assert!(a(&["--bogus"], true).is_err());
+        for dev_only in [&["--plugin", "a"][..], &["--dev-dry-effects"]] {
+            assert!(a(dev_only, false).unwrap_err().contains("SHIMA_DEV=1"), "{dev_only:?} skips consent or effects: refused outside dev runs");
+        }
     }
 
     #[test]
@@ -494,50 +461,31 @@ mod tests {
     }
 
     #[test]
-    fn settled_island_does_not_animate() {
-        let mut i = Island::new();
-        assert!(!i.animating());
-        assert!(!i.set_mode(Mode::Collapsed));
-        assert!(i.set_mode(Mode::Expanded));
+    fn morph_reaches_its_target_and_closeness_goes_zero_to_one() {
+        let mut m = Morph::new(PILL);
+        let from = m.shape();
+        let tall = Shape { w: PAGE_W, h: PAGE_MAX_H, r: 26.0 };
+        m.set_target(tall);
+        assert!(!m.settled() && m.closeness(from) < 0.01);
         for _ in 0..120 {
-            i.morph.step(1.0 / 60.0);
+            m.step(1.0 / 60.0);
         }
-        assert!(!i.animating());
-        assert_eq!(i.morph.shape(), Mode::Expanded.shape());
+        assert!(m.settled());
+        assert_eq!((m.shape(), m.closeness(from)), (tall, 1.0));
     }
 
     #[test]
-    fn hover_expands_and_leave_collapses_only_hover_expansion() {
-        let mut i = Island::new();
-        assert!(i.mouse_enter());
-        assert_eq!(i.mode, Mode::Expanded);
-        i.morph.step(0.05);
-        assert!(i.mouse_leave());
-        assert_eq!(i.mode, Mode::Collapsed);
-        // pipe expand is sticky
-        i.apply(&Command::Expand);
-        i.mouse_enter();
-        assert!(!i.mouse_leave());
-        assert_eq!(i.mode, Mode::Expanded);
-        // alert is not replaced by hover
-        i.apply(&Command::Alert);
-        i.mouse_enter();
-        assert_eq!(i.mode, Mode::Alert);
-    }
-
-    #[test]
-    fn canvas_holds_overshoot() {
+    fn canvas_holds_the_tallest_surface_with_overshoot() {
         let (w, h) = canvas_dips();
-        let e = Mode::Expanded.shape();
-        assert!(w >= e.w * 1.1);
-        assert!(h >= TOP_MARGIN + e.h * 1.1);
+        assert!(w >= PAGE_W * 1.1);
+        assert!(h >= TOP_MARGIN + PAGE_MAX_H * 1.1);
         assert_eq!(canvas_px(96), (w as i32, h as i32));
         assert_eq!(canvas_px(144).0, (w * 1.5).ceil() as i32);
     }
 
     #[test]
     fn shape_hit_test_excludes_corners() {
-        let s = Mode::Collapsed.shape();
+        let s = PILL;
         let (l, t, r, b) = shape_rect_dips(s);
         assert!(shape_contains(s, (l + r) / 2.0, (t + b) / 2.0));
         assert!(!shape_contains(s, l + 0.5, t + 0.5), "rounded corner is outside");
@@ -553,33 +501,41 @@ mod tests {
 
     #[test]
     fn commands_are_an_allowlist() {
-        for c in ["state", "expand", "collapse", "alert", "quit", "ping", "plugins", "view hello", "reload hello", "settings-changed hello", "island-settings"] {
+        for c in ["state", "expand", "collapse", "quit", "ping", "plugins", "boxes", "view hello", "reload hello", "settings-changed hello", "island-settings"] {
             assert_eq!(Command::parse(c).map(|c| c.name()), c.split(' ').next(), "{c}");
         }
         assert_eq!(Command::parse(" EXPAND\r\n"), Some(Command::Expand));
-        assert_eq!(Command::parse("view ../x"), None);
-        assert_eq!(Command::parse("rm -rf"), None);
+        assert_eq!(Command::parse("invoke tab:hello"), Some(Command::Invoke("tab:hello".into())));
+        assert_eq!(Command::parse("raise crit disk"), Some(Command::Raise(Severity::Crit, "disk".into(), None)));
+        assert_eq!(Command::parse("raise warn disk hello"), Some(Command::Raise(Severity::Warn, "disk".into(), Some("hello".into()))));
+        assert!(Command::parse("invoke tab:hello").unwrap().dev_only());
+        assert_eq!(Command::parse("tap 120 18.5"), Some(Command::Tap(120.0, 18.5)));
+        assert_eq!(Command::parse("job-check 4242"), Some(Command::JobCheck(4242)));
+        for bad in [
+            "view ../x",
+            "rm -rf",
+            "alert",
+            "raise fatal x",
+            "raise warn a/b",
+            "raise warn a @shima",
+            "raise warn a b c",
+            "hover maybe",
+            "invoke",
+            "tap 1",
+            "tap NaN 2",
+            "job-check -1",
+        ] {
+            assert_eq!(Command::parse(bad), None, "{bad}");
+        }
         assert_eq!(ack_json(&Command::Expand), "{\"ok\":true,\"cmd\":\"expand\"}");
         assert_eq!(error_json("bad \"x\""), "{\"ok\":false,\"error\":\"bad x\"}");
     }
 
     #[test]
     fn snapshot_json_has_contract_fields() {
-        let s = Snapshot { mode: "collapsed", dpi: 144, frames_rendered_total: 3, ..Default::default() };
-        let j = s.to_json();
-        for k in ["\"mode\":\"collapsed\"", "\"window_rect\":{", "\"dpi\":144", "\"frames_rendered_total\":3", "\"frames_since_idle\":0"] {
-            assert!(j.contains(k), "{k} in {j}");
-        }
-    }
-
-    #[test]
-    fn closeness_goes_zero_to_one() {
-        let mut i = Island::new();
-        i.set_mode(Mode::Expanded);
-        assert!(i.morph.closeness(i.from) < 0.01);
-        for _ in 0..120 {
-            i.morph.step(1.0 / 60.0);
-        }
-        assert_eq!(i.morph.closeness(i.from), 1.0);
+        let s = Snapshot { mode: "pill", dpi: 144, frames_rendered_total: 3, owner: Some("hello".into()), ..Default::default() };
+        let j: serde_json::Value = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!((&j["mode"], &j["dpi"], &j["frames_since_idle"], &j["owner"]), (&"pill".into(), &144.into(), &0.into(), &"hello".into()));
+        assert!(j["window_rect"]["left"].is_i64());
     }
 }

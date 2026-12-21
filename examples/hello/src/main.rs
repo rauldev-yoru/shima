@@ -1,7 +1,8 @@
-//! Example plugin on the `shima-plugin` SDK: a pill + page with a counter that changes every 2 s,
-//! and one alert raised at start and cleared three ticks later. The pill starts with the
-//! `greeting` setting (applied live: `settingsHotReload`) and the page says whether the `token`
-//! secret is set, never its value.
+//! Example plugin on the `shima-plugin` SDK: a pill with the `greeting` setting (applied live:
+//! `settingsHotReload`) and a page with a counter that moves every 2 s while the page is on screen
+//! (`hostVisibility`: hidden, it doesn't tick at all), whether the `token` secret is set (never its
+//! value) and three buttons: a `command` that resets the counter, an `open_uri` of its declared
+//! `shima-demo` scheme and a `copy`. One alert is raised at start and cleared at the 3rd tick.
 //!
 //! `hello [--crash-after <s>] [--hang-after <s>]` exercises the host's supervision: exit with
 //! code 3, or stop answering (the host's pings then time out), at the first tick (or at start,
@@ -12,6 +13,8 @@ use shima_plugin::{Host, InitializeParams, Plugin, Value};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(2);
+/// The opaque id of the "Reiniciar" button's `command`.
+const RESET: &str = "hello.reset";
 
 struct Hello {
     count: u64,
@@ -33,8 +36,23 @@ impl Hello {
         let item = |k: &str, v: String| KvItem { k: k.into(), v, tone: Tone::Neutral, accessory: None };
         let token = if self.has_token { "sí" } else { "no" };
         let kv = Kv { items: vec![item("Contador", self.count.to_string()), item("Saludo", self.greeting.clone()), item("Secreto configurado", token.into())] };
-        let pill = Pill { relevance: 10, leading: None, center: Some(text(format!("{} · {}", self.greeting, self.count))), trailing: None, minimal: None, action: None };
-        let page = Page { id: "main".into(), title: "Hello".into(), icon: None, attention: false, body: vec![Node { id: Some("count".into()), kind: Kind::Kv(kv) }] };
+        let pill = Pill { relevance: 10, leading: None, center: Some(text(self.greeting.clone())), trailing: None, minimal: None, action: None };
+        let button = |id: &str, label: &str, action| {
+            let b = Button { text: Some(label.into()), icon: None, action, style: ButtonStyle::Neutral, label: None };
+            Node { id: Some(id.into()), kind: Kind::Button(b) }
+        };
+        let buttons = Stack {
+            dir: Dir::H,
+            gap: Gap::S,
+            align: Align::Start,
+            children: vec![
+                button("reset", "Reiniciar", Action::Command { id: RESET.into() }),
+                button("demo", "Abrir demo", Action::OpenUri { uri: "shima-demo://hello".into() }),
+                button("copy", "Copiar", Action::Copy { text_to_copy: self.greeting.clone(), sensitive: false }),
+            ],
+        };
+        let body = vec![Node { id: Some("count".into()), kind: Kind::Kv(kv) }, Node { id: Some("buttons".into()), kind: Kind::Stack(buttons) }];
+        let page = Page { id: "main".into(), title: "Hello".into(), icon: None, attention: false, body };
         // `shima` and `rev` are filled by the SDK; `plugin` comes from the transport.
         host.update(View { shima: String::new(), plugin: String::new(), rev: 0, locale: None, stale_after_s: None, pill: Some(pill), pages: vec![page] });
     }
@@ -91,7 +109,8 @@ impl Plugin for Hello {
             Err(e) => host.log("warn", &format!("alert/raise failed: {}", e.message)),
         }
         self.publish(host);
-        Some(TICK)
+        // Hidden until the host says otherwise: nothing to count for.
+        None
     }
 
     fn tick(&mut self, host: &mut Host) -> Option<Duration> {
@@ -107,6 +126,23 @@ impl Plugin for Hello {
 
     fn hot_reload(&self) -> bool {
         true
+    }
+
+    fn action(&mut self, host: &mut Host, id: &str) -> bool {
+        if id != RESET {
+            return false;
+        }
+        self.count = 0;
+        self.publish(host);
+        true
+    }
+
+    fn wants_visibility(&self) -> bool {
+        true
+    }
+
+    fn visibility(&mut self, _host: &mut Host, visible: bool) -> Option<Duration> {
+        visible.then_some(TICK)
     }
 
     fn settings_changed(&mut self, host: &mut Host, settings: &Value) {

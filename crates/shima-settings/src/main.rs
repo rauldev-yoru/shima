@@ -22,6 +22,7 @@ fn main() {
         std::process::exit(code);
     };
     let (store, open) = (a.store(), open.clone());
+    let Some(requests) = shima_settings::launch::single_instance(&store.settings_pipe(), open.as_deref()) else { return };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(strings::WINDOW_TITLE)
@@ -32,7 +33,14 @@ fn main() {
             .with_active(!shima_settings::launch::no_activate()),
         ..Default::default()
     };
-    let r = eframe::run_native("shima-settings", options, Box::new(move |_cc| Ok(Box::new(SettingsApp::new(store, Box::new(System), open.as_deref())))));
+    let r = eframe::run_native(
+        "shima-settings",
+        options,
+        Box::new(move |cc| {
+            let _ = requests.wake.set(cc.egui_ctx.clone());
+            Ok(Box::new(SettingsApp::new(store, Box::new(System), open.as_deref()).with_requests(requests.rx)))
+        }),
+    );
     if let Err(e) = r {
         eprintln!("shima-settings: {e}");
         std::process::exit(1);

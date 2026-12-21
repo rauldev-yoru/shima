@@ -145,8 +145,13 @@ impl Manifest {
             "limits": [l.memory_mb, l.cpu_percent, l.processes],
             "secrets": sorted(&self.settings.secret_keys().map(String::from).collect::<Vec<_>>()),
         });
-        Sha256::digest(canonical.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+        sha256_hex(canonical.to_string().as_bytes())
     }
+}
+
+/// Lowercase hex SHA-256 (consent hashes, names derived from a path).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,7 +454,7 @@ mod tests {
     #[test]
     fn the_consent_hash_of_hello_is_pinned() {
         let hello = parse(include_bytes!("../../../examples/hello/shima-plugin.json"), "0.1.0").unwrap();
-        assert_eq!(hello.consent_hash(), "63835ec5283f3d0f46d2474762007870d8ce4fc4c74dfbe0189f718351888bda");
+        assert_eq!(hello.consent_hash(), "334fb59cf654d139a76dbb6c9a735dacae13218be289b3f6fe2656d0317af0c7");
     }
 
     #[test]

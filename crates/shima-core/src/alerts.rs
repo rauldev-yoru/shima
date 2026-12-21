@@ -97,6 +97,10 @@ enum State {
     },
     /// Live but off the banner (info, ttl elapsed, or raised during its cooldown).
     Listed,
+    /// The user put it off: back in line for the banner at `until`.
+    Snoozed {
+        until: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,7 +164,7 @@ impl AlertQueue {
         if d < 0 {
             for l in &mut self.live {
                 l.since_ms += d;
-                if let State::Showing { until: Some(u) } = &mut l.state {
+                if let State::Showing { until: Some(u) } | State::Snoozed { until: u } = &mut l.state {
                     *u += d;
                 }
             }
@@ -224,6 +228,20 @@ impl AlertQueue {
         n != self.live.len()
     }
 
+    /// Every alert of `plugin` (it stopped: what it raised is stale).
+    pub fn clear_plugin(&mut self, plugin: &str) -> bool {
+        let n = self.live.len();
+        self.live.retain(|l| l.plugin != plugin);
+        n != self.live.len()
+    }
+
+    /// The user put the banner off: the alert leaves it and waits for it again at `until_ms`.
+    pub fn snooze(&mut self, plugin: &str, key: &str, until_ms: i64) {
+        if let Some(l) = self.live.iter_mut().find(|l| l.plugin == plugin && l.spec.key == key) {
+            l.state = State::Snoozed { until: until_ms };
+        }
+    }
+
     /// The user dismissed it: gone, and the key stays quiet for `cooldown_s`.
     pub fn dismiss(&mut self, plugin: &str, key: &str, now_ms: i64) {
         self.observe(now_ms);
@@ -239,6 +257,18 @@ impl AlertQueue {
     /// the plugin's settings, makes [`Self::raise`] drop new ones.
     pub fn mute(&mut self, plugin: &str, rule: &MuteRule, now_ms: i64) {
         self.live.retain(|l| !(l.plugin == plugin && rule.matches(&l.spec.key, now_ms)));
+    }
+
+    /// The pointer rests on the banner showing `plugin`/`key` (`on`) or left it: its time stops
+    /// while the user reads or reaches for a control, and once released it stays at least half
+    /// the minimum, so it never leaves under a pointer on its way to a button.
+    pub fn hold(&mut self, plugin: &str, key: &str, on: bool, now_ms: i64) {
+        if let Some(l) = self.live.iter_mut().find(|l| l.plugin == plugin && l.spec.key == key)
+            && !l.sticky()
+            && let State::Showing { until } = &mut l.state
+        {
+            *until = if on { None } else { Some(now_ms + MIN_BANNER_MS / 2) };
+        }
     }
 
     /// With `crit_bypasses_quiet = false`, crit also waits out Windows' Focus / quiet time
@@ -261,10 +291,10 @@ impl AlertQueue {
     pub fn banner(&mut self, now_ms: i64, local_min: u16, presence: Presence) -> Option<(&Live, usize)> {
         self.observe(now_ms);
         for l in &mut self.live {
-            if let State::Showing { until: Some(u) } = l.state
-                && now_ms >= u
-            {
-                l.state = State::Listed;
+            match l.state {
+                State::Showing { until: Some(u) } if now_ms >= u => l.state = State::Listed,
+                State::Snoozed { until } if now_ms >= until => l.state = State::Pending,
+                _ => {}
             }
         }
         let mut order: Vec<usize> = (0..self.live.len()).filter(|&i| self.eligible(&self.live[i], local_min, presence)).collect();
@@ -293,6 +323,7 @@ impl AlertQueue {
             .iter()
             .filter_map(|l| match l.state {
                 State::Showing { until } => until,
+                State::Snoozed { until } => Some(until),
                 _ => None,
             })
             .min();
@@ -305,9 +336,14 @@ impl AlertQueue {
         showing.into_iter().chain(quiet_end).min()
     }
 
-    /// Live alerts (badge count in the pill).
+    /// Live alerts.
     pub fn live(&self) -> &[Live] {
         &self.live
+    }
+
+    /// Live alerts off the banner for good (info, or past their time on it): the pill's badge.
+    pub fn listed(&self) -> usize {
+        self.live.iter().filter(|l| l.state == State::Listed).count()
     }
 }
 
@@ -325,6 +361,18 @@ mod tests {
 
     fn banner_key(q: &mut AlertQueue, now: i64, presence: Presence) -> Option<(String, usize)> {
         q.banner(now, NOON, presence).map(|(l, n)| (l.spec.key.clone(), n))
+    }
+
+    #[test]
+    fn a_held_banner_waits_for_the_pointer_and_then_stays_half_the_minimum() {
+        let mut q = AlertQueue::default();
+        q.raise("p", 0, spec("w", "warn"), &[], 0);
+        assert!(banner_key(&mut q, 0, Presence::Free).is_some());
+        q.hold("p", "w", true, 1_000);
+        assert_eq!(q.next_deadline(60_000, NOON), None);
+        assert!(banner_key(&mut q, 60_000, Presence::Free).is_some(), "no time runs out while hovered");
+        q.hold("p", "w", false, 60_000);
+        assert_eq!(q.next_deadline(60_000, NOON), Some(60_000 + MIN_BANNER_MS / 2));
     }
 
     #[test]
@@ -428,6 +476,17 @@ mod tests {
         assert_eq!(banner_key(&mut q, 2_000, Presence::Free), None);
         q.clear("p", "svc");
         assert_eq!(q.raise("p", 0, spec("svc", "warn"), &[], 601_000), Raise::Queued);
+    }
+
+    #[test]
+    fn a_snoozed_alert_leaves_the_banner_until_its_time() {
+        let mut q = AlertQueue::default();
+        q.raise("p", 0, spec("oom", "crit"), &[], 0);
+        assert!(banner_key(&mut q, 0, Presence::Free).is_some());
+        q.snooze("p", "oom", 900_000);
+        assert_eq!(banner_key(&mut q, 1_000, Presence::Free), None);
+        assert_eq!(q.next_deadline(1_000, NOON), Some(900_000));
+        assert_eq!(banner_key(&mut q, 900_000, Presence::Free), Some(("oom".into(), 0)));
     }
 
     #[test]

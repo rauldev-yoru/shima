@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Selftest fixtures (JSON, compiled in) for the island's `--selftest` matrix.
 fixtures = []
+# `layout::fake::FakeMeasure` for the island crate's layout tests.
+test-util = []
 
 [dependencies]
 serde.workspace = true

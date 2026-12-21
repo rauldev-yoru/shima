@@ -53,7 +53,7 @@
        "children": [
         {
          "type": "row",
-         "id": "agent:default:1",
+         "id": "agent-default-1",
          "icon": {
           "glyph": "StatusCircleExclamation",
           "tone": "warn"
@@ -75,7 +75,7 @@
         },
         {
          "type": "row",
-         "id": "editor:1",
+         "id": "editor-1",
          "icon": {
           "glyph": "Code",
           "tone": "warn"
@@ -103,7 +103,7 @@
        "children": [
         {
          "type": "row",
-         "id": "agent:reviewer:2",
+         "id": "agent-reviewer-2",
          "icon": {
           "glyph": "Processing",
           "tone": "accent"

@@ -7,8 +7,9 @@
 //! loop, hang kill, ordered shutdown, reload when consent or settings change).
 //!
 //! Single-threaded by design: the UI thread owns the [`Host`]; per plugin two reader threads
-//! (stdout, stderr), on Windows one shared IOCP thread and one exit wait per process only push
-//! [`Event`]s into the [`Inbox`], so an idle host costs no CPU. Readers enforce a per-plugin
+//! (stdout, stderr), on Windows one shared IOCP thread and one exit wait per process, and one
+//! spawner thread (the antivirus may hold a new exe inside `CreateProcessW` for seconds) only
+//! push [`Event`]s into the [`Inbox`], so an idle host costs no CPU. Readers enforce a per-plugin
 //! input [`Budget`] and the UI thread drains the inbox in bounded batches, so a plugin can't
 //! starve input, paint or timers. Plugin identity always comes from the slot (the transport),
 //! never from anything the plugin sends.
@@ -19,28 +20,30 @@ pub mod spawn_std;
 #[cfg(windows)]
 pub mod spawn_win;
 
+use crate::strings;
 use log::SharedLog;
 use serde_json::{Value, json};
-use shima_core::alerts::{AlertQueue, Raise};
+use shima_core::alerts::{AlertQueue, MuteFor, MuteRule, Raise};
 use shima_core::consent::Consent;
-use shima_core::diff::ViewSlot;
+use shima_core::diff::{Dirty, ViewSlot};
 pub use shima_core::manifest::command_line;
 use shima_core::manifest::{Activation, Limits, MAX_COMMAND_LINE, Manifest, command_line_units};
+use shima_core::pill::{Owner, PillBoard};
 use shima_core::protocol::{self as p, Code, Frame, Incoming, InitializeParams, RpcError};
 use shima_core::rate::{SECRET_WRITES_PER_MINUTE, TokenBucket, UpdateLimiter, secret_write_bucket};
 use shima_core::session::{Event as SessionEvent, Session, Timeouts};
 use shima_core::settings::{MAX_SECRET_BYTES, PluginSettings};
 use shima_core::supervise::{Next, Policy, Supervisor};
 use shima_core::validate::{self, Invalid, MAX_VIEW_BYTES};
-use shima_core::view::{AlertSpec, View};
+use shima_core::view::{Action, AlertSpec, IconRef, Severity, Tone, View};
 pub use shima_store::load_manifest;
 use shima_store::program::resolve_program;
 use shima_store::{Store, Zeroizing};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// After stdin is closed (shutdown answered or timed out), how long the process gets to exit
@@ -59,6 +62,35 @@ const UPDATE_ENVELOPE_BYTES: usize = 256;
 /// Plugin events handled per drain of the [`Inbox`]; the rest wait for the next turn of the UI
 /// thread's loop.
 pub const DRAIN_BATCH: usize = 64;
+/// A plugin's monochrome icon in its folder, drawn tinted in its tab.
+pub const ICON_FILE: &str = "icon.svg";
+pub const MAX_ICON_BYTES: u64 = 8 * 1024;
+
+/// Source of the host's own alerts (a plugin failed or needs settings). Not a valid plugin id, so
+/// no plugin can raise or clear them.
+pub const HOST_SOURCE: &str = "@shima";
+
+/// A plugin's state as its tab shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Starting,
+    Running,
+    Restarting,
+    Stopped,
+    Failed,
+    NeedsSettings,
+}
+
+/// One approved plugin as the island draws it: one tab each.
+#[derive(Clone, Debug)]
+pub struct Face<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub health: Health,
+    pub view: Option<&'a View>,
+    pub received_ms: i64,
+    pub svg: Option<Arc<[u8]>>,
+}
 
 /// Monotonic ms for protocol timers and supervision, wall ms (Unix) for the alert queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,13 +104,6 @@ pub struct Clock(Instant);
 impl Default for Clock {
     fn default() -> Self {
         Clock(Instant::now())
-    }
-}
-
-impl Now {
-    fn after(self, d: Duration) -> Now {
-        let ms = d.as_millis() as i64;
-        Now { mono: self.mono + ms, wall: self.wall + ms }
     }
 }
 
@@ -107,6 +132,8 @@ pub enum Input {
     MemoryLimit,
     /// stdout stayed over the [`Budget`] for its `flood_after_ms`; the reader stopped.
     Flooding,
+    /// The spawner thread finished this start; the child (or the error) waits in its queue.
+    Spawned,
 }
 
 #[derive(Debug)]
@@ -233,9 +260,56 @@ pub struct SpawnSpec<'a> {
     pub budget: Budget,
 }
 
-pub trait Backend {
-    type Child: Child;
-    fn spawn(&mut self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<Self::Child>;
+/// Starts plugin processes; runs on the spawner thread.
+pub trait Backend: Send + 'static {
+    type Child: Child + Send + 'static;
+    fn spawn(&self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<Self::Child>;
+}
+
+/// One start for the spawner thread.
+struct Job {
+    key: Key,
+    program: PathBuf,
+    args: Vec<String>,
+    dir: PathBuf,
+    limits: Limits,
+    budget: Budget,
+    log: SharedLog,
+}
+
+type Spawned<C> = Arc<Mutex<Vec<(Key, std::io::Result<C>)>>>;
+
+/// Starts run on their own thread so a held `CreateProcessW` never freezes the island; each
+/// result waits in `done` and is announced by one [`Input::Spawned`].
+struct Spawner<C> {
+    jobs: mpsc::Sender<Job>,
+    done: Spawned<C>,
+}
+
+impl<C: Send + 'static> Spawner<C> {
+    fn new<B: Backend<Child = C>>(backend: B, sink: Sink) -> Self {
+        let (jobs, rx) = mpsc::channel::<Job>();
+        let done: Spawned<C> = Arc::default();
+        let out = done.clone();
+        // Without the thread every send fails and each start ends as a failed spawn.
+        let _ = std::thread::Builder::new().name("plugin-spawner".into()).spawn(move || {
+            for j in rx {
+                let spec = SpawnSpec { program: &j.program, args: &j.args, dir: &j.dir, limits: j.limits, budget: j.budget };
+                let r = backend.spawn(j.key, &spec, &sink, &j.log);
+                if let Ok(mut d) = out.lock() {
+                    d.push((j.key, r));
+                }
+                sink(Event { key: j.key, input: Input::Spawned });
+            }
+        });
+        Spawner { jobs, done }
+    }
+
+    fn take(&self, key: Key) -> Option<std::io::Result<C>> {
+        let mut d = self.done.lock().ok()?;
+        let i = d.iter().position(|(k, _)| *k == key)?;
+        Some(d.remove(i).1)
+    }
 }
 
 pub trait Child {
@@ -458,22 +532,63 @@ struct Slot<C> {
     demanded: bool,
     last_error: Option<String>,
     log: SharedLog,
+    /// A start is on the spawner thread; its process's events wait in `early` until it lands.
+    spawning: bool,
+    early: Vec<Input>,
+    /// Its page is on screen, and it asked to hear about that (`hostVisibility`).
+    visible: bool,
+    wants_visibility: bool,
+    svg: Option<Arc<[u8]>>,
+    /// `open_uri` schemes confirmed for a dev plugin (installed ones keep them in consent.json).
+    dev_schemes: Vec<String>,
+}
+
+impl<C> Slot<C> {
+    fn health(&self) -> Health {
+        match self.state {
+            State::Starting => Health::Starting,
+            State::Running => Health::Running,
+            State::Restarting => Health::Restarting,
+            State::Failed => Health::Failed,
+            State::NeedsSettings => Health::NeedsSettings,
+            State::Pending | State::Disabled | State::Stopped | State::Stopping => Health::Stopped,
+        }
+    }
+}
+
+/// What changed since the island last looked: views (with what they dirtied) and `epoch`, which
+/// moves with anything else it draws (states, alerts, the pill's owner).
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub views: Vec<(String, Dirty)>,
+    pub epoch: u64,
 }
 
 pub struct Host<B: Backend> {
-    backend: B,
-    sink: Sink,
+    spawner: Spawner<B::Child>,
     opts: Options,
     slots: Vec<Slot<B::Child>>,
-    /// Alerts of every plugin, keyed by the slot's plugin id (F2d draws the banner from it).
+    /// Alerts of every plugin, keyed by the slot's plugin id, plus the host's own.
     pub alerts: AlertQueue,
+    pills: PillBoard,
+    changes: Changes,
 }
 
 impl<B: Backend> Host<B> {
     /// The alert queue starts with the island's quiet hours.
     pub fn new(backend: B, sink: Sink, opts: Options) -> Self {
         let alerts = AlertQueue::new(opts.store.island_settings().queue_config());
-        Host { backend, sink, opts, slots: Vec::new(), alerts }
+        let spawner = Spawner::new(backend, sink);
+        Host { spawner, opts, slots: Vec::new(), alerts, pills: PillBoard::default(), changes: Changes::default() }
+    }
+
+    /// Something the island draws changed (besides a view).
+    fn touch(&mut self) {
+        self.changes.epoch += 1;
+    }
+
+    pub fn take_changes(&mut self) -> Changes {
+        Changes { views: std::mem::take(&mut self.changes.views), epoch: self.changes.epoch }
     }
 
     /// Dev path (`--plugin <dir>`): load the plugin in `dir` WITHOUT consent; `startup` plugins
@@ -506,6 +621,7 @@ impl<B: Backend> Host<B> {
         let log = log::RotatingLog::open(&self.opts.store.logs_dir(), &manifest.id);
         let startup = manifest.activation == Activation::Startup;
         let settings = self.opts.store.plugin_settings(&manifest.id);
+        let svg = load_icon(dir);
         self.slots.push(Slot {
             dir: dir.to_path_buf(),
             manifest,
@@ -526,8 +642,15 @@ impl<B: Backend> Host<B> {
             demanded: startup,
             last_error: None,
             log,
+            spawning: false,
+            early: Vec::new(),
+            visible: false,
+            wants_visibility: false,
+            svg,
+            dev_schemes: Vec::new(),
         });
         self.settle(self.slots.len() - 1, now);
+        self.touch();
         Ok(())
     }
 
@@ -562,38 +685,60 @@ impl<B: Backend> Host<B> {
         s.hot_reload = false;
         // Settings first: a plugin missing what it needs waits for them (the user fills them in
         // shima-settings, which sends `settings-changed`).
-        let settings = match settings_for(s, &store, now) {
-            Ok(v) => v,
-            Err(why) => {
-                log::write(&s.log, "host", &format!("waiting for settings: {why}"));
-                (s.state, s.last_error) = (State::NeedsSettings, Some(why));
-                return;
-            }
-        };
+        if let Err(why) = settings_for(s, &store, now) {
+            log::write(&s.log, "host", &format!("waiting for settings: {why}"));
+            (s.state, s.last_error) = (State::NeedsSettings, Some(why));
+            let l = strings::lang();
+            let (title, body) = (strings::needs_settings(l, &s.manifest.name), strings::open_settings(l));
+            return self.host_alert(i, "settings", "Settings", (title, body), now);
+        }
         let program = match resolve_program(&s.manifest, &s.dir) {
             Ok(p) => p,
-            Err(e) => return self.fail(i, e.to_string()),
+            Err(e) => return self.fail(i, e.to_string(), now),
         };
         let units = command_line_units(&program.to_string_lossy(), &s.manifest.entry.args);
         if units > MAX_COMMAND_LINE {
-            return self.fail(i, format!("command line of {units} UTF-16 units with {} (Windows allows {MAX_COMMAND_LINE})", program.display()));
+            return self.fail(i, format!("command line of {units} UTF-16 units with {} (Windows allows {MAX_COMMAND_LINE})", program.display()), now);
         }
-        let spec = SpawnSpec { program: &program, args: &s.manifest.entry.args, dir: &s.dir, limits: s.manifest.limits, budget: self.opts.budget };
         // Known secrets never reach the log: set before the stderr reader starts (in spawn).
         for v in store.secrets(&s.manifest.id).values(s.manifest.settings.secret_keys()) {
             log::add_secret(&s.log, &v);
         }
-        let spawning = Instant::now();
-        match self.backend.spawn(Key { slot: i, run: s.run }, &spec, &self.sink, &s.log) {
+        let key = Key { slot: i, run: s.run };
+        let job = Job { key, program, args: s.manifest.entry.args.clone(), dir: s.dir.clone(), limits: s.manifest.limits, budget: self.opts.budget, log: s.log.clone() };
+        log::write(&s.log, "host", &format!("spawning {}", job.program.display()));
+        (s.spawning, s.state) = (true, State::Starting);
+        s.early.clear();
+        self.touch();
+        if self.spawner.jobs.send(job).is_err() {
+            self.slots[i].spawning = false;
+            self.crashed(i, "spawn failed: no spawner thread".into(), now, 0);
+        }
+    }
+
+    /// The spawner thread's result for `key`. The plugin's clocks, `initialize`'s timeout
+    /// included, start only now: the antivirus may have held the exe for seconds (measured ~13 s).
+    fn on_spawned(&mut self, key: Key, now: Now) {
+        let Some(result) = self.spawner.take(key) else { return };
+        let i = key.slot;
+        let s = &mut self.slots[i];
+        if key.run != s.run || !s.spawning {
+            // Stopped or restarted while it was being created: that process is not wanted.
+            if let Ok(mut c) = result {
+                c.kill(0);
+            }
+            return;
+        }
+        s.spawning = false;
+        match result {
             Ok(child) => {
-                log::write(&s.log, "host", &format!("started pid {} ({})", child.pid(), program.display()));
+                log::write(&s.log, "host", &format!("started pid {}", child.pid()));
                 s.child = Some(child);
             }
             Err(e) => return self.crashed(i, format!("spawn failed: {e}"), now, 0),
         }
-        // The antivirus may hold a new exe inside CreateProcessW for seconds (measured ~13 s):
-        // the plugin's clocks, `initialize`'s timeout included, start once its process exists.
-        let now = now.after(spawning.elapsed());
+        let store = self.opts.store.clone();
+        let settings = settings_for(s, &store, now).unwrap_or_default();
         let mut caps = serde_json::Map::new();
         for c in ["alerts", "secrets"].into_iter().filter(|c| s.manifest.allows(c)) {
             caps.insert(c.into(), json!({}));
@@ -612,19 +757,67 @@ impl<B: Backend> Host<B> {
         // A restarted plugin counts `rev` from 1 again.
         s.view.reset();
         s.limiter = UpdateLimiter::new(now.mono);
-        s.state = State::Starting;
         s.sup.started(now.mono);
+        let early = std::mem::take(&mut s.early);
         self.apply(i, events, now);
+        for input in early {
+            self.on_event(Event { key, input }, now);
+        }
+    }
+
+    /// Everything the plugin put on screen goes once it is down for good (Failed, Stopped,
+    /// revoked): its alerts (stale now), its claim on the pill. A restart keeps them (D22): a crit
+    /// must not vanish with one crash and pop up again when the plugin is back.
+    fn lost(&mut self, i: usize, now: Now) {
+        let id = self.slots[i].manifest.id.clone();
+        self.alerts.clear_plugin(&id);
+        self.pills.set(&id, None, now.wall);
+        self.touch();
+    }
+
+    /// The host's own warn alert about plugin `i` (one per kind and plugin: raised again it only
+    /// updates in place); it goes when the plugin runs again.
+    fn host_alert(&mut self, i: usize, kind: &str, glyph: &str, (title, body): (String, String), now: Now) {
+        let key = format!("{kind}.{}", self.slots[i].manifest.id);
+        let spec = AlertSpec {
+            shima: None,
+            key,
+            severity: Severity::Warn,
+            since: None,
+            ttl_s: None,
+            sticky: None,
+            cooldown_s: None,
+            icon: Some(IconRef { glyph: glyph.into(), tone: Tone::Warn }),
+            title,
+            body: Some(body),
+            label: None,
+            actions: Vec::new(),
+        };
+        self.alerts.raise(HOST_SOURCE, 0, spec, &[], now.wall);
+        self.touch();
+    }
+
+    fn clear_host_alerts(&mut self, i: usize) {
+        let id = &self.slots[i].manifest.id;
+        for kind in ["failed", "settings"] {
+            self.alerts.clear(HOST_SOURCE, &format!("{kind}.{id}"));
+        }
+        self.touch();
     }
 
     /// Never retried (missing program, incompatible protocol, crash loop).
-    fn fail(&mut self, i: usize, why: String) {
+    fn fail(&mut self, i: usize, why: String, now: Now) {
         let s = &mut self.slots[i];
         if let Some(mut c) = s.child.take() {
             c.kill(0);
         }
         log::write(&s.log, "host", &format!("failed: {why}"));
         (s.session, s.restart_at, s.kill_at, s.state, s.last_error) = (None, None, None, State::Failed, Some(why));
+        let l = strings::lang();
+        let text = (strings::plugin_failed(l, &s.manifest.name), strings::see_plugin(l));
+        self.lost(i, now);
+        // warn (it doesn't interrupt the user's work), with the glyph that reads as a failure.
+        self.host_alert(i, "failed", "Error", text, now);
     }
 
     /// The plugin went down (or is taken down); restart after the backoff unless it crash-loops.
@@ -645,10 +838,11 @@ impl<B: Backend> Host<B> {
             Next::RestartAt(t) => {
                 log::write(&s.log, "host", &format!("{why}; restart in {} ms", t - now.mono));
                 (s.state, s.restart_at, s.last_error) = (State::Restarting, Some(t), Some(why));
+                self.touch();
             }
             Next::Failed => {
                 let why = format!("{why}; {} crashes within {} s", s.sup.policy.max_crashes, s.sup.policy.window_ms / 1000);
-                self.fail(i, why);
+                self.fail(i, why, now);
             }
         }
     }
@@ -671,6 +865,15 @@ impl<B: Backend> Host<B> {
         }
     }
 
+    /// A notification to plugin `i` once its session is ready; `false` when the write found it
+    /// hung (it was taken down).
+    fn notify(&mut self, i: usize, method: &str, params: Value, now: Now) -> bool {
+        match self.slots[i].session.as_ref().and_then(|ses| ses.notify(method, params)) {
+            Some(SessionEvent::Send(line)) => self.send(i, &line, now),
+            _ => true,
+        }
+    }
+
     fn apply(&mut self, i: usize, events: Vec<SessionEvent>, now: Now) {
         for ev in events {
             let s = &mut self.slots[i];
@@ -682,10 +885,16 @@ impl<B: Backend> Host<B> {
                 }
                 SessionEvent::Ready(r) => {
                     log::write(&s.log, "host", &format!("ready: {} {}", r.plugin_info.name, r.plugin_info.version));
-                    s.hot_reload = r.capabilities.get("settingsHotReload").and_then(Value::as_bool) == Some(true);
+                    let cap = |c: &str| r.capabilities.get(c).and_then(Value::as_bool) == Some(true);
+                    (s.hot_reload, s.wants_visibility) = (cap("settingsHotReload"), cap("hostVisibility"));
                     // Never back from Stopping: the slot only goes to Running from Starting.
                     if s.state == State::Starting {
                         s.state = State::Running;
+                    }
+                    let shown = s.wants_visibility && s.visible;
+                    self.clear_host_alerts(i);
+                    if shown && !self.notify(i, "host/visibility", json!({"visible": true}), now) {
+                        return;
                     }
                 }
                 SessionEvent::Call { id, method, params, bytes } => {
@@ -703,7 +912,7 @@ impl<B: Backend> Host<B> {
                 }
                 SessionEvent::Warn(w) => log::write(&s.log, "host", &w),
                 SessionEvent::Failed(f) if f.retryable() => return self.crashed(i, format!("{f:?}"), now, 0),
-                SessionEvent::Failed(f) => return self.fail(i, format!("{f:?}")),
+                SessionEvent::Failed(f) => return self.fail(i, format!("{f:?}"), now),
                 SessionEvent::Closed => {
                     if let Some(c) = &mut s.child {
                         c.close_stdin();
@@ -738,12 +947,16 @@ impl<B: Backend> Host<B> {
             }
             "alert/raise" => {
                 let mutes = s.settings.live_mutes(now.wall);
-                answer_alert(&s.manifest, &params, |spec| self.alerts.raise(&id, 0, spec, &mutes, now.wall))
+                let r = answer_alert(&s.manifest, &params, |spec| self.alerts.raise(&id, 0, spec, &mutes, now.wall));
+                self.touch();
+                r
             }
             "alert/clear" if !s.manifest.allows("alerts") => Err(denied("alerts")),
             "alert/clear" => {
                 let key = params.get("key").and_then(Value::as_str).ok_or_else(|| RpcError::new(Code::InvalidParams, "key missing"))?;
-                self.alerts.clear(&id, key);
+                if self.alerts.clear(&id, key) {
+                    self.touch();
+                }
                 Ok(Value::Null)
             }
             "secrets/get" | "secrets/set" => {
@@ -771,15 +984,35 @@ impl<B: Backend> Host<B> {
 
     fn apply_view(&mut self, i: usize, view: View, now: Now) {
         let s = &mut self.slots[i];
-        if let Err(e) = s.view.apply(view, now.wall) {
-            log::write(&s.log, "host", &format!("ui/update dropped: {e:?}"));
+        let relevance = view.pill.as_ref().map(|p| p.relevance);
+        match s.view.apply(view, now.wall) {
+            Ok(dirty) => {
+                let id = s.manifest.id.clone();
+                let before = self.pills.owner().plugin.map(str::to_owned).zip(Some(self.pills.owner().others));
+                self.pills.set(&id, relevance, now.wall);
+                if self.pills.owner().plugin.map(str::to_owned).zip(Some(self.pills.owner().others)) != before {
+                    self.touch();
+                }
+                self.changes.views.push((id, dirty));
+            }
+            Err(e) => log::write(&s.log, "host", &format!("ui/update dropped: {e:?}")),
         }
     }
 
     /// Output of a reader, of the process exit wait or of the Job's IOCP.
     pub fn on_event(&mut self, ev: Event, now: Now) {
         let Some(s) = self.slots.get_mut(ev.key.slot) else { return };
-        if ev.key.run != s.run || s.child.is_none() {
+        if matches!(ev.input, Input::Spawned) {
+            return self.on_spawned(ev.key, now);
+        }
+        if ev.key.run != s.run {
+            return;
+        }
+        // Readers and the exit wait start inside the spawn: their first events can beat it.
+        if s.spawning {
+            return s.early.push(ev.input);
+        }
+        if s.child.is_none() {
             return;
         }
         let events = match (ev.input, &mut s.session) {
@@ -799,6 +1032,7 @@ impl<B: Backend> Host<B> {
                 let why = format!("Flooding (stdout over {} lines/s or {} KiB/s for {} s)", b.lines_per_sec, b.bytes_per_sec / 1024, b.flood_after_ms / 1000);
                 return self.crashed(ev.key.slot, why, now, 0);
             }
+            (Input::Spawned, _) => return,
         };
         self.apply(ev.key.slot, events, now);
     }
@@ -808,7 +1042,9 @@ impl<B: Backend> Host<B> {
         let code = s.child.take().and_then(|mut c| c.kill(wait_ms));
         log::write(&s.log, "host", &format!("stopped (exit code {})", code.map_or("?".into(), |c| c.to_string())));
         (s.session, s.kill_at, s.restart_at, s.state) = (None, None, None, State::Stopped);
-        if let Some((m, trust)) = s.after_stop.take() {
+        let after = s.after_stop.take();
+        self.lost(i, now);
+        if let Some((m, trust)) = after {
             self.replace(i, m, trust, now);
         }
     }
@@ -853,8 +1089,9 @@ impl<B: Backend> Host<B> {
     fn stop(&mut self, i: usize, now: Now) -> bool {
         let s = &mut self.slots[i];
         s.restart_at = None;
-        if s.state == State::Restarting {
-            s.state = State::Stopped;
+        if s.state == State::Restarting || s.spawning {
+            // A start still on the spawner thread: its process is killed when it lands.
+            (s.state, s.spawning) = (State::Stopped, false);
         }
         match s.session.as_mut().map(|ses| ses.shutdown(now.mono)) {
             Some(events) => {
@@ -872,7 +1109,11 @@ impl<B: Backend> Host<B> {
         let s = &mut self.slots[i];
         (s.manifest, s.trust, s.settings, s.last_error) = (m, trust, settings, None);
         s.sup = Supervisor::new(self.opts.policy);
-        if s.state != State::Stopping {
+        s.svg = load_icon(&s.dir);
+        s.dev_schemes.clear();
+        // Failed or waiting for settings no more (it gets a fresh try, or doesn't run at all).
+        self.clear_host_alerts(i);
+        if self.slots[i].state != State::Stopping {
             self.settle(i, now);
         }
     }
@@ -886,6 +1127,8 @@ impl<B: Backend> Host<B> {
         if !self.stop(i, now) {
             let (m, trust) = self.slots[i].after_stop.take().expect("set above");
             self.slots[i].state = State::Stopped;
+            // A plugin restarting from a crash still holds its alerts and pill: they go now.
+            self.lost(i, now);
             self.replace(i, m, trust, now);
         }
     }
@@ -964,6 +1207,149 @@ impl<B: Backend> Host<B> {
         self.alerts.config = self.opts.store.island_settings().queue_config();
     }
 
+    /// The approved (or dev) plugins as the island draws them: one tab each.
+    pub fn faces(&self) -> Vec<Face<'_>> {
+        self.slots
+            .iter()
+            .filter(|s| s.trust.runs())
+            .map(|s| Face {
+                id: &s.manifest.id,
+                name: &s.manifest.name,
+                health: s.health(),
+                view: s.view.view.as_ref(),
+                received_ms: s.view.received_ms,
+                svg: s.svg.clone(),
+            })
+            .collect()
+    }
+
+    /// Who owns the closed pill.
+    pub fn owner(&self) -> Owner<'_> {
+        self.pills.owner()
+    }
+
+    fn running(&self, plugin: &str) -> Option<usize> {
+        self.slots.iter().position(|s| s.manifest.id == plugin && s.state == State::Running)
+    }
+
+    /// The user clicked a `command`: the plugin gets only its opaque id (`action/invoke`).
+    pub fn invoke(&mut self, plugin: &str, id: &str, now: Now) -> Result<(), String> {
+        let i = self.running(plugin).ok_or_else(|| format!("{plugin} is not running"))?;
+        let events = self.slots[i].session.as_mut().map(|ses| ses.invoke(id, now.mono)).unwrap_or_default();
+        self.apply(i, events, now);
+        Ok(())
+    }
+
+    /// `plugin`'s page is the one on screen (`None`: no page is). Plugins that declared
+    /// `hostVisibility` hear about every change, so they can publish less while hidden.
+    pub fn set_visible(&mut self, plugin: Option<&str>, now: Now) {
+        for i in 0..self.slots.len() {
+            let shown = plugin == Some(self.slots[i].manifest.id.as_str());
+            let s = &mut self.slots[i];
+            if s.visible == shown {
+                continue;
+            }
+            s.visible = shown;
+            if s.wants_visibility {
+                self.notify(i, "host/visibility", json!({"visible": shown}), now);
+            }
+        }
+    }
+
+    /// The user already let `plugin` open `scheme` (decision Q6), under its current approval.
+    pub fn scheme_confirmed(&self, plugin: &str, scheme: &str) -> bool {
+        match self.slots.iter().find(|s| s.manifest.id == plugin) {
+            Some(s) if s.trust == Trust::Dev => s.dev_schemes.iter().any(|x| x.eq_ignore_ascii_case(scheme)),
+            Some(_) => self.opts.store.consent().plugins.get(plugin).is_some_and(|r| self.opts.store.schemes().confirmed(plugin, r, scheme)),
+            None => false,
+        }
+    }
+
+    /// Remember the user's yes in the island's own `schemes.json`, bound to the plugin's current
+    /// approval (a revoke or a new approval forgets it). consent.json stays shima-settings' alone.
+    pub fn confirm_scheme(&mut self, plugin: &str, scheme: &str) -> Result<(), String> {
+        let i = self.slots.iter().position(|s| s.manifest.id == plugin).ok_or_else(|| format!("{plugin} is not loaded"))?;
+        if self.slots[i].trust == Trust::Dev {
+            self.slots[i].dev_schemes.push(scheme.to_ascii_lowercase());
+            return Ok(());
+        }
+        let consent = self.opts.store.consent();
+        let r = consent.plugins.get(plugin).ok_or_else(|| format!("{plugin} has no consent record"))?;
+        let mut s = self.opts.store.schemes();
+        s.confirm(plugin, r, scheme);
+        self.opts.store.save_schemes(&s).map_err(|e| e.to_string())
+    }
+
+    /// An action the user clicked could not be carried out (no handler for the link, the
+    /// clipboard held by another app): a short host alert says so, about `plugin`.
+    pub fn action_failed(&mut self, plugin: &str, title: String, now: Now) {
+        let spec = AlertSpec {
+            shima: None,
+            key: format!("action.{plugin}"),
+            severity: Severity::Warn,
+            since: None,
+            ttl_s: None,
+            sticky: None,
+            cooldown_s: None,
+            icon: Some(IconRef { glyph: "Error".into(), tone: Tone::Warn }),
+            title,
+            body: None,
+            label: None,
+            actions: Vec::new(),
+        };
+        self.alerts.raise(HOST_SOURCE, 0, spec, &[], now.wall);
+        self.touch();
+    }
+
+    /// May `plugin` do `a` now (a click)? The same validation as its view, with its manifest's
+    /// schemes; `copy` also needs `clipboard.write`. The host's own alerts carry no actions.
+    pub fn allow(&self, plugin: &str, a: &Action) -> Result<(), String> {
+        let s = self.slots.iter().find(|s| s.manifest.id == plugin && s.trust.runs()).ok_or_else(|| format!("{plugin} may not act"))?;
+        validate::check_action(a, Some(&s.manifest.schemes())).map_err(|e| e.to_string())?;
+        match a {
+            Action::Copy { .. } if !s.manifest.allows("clipboard.write") => Err("permission clipboard.write not declared".into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn dismiss(&mut self, plugin: &str, key: &str, now: Now) {
+        self.alerts.dismiss(plugin, key, now.wall);
+        self.touch();
+    }
+
+    pub fn snooze(&mut self, plugin: &str, key: &str, until_ms: i64) {
+        self.alerts.snooze(plugin, key, until_ms);
+        self.touch();
+    }
+
+    /// The user muted `key` from the banner: live matches go, and the rule joins the plugin's
+    /// `muted` list (its settings), which a hot-reload plugin hears at once. Only a plugin's
+    /// alerts offer it: the host and the dev pipe have no settings to keep the rule in.
+    pub fn mute(&mut self, plugin: &str, key: &str, f: MuteFor, now: Now) -> Result<(), String> {
+        let rule = MuteRule::new(key, f, now.wall);
+        self.alerts.mute(plugin, &rule, now.wall);
+        self.touch();
+        let Some(i) = self.slots.iter().position(|s| s.manifest.id == plugin) else { return Ok(()) };
+        let mut settings = self.opts.store.plugin_settings(plugin);
+        if !settings.add_mute(rule, now.wall) {
+            return Err("the mute list is full".into());
+        }
+        self.opts.store.save_plugin_settings(plugin, &settings).map_err(|e| e.to_string())?;
+        self.slots[i].settings = settings;
+        let s = &self.slots[i];
+        if s.state == State::Running && s.hot_reload {
+            let store = self.opts.store.clone();
+            if let Ok(values) = settings_for(s, &store, now) {
+                self.notify(i, "settings/changed", json!({"settings": values}), now);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn loaded(&self, plugin: &str) -> bool {
+        self.slots.iter().any(|s| s.manifest.id == plugin)
+    }
+
     /// The plugin's last applied view (control pipe `view <id>`, a debugging command).
     pub fn view_json(&self, id: &str) -> Option<String> {
         let s = self.slots.iter().find(|s| s.manifest.id == id)?;
@@ -994,12 +1380,22 @@ impl<B: Backend> Host<B> {
                     "last_error": s.last_error,
                     "view_rev": s.view.view.as_ref().map(|v| v.rev),
                     "hot_reload": s.hot_reload,
+                    "visible": s.visible,
                     "alerts": alerts,
                 })
             })
             .collect();
         Value::Array(list).to_string()
     }
+}
+
+/// `icon.svg` from the plugin folder when it is a small file without markup D2D could be made
+/// to work hard on (see [`validate::icon_svg`]); the tab draws a glyph otherwise. Read with a
+/// cap, not after a size check: a file growing in between is still cut at the cap.
+pub fn load_icon(dir: &Path) -> Option<Arc<[u8]>> {
+    let mut b = Vec::new();
+    std::fs::File::open(dir.join(ICON_FILE)).ok()?.take(MAX_ICON_BYTES + 1).read_to_end(&mut b).ok()?;
+    (b.len() as u64 <= MAX_ICON_BYTES && validate::icon_svg(&b)).then(|| Arc::from(b))
 }
 
 /// The settings the plugin gets, or (for its log and `last_error`) the fields still to fill in.

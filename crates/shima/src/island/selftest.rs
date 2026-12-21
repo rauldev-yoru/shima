@@ -1,28 +1,41 @@
 //! `shima.exe --selftest <out-dir>`: render offscreen (Direct2D on a WIC bitmap, no window, no
 //! GPU) and write `selftest.json`; exit 0 only when every check passes.
 //!
-//! * `cases`: the F0 island states (collapsed / expanded / alert / mid-animation) with pixel probes.
-//! * `matrix`: every `shima-core` fixture (one per component and per surface) at 96 and 144 DPI,
-//!   laid out with DirectWrite metrics, with these checks:
+//! * `cases`: the live island's surfaces composed by `crate::ui` exactly as the window does (pill
+//!   with owner, `+N` and badge; tabs with each plugin state, stale, hover and a plugin SVG icon;
+//!   banner with its actions and its mute menu; the scheme question), dark and high contrast.
+//! * `matrix`: every `shima-core` fixture (one per component and per surface).
+//!
+//! Both at 96 and 144 DPI, laid out with DirectWrite metrics, with these checks:
 //!   - `alpha_outside_shape`: painted pixels outside the rounded shape (+1 px antialiasing);
 //!   - `outside_slots`: content pixels outside the layout's slots, from a second, unclipped
 //!     content-only pass;
 //!   - `text_overflow`: texts whose visible lines don't fit the height the layout gave them
 //!     (`ellipsized` counts the ones DirectWrite trims with "…", which is allowed);
 //!   - `min_contrast`: lowest text/glyph contrast against what is under it (>= 4.5);
-//!   - `missing_glyphs`: characters no installed UI font has (they would draw as boxes).
+//!   - `missing_glyphs`: characters no installed UI font has (they would draw as boxes);
+//!   - `severity_glyphs` (once): the crit banner's glyph covers at least 60 % of the pixels of
+//!     warn's triangle, so crit never reads quieter than warn.
 //!
 //! Modeled after oyenza-studio's `--selftest` PNG matrix (MIT, see THIRD-PARTY-NOTICES.md).
 
-use super::paint::{ICON_FAMILY, Painter, TEXT_FAMILY, find_font};
-use super::render::{Fonts, Scene, draw, pcwstr, wide};
-use crate::model::{Island, Mode, canvas_px, shape_rect_dips};
+use super::paint::{Body, ICON_FAMILY, Painter, TEXT_FAMILY, find_font};
+use super::render::{pcwstr, wide};
+use crate::host::{Face, HOST_SOURCE, Health};
+use crate::strings;
+use crate::ui::{Question, Scene, Ui};
 use serde_json::{Value, json};
-use shima_core::fixtures::{Fixture, all, compose};
-use shima_core::layout::{Frame, Prim, Rect};
+use shima_core::alerts::{AlertQueue, Presence};
+use shima_core::fixtures::{all, compose};
+use shima_core::layout::{self, BannerState, Ctx, Frame, Prim, Rect};
+use shima_core::pill::PillBoard;
 use shima_core::theme::{MIN_CONTRAST, Rgba, Theme};
+use shima_core::time::{Clock, parse_iso};
+use shima_core::validate::parse_view;
+use shima_core::view::{AlertSpec, View};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
@@ -37,36 +50,11 @@ use windows::core::Result;
 /// Fonts DirectWrite falls back to for UI text (Latin, symbols, emoji, Japanese, Chinese, Korean).
 const FALLBACK_FAMILIES: [&str; 8] =
     ["Segoe UI", "Segoe UI Symbol", "Segoe UI Emoji", "Yu Gothic UI", "Meiryo UI", "Microsoft YaHei UI", "Malgun Gothic", "Segoe UI Historic"];
-/// Room around each surface in the matrix PNGs (DIPs), so overdraw would show up.
+/// Room around each surface in the PNGs (DIPs), so overdraw would show up.
 const MARGIN: f32 = 8.0;
-
-struct Case {
-    name: String,
-    dpi: u32,
-    scene: Scene,
-}
-
-fn f0_cases() -> Vec<Case> {
-    let clock = String::from("12:34");
-    let mut v = Vec::new();
-    for dpi in [96u32, 144] {
-        for m in [Mode::Collapsed, Mode::Expanded, Mode::Alert] {
-            v.push(Case { name: format!("{}@{}", m.as_str(), dpi), dpi, scene: Scene { shape: m.shape(), mode: m, content_alpha: 1.0, clock: clock.clone() } });
-        }
-        // An animation frame 80 ms into collapsed -> expanded (spring mid-flight).
-        let mut i = Island::new();
-        i.set_mode(Mode::Expanded);
-        for _ in 0..5 {
-            i.morph.step(1.0 / 60.0);
-        }
-        v.push(Case {
-            name: format!("expanding-80ms@{dpi}"),
-            dpi,
-            scene: Scene { shape: i.morph.shape(), mode: Mode::Expanded, content_alpha: i.morph.closeness(i.from), clock: clock.clone() },
-        });
-    }
-    v
-}
+/// The example plugin's icon: the live cases draw it in its tab.
+const HELLO_SVG: &[u8] = include_bytes!("../../../../examples/hello/icon.svg");
+const NOW: &str = "2026-12-17T14:40:51-05:00";
 
 fn save_png(wic: &IWICImagingFactory, bmp: &IWICBitmap, path: &Path) -> Result<()> {
     unsafe {
@@ -252,71 +240,200 @@ pub fn run(out: &Path) -> i32 {
     }
 }
 
-fn f0_case(off: &Offscreen, fonts: &Fonts, c: &Case, out: &Path) -> Result<(bool, Value)> {
-    let (w, h) = canvas_px(c.dpi);
-    let s = c.dpi as f32 / 96.0;
-    let t0 = Instant::now();
-    let bmp = off.render(w as u32, h as u32, c.dpi, |rt, brush| {
-        draw(rt, brush, fonts, &c.scene);
-        Ok(())
-    })?;
-    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let (l, t, r, b) = shape_rect_dips(c.scene.shape);
-    let px = |v: f32| (v * s).round() as u32;
-    let (pl, pt, pr, pb) = (px(l), px(t), px(r), px(b));
-    let pixels = Pixels::read(&bmp)?;
-    let centre = pixels.alpha((pl + pr) / 2, (pt + pb) / 2);
-    let outside = pixels.alpha(1, h as u32 - 2);
-    let corner = pixels.alpha(pl + 1, pt + 1);
-    let ok = centre == 255 && outside == 0 && corner < 64;
-    let file = format!("{}.png", c.name.replace('@', "-"));
-    save_png(&off.wic, &bmp, &out.join(&file))?;
-    Ok((
-        ok,
-        json!({"name": c.name, "file": file, "dpi": c.dpi, "canvas_px": [w, h], "shape_rect_px": [pl, pt, pr, pb],
-               "render_ms": (render_ms * 100.0).round() / 100.0, "centre_alpha": centre, "outside_alpha": outside,
-               "corner_alpha": corner, "pass": ok}),
-    ))
-}
-
-struct MatrixCase<'a> {
-    name: String,
-    fixture: &'a Fixture,
-    dpi: u32,
-    theme: Theme,
-}
-
-fn matrix_case(off: &Offscreen, painter: &Painter, glyphs: &mut GlyphCheck, c: &MatrixCase, out: &Path) -> Result<(bool, Value)> {
-    let fail = |e: String| windows::core::Error::new(E_FAIL, format!("{}: {e}", c.name));
-    let t0 = Instant::now();
-    let frame = compose(c.fixture, &c.theme, painter).map_err(fail)?;
-    let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let s = c.dpi as f32 / 96.0;
+/// Render `frame` twice (with the body; content only, unclipped), save the first and run every
+/// check on it.
+fn check_frame(off: &Offscreen, painter: &Painter, glyphs: &mut GlyphCheck, (name, dpi, theme): (&str, u32, &Theme), frame: &Frame, out: &Path) -> Result<(bool, Value)> {
+    let s = dpi as f32 / 96.0;
     let w = ((frame.w + 2.0 * MARGIN) * s).ceil() as u32;
     let h = ((frame.h + 2.0 * MARGIN) * s).ceil() as u32;
+    let body = Body { x: MARGIN, y: MARGIN, w: frame.w, h: frame.h, r: frame.radius };
     let t0 = Instant::now();
-    let full = off.render(w, h, c.dpi, |rt, brush| painter.draw(rt, brush, &frame, &c.theme, (MARGIN, MARGIN), true))?;
+    let full = off.render(w, h, dpi, |rt, brush| painter.draw(rt, brush, frame, theme, (MARGIN, MARGIN), Some(body), 1.0))?;
     let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let content = off.render(w, h, c.dpi, |rt, brush| painter.draw(rt, brush, &frame, &c.theme, (MARGIN, MARGIN), false))?;
+    let content = off.render(w, h, dpi, |rt, brush| painter.draw(rt, brush, frame, theme, (MARGIN, MARGIN), None, 1.0))?;
     let px = 1.0 / s;
     let alpha_outside = Pixels::read(&full)?.count_outside(s, MARGIN, |x, y| in_round_rect(x, y, frame.w, frame.h, frame.radius, px));
     let outside_slots = Pixels::read(&content)?.count_outside(s, MARGIN, |x, y| frame.slots.iter().any(|r| in_rect(x, y, r, px)));
-    let texts = check_texts(painter, &frame);
-    let missing = glyphs.missing(&frame);
+    let texts = check_texts(painter, frame);
+    let missing = glyphs.missing(frame);
     let contrast = frame.min_contrast();
     let ok = alpha_outside == 0 && outside_slots == 0 && texts.overflow == 0 && missing == 0 && contrast >= MIN_CONTRAST && !frame.overflow;
-    let file = format!("{}.png", c.name.replace('@', "-"));
+    let file = format!("{}.png", name.replace('@', "-"));
     save_png(&off.wic, &full, &out.join(&file))?;
     let contrast = if contrast.is_finite() { (contrast * 100.0).round() / 100.0 } else { 0.0 };
     Ok((
         ok,
-        json!({"name": c.name, "file": file, "dpi": c.dpi, "surface_dip": [frame.w, frame.h], "png_px": [w, h],
-               "layout_ms": (layout_ms * 100.0).round() / 100.0, "render_ms": (render_ms * 100.0).round() / 100.0,
+        json!({"name": name, "file": file, "dpi": dpi, "surface_dip": [frame.w, frame.h], "png_px": [w, h],
+               "render_ms": (render_ms * 100.0).round() / 100.0,
                "alpha_outside_shape": alpha_outside, "outside_slots": outside_slots, "texts": texts.texts,
                "ellipsized": texts.ellipsized, "text_overflow": texts.overflow, "min_contrast": contrast,
                "missing_glyphs": missing, "layout_overflow": frame.overflow, "next_change_ms": frame.next_change,
-               "accent": hex(c.theme.accent), "pass": ok}),
+               "svg_icons": frame.prims.iter().filter(|p| matches!(p, Prim::Svg { .. })).count(),
+               "accent": hex(theme.accent), "high_contrast": theme.hc, "pass": ok}),
     ))
+}
+
+fn live_view(v: Value) -> Result<View> {
+    let bytes = serde_json::to_vec(&v).unwrap_or_default();
+    parse_view(&bytes, Some(&["shima-demo"])).map(|v| v.view).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))
+}
+
+/// Plugin icons built to make D2D work on the UI thread: `use` fanning out 8^4 times, a base64
+/// `image` D2D would decode past the image caps, a DTD with nested entities.
+fn hostile_svg_files() -> [(&'static str, String); 3] {
+    let head = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 16 16">"#;
+    let mut defs = r#"<path id="l0" d="M0 0h1v1H0z"/>"#.to_owned();
+    for i in 1..=4 {
+        defs += &format!(r#"<g id="l{i}">{}</g>"#, format!(r##"<use xlink:href="#l{}"/>"##, i - 1).repeat(8));
+    }
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let entities: String = (1..=6).map(|i| format!(r#"<!ENTITY e{i} "{}">"#, format!("&e{};", i - 1).repeat(8))).collect();
+    [
+        ("use-cascade", format!(r##"{head}<defs>{defs}</defs><use xlink:href="#l4"/></svg>"##)),
+        ("image-base64", format!(r#"{head}<image width="16384" height="16384" href="data:image/png;base64,{png}"/></svg>"#)),
+        ("doctype-entity", format!(r#"<!DOCTYPE svg [<!ENTITY e0 "x">{entities}]>{head}<title>&e6;</title></svg>"#)),
+    ]
+}
+
+/// Each hostile icon goes through the host's real loader from a plugin folder: refused, so its
+/// tab draws the fallback glyph (`Puzzle`) and D2D never sees it.
+fn hostile_svgs(dir: &Path, theme: &Theme, painter: &Painter) -> Vec<Value> {
+    let now = parse_iso(NOW).unwrap_or_default();
+    let ctx = Ctx { theme, measure: painter, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: strings::lang(), hover: None, anim: None };
+    let puzzle = shima_core::icons::resolve("Puzzle");
+    hostile_svg_files()
+        .into_iter()
+        .map(|(name, svg)| {
+            let folder = dir.join(name);
+            let written = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join(crate::host::ICON_FILE), &svg)).is_ok();
+            let loaded = crate::host::load_icon(&folder);
+            // Many plugins: inactive tabs show only their icon, so the hostile one shows its
+            // fallback; the others and the body use another glyph, so a Puzzle is that fallback.
+            let mut tabs = vec![layout::plugin_tab("hostile", "Hostil", None, None, loaded.clone())];
+            tabs.extend((0..3).map(|i| layout::TabSpec {
+                id: ["a", "b", "c"][i],
+                title: "Un plugin de nombre largo".into(),
+                glyph: Some("Info"),
+                svg: None,
+                attention: false,
+            }));
+            let frame = layout::page(&tabs, 1, layout::Body::Empty { glyph: "Info", tone: shima_core::view::Tone::Tertiary, text: "" }, &ctx);
+            let svg_prims = frame.prims.iter().filter(|p| matches!(p, Prim::Svg { .. })).count();
+            let tab_glyph = frame.prims.iter().any(|p| matches!(p, Prim::Glyph { cp, .. } if *cp == puzzle));
+            let pass = written && loaded.is_none() && svg_prims == 0 && tab_glyph;
+            json!({"name": name, "bytes": svg.len(), "loaded": loaded.is_some(), "svg_prims": svg_prims, "puzzle_glyph": tab_glyph, "pass": pass})
+        })
+        .collect()
+}
+
+/// The plugins of the live cases: hello (owner, three buttons, an SVG icon), a second plugin and
+/// one failed and one waiting for settings.
+struct LiveWorld {
+    views: Vec<View>,
+    svg: Arc<[u8]>,
+}
+
+impl LiveWorld {
+    fn new() -> Result<Self> {
+        let hello = live_view(json!({"shima": "view/1", "rev": 3, "stale_after_s": 60,
+            "pill": {"relevance": 10, "leading": {"type": "dot", "tone": "ok", "pulse": true, "label": "En línea"}, "center": {"type": "text", "text": "Hola"}},
+            "pages": [{"id": "main", "title": "Hello", "body": [
+                {"type": "kv", "id": "count", "items": [{"k": "Contador", "v": "7"}, {"k": "Saludo", "v": "Hola"}]},
+                {"type": "progress", "id": "sync", "label": "Sincronizando"},
+                {"type": "stack", "dir": "h", "gap": "s", "children": [
+                    {"type": "button", "id": "reset", "text": "Reiniciar", "action": {"kind": "command", "id": "hello.reset"}},
+                    {"type": "button", "id": "demo", "text": "Abrir demo", "action": {"kind": "open_uri", "uri": "shima-demo://hello"}},
+                    {"type": "button", "id": "copy", "text": "Copiar", "action": {"kind": "copy", "text_to_copy": "hola"}}]}]}]}))?;
+        let other = live_view(json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 5, "center": {"type": "text", "text": "x"}},
+            "pages": [{"id": "o", "title": "Python", "body": [{"type": "kv", "id": "count", "items": [{"k": "Contador", "v": "2"}]}]}]}))?;
+        Ok(LiveWorld { views: vec![hello, other], svg: Arc::from(HELLO_SVG) })
+    }
+
+    fn faces(&self, now: i64) -> Vec<Face<'_>> {
+        let face = |id, name, health, view, svg| Face { id, name, health, view, received_ms: now, svg };
+        vec![
+            face("hello", "Hello", Health::Running, Some(&self.views[0]), Some(self.svg.clone())),
+            face("hello-py", "Hello (Python)", Health::Running, Some(&self.views[1]), None),
+            face("broken", "Roto", Health::Failed, None, None),
+            face("needs", "Config", Health::NeedsSettings, None, None),
+        ]
+    }
+}
+
+/// One live case: the UI state, how long after the view arrived (stale), the alerts it has.
+struct LiveCase {
+    name: &'static str,
+    ui: Ui,
+    age_ms: i64,
+    alerts: Vec<(&'static str, Value)>,
+}
+
+fn live_cases() -> Vec<LiveCase> {
+    let page = |tab: &str| Ui { expanded: true, tab: Some(tab.into()), ..Ui::default() };
+    let warn = json!({"key": "disk", "severity": "warn", "title": "Disco casi lleno", "body": "C: al 93 %",
+        "actions": [{"id": "open", "text": "Abrir", "kind": "open_url", "url": "https://example.org/"},
+                    {"id": "copy", "text": "Copiar", "kind": "copy", "text_to_copy": "C:"}]});
+    let l = strings::lang();
+    let failed = json!({"key": "failed.broken", "severity": "warn", "title": strings::plugin_failed(l, "Roto"), "body": strings::see_plugin(l),
+        "icon": {"glyph": "Error", "tone": "warn"}});
+    let crit = json!({"key": "oom", "severity": "crit", "title": "Sin memoria", "body": "El servidor mató un proceso"});
+    let question = Question { plugin: "hello".into(), name: "Hello".into(), scheme: "shima-demo".into(), uri: "shima-demo://hello".into() };
+    vec![
+        LiveCase { name: "live-pill-owner", ui: Ui::default(), age_ms: 0, alerts: vec![("hello", json!({"key": "note", "severity": "info", "title": "Nota"}))] },
+        LiveCase { name: "live-page-tabs", ui: page("hello"), age_ms: 0, alerts: vec![] },
+        LiveCase { name: "live-page-hover", ui: Ui { hover: Some("reset".into()), ..page("hello") }, age_ms: 0, alerts: vec![] },
+        LiveCase { name: "live-page-stale", ui: page("hello"), age_ms: 61_000, alerts: vec![] },
+        LiveCase { name: "live-page-failed", ui: page("broken"), age_ms: 0, alerts: vec![] },
+        LiveCase { name: "live-page-needs-settings", ui: page("needs"), age_ms: 0, alerts: vec![] },
+        LiveCase {
+            name: "live-banner-actions",
+            ui: Ui { hovering: true, ..Ui::default() },
+            age_ms: 0,
+            alerts: vec![("hello", warn.clone()), (HOST_SOURCE, failed.clone())],
+        },
+        LiveCase { name: "live-banner-mute", ui: Ui { hovering: true, mute_menu: true, ..Ui::default() }, age_ms: 0, alerts: vec![("hello", warn)] },
+        LiveCase { name: "live-banner-crit", ui: Ui::default(), age_ms: 0, alerts: vec![("hello", crit)] },
+        LiveCase { name: "live-banner-host", ui: Ui { hovering: true, ..Ui::default() }, age_ms: 0, alerts: vec![(HOST_SOURCE, failed)] },
+        LiveCase { name: "live-confirm-scheme", ui: Ui { question: Some(question), ..Ui::default() }, age_ms: 0, alerts: vec![] },
+    ]
+}
+
+/// Compose a live case with `crate::ui`, as the island does.
+fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter) -> Result<Frame> {
+    let now = parse_iso(NOW).ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+    let faces = world.faces(now - c.age_ms);
+    let mut pills = PillBoard::default();
+    pills.set("hello", Some(10), now);
+    pills.set("hello-py", Some(5), now);
+    let mut q = AlertQueue::default();
+    for (plugin, a) in &c.alerts {
+        q.raise(plugin, 0, serde_json::from_value(a.clone()).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?, &[], now);
+    }
+    let banner = q.banner(now, 12 * 60, Presence::Free).map(|(l, n)| (l.clone(), n));
+    let scene = Scene {
+        faces: &faces,
+        owner: pills.owner(),
+        banner: banner.as_ref().map(|(l, n)| (l, *n)),
+        listed: q.listed(),
+        clock: Clock { now_ms: now, utc_offset_min: -300 },
+        theme,
+        measure: painter,
+        anim: None,
+    };
+    Ok(c.ui.compose(&scene).1)
+}
+
+/// Alpha-weighted pixels the default banner glyph of `severity` covers, drawn alone at 96 DPI.
+fn banner_glyph_coverage(off: &Offscreen, painter: &Painter, theme: &Theme, severity: &str) -> Result<f64> {
+    let bad = |e: String| windows::core::Error::new(E_FAIL, e);
+    let now = parse_iso(NOW).ok_or_else(|| bad("NOW".into()))?;
+    let ctx = Ctx { theme, measure: painter, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: strings::lang(), hover: None, anim: None };
+    let a: AlertSpec = serde_json::from_value(json!({"key": "k", "severity": severity, "title": "t"})).map_err(|e| bad(e.to_string()))?;
+    let f = layout::banner(&a, 0, BannerState::default(), &ctx);
+    let glyph = f.prims.iter().find(|p| matches!(p, Prim::Glyph { .. })).cloned().ok_or_else(|| bad(format!("{severity} banner without a glyph")))?;
+    let alone = Frame { w: f.w, h: f.h, prims: vec![glyph], ..Frame::default() };
+    let bmp = off.render(f.w.ceil() as u32, f.h.ceil() as u32, 96, |rt, brush| painter.draw(rt, brush, &alone, theme, (0.0, 0.0), None, 1.0))?;
+    Ok(Pixels::read(&bmp)?.data.chunks(4).map(|px| f64::from(px[3]) / 255.0).sum())
 }
 
 fn run_inner(out: &Path) -> Result<bool> {
@@ -326,44 +443,74 @@ fn run_inner(out: &Path) -> Result<bool> {
         wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
         d2d: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? },
     };
+    let painter = Painter::new()?;
+    let mut glyphs = GlyphCheck::new(&painter);
     let mut all_ok = true;
-
-    let fonts = Fonts::new()?;
-    let mut f0 = Vec::new();
-    for c in f0_cases() {
-        let (ok, row) = f0_case(&off, &fonts, &c, out)?;
+    let mut run = |rows: &mut Vec<Value>, name: &str, dpi: u32, theme: &Theme, frame: &Frame| -> Result<()> {
+        let (ok, row) = check_frame(&off, &painter, &mut glyphs, (name, dpi, theme), frame, out)?;
         all_ok &= ok;
-        f0.push(row);
+        rows.push(row);
+        Ok(())
+    };
+
+    // Windows' "High Contrast Black" / "White" colours (window, window text, highlight).
+    let hc_black = Theme::high_contrast(Rgba::hex(0x000000), Rgba::hex(0xFFFFFF), Rgba::hex(0x1AEBFF));
+    let hc_white = Theme::high_contrast(Rgba::hex(0xFFFFFF), Rgba::hex(0x000000), Rgba::hex(0x37006E));
+    let dark = Theme::dark();
+    let world = LiveWorld::new()?;
+    let mut cases = Vec::new();
+    for c in live_cases() {
+        let themes: Vec<(&str, &Theme)> = match c.name {
+            "live-pill-owner" | "live-page-tabs" | "live-banner-actions" => vec![("", &dark), ("-hc-black", &hc_black), ("-hc-white", &hc_white)],
+            _ => vec![("", &dark)],
+        };
+        for (suffix, theme) in themes {
+            let frame = live_frame(&world, &c, theme, &painter)?;
+            for dpi in [96u32, 144] {
+                run(&mut cases, &format!("{}{suffix}@{dpi}", c.name), dpi, theme, &frame)?;
+            }
+        }
     }
 
-    let painter = Painter::new(off.wic.clone())?;
-    let mut glyphs = GlyphCheck::new(&painter);
     let accent = system_accent();
     let fixtures = all().map_err(|e| windows::core::Error::new(E_FAIL, e))?;
-    let mut cases = Vec::new();
+    let mut matrix = Vec::new();
     for (name, fx) in &fixtures {
+        let frame = compose(fx, &dark, &painter).map_err(|e| windows::core::Error::new(E_FAIL, format!("{name}: {e}")))?;
         for dpi in [96u32, 144] {
-            cases.push(MatrixCase { name: format!("{name}@{dpi}"), fixture: fx, dpi, theme: Theme::dark() });
+            run(&mut matrix, &format!("{name}@{dpi}"), dpi, &dark, &frame)?;
         }
     }
     if let (Some(a), Some((_, fx))) = (accent, fixtures.iter().find(|(n, _)| n == "component-button")) {
-        cases.push(MatrixCase { name: "component-button-system-accent@96".into(), fixture: fx, dpi: 96, theme: Theme::dark().with_accent(a) });
+        let theme = Theme::dark().with_accent(a);
+        let frame = compose(fx, &theme, &painter).map_err(|e| windows::core::Error::new(E_FAIL, e))?;
+        run(&mut matrix, "component-button-system-accent@96", 96, &theme, &frame)?;
     }
-    let mut matrix = Vec::new();
-    for c in &cases {
-        let (ok, row) = matrix_case(&off, &painter, &mut glyphs, c, out)?;
-        all_ok &= ok;
-        matrix.push(row);
-    }
-    let failed: Vec<&str> = matrix.iter().filter(|r| r["pass"] == false).filter_map(|r| r["name"].as_str()).collect();
+    // The SVG path must really draw (a broken one silently falls back to the Puzzle glyph).
+    let icon = Rect::new(0.0, 0.0, 16.0, 16.0);
+    let drawn = off.render(16, 16, 96, |rt, brush| painter.svg(rt, brush, HELLO_SVG, icon))?;
+    let svg_pixels = Pixels::read(&drawn)?.count_outside(1.0, 0.0, |_, _| false);
+    let svg_ok = svg_pixels > 0;
+    all_ok &= svg_ok;
+    let hostile = hostile_svgs(&out.join("hostile-svg"), &dark, &painter);
+    all_ok &= hostile.iter().all(|r| r["pass"] == true);
+    let (warn_px, crit_px) = (banner_glyph_coverage(&off, &painter, &dark, "warn")?, banner_glyph_coverage(&off, &painter, &dark, "crit")?);
+    let severity_ok = crit_px >= 0.6 * warn_px;
+    all_ok &= severity_ok;
+    let failed = |rows: &[Value]| rows.iter().filter(|r| r["pass"] == false).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
     let report = json!({
         "result": if all_ok { "PASS" } else { "FAIL" },
         "text_font": TEXT_FAMILY,
         "icon_font": ICON_FAMILY,
         "icon_font_installed": glyphs.icon.is_some(),
+        "svg_renderer": svg_ok,
+        "svg_pixels": svg_pixels,
+        "hostile_svgs": hostile,
+        "severity_glyphs": {"warn_px": warn_px.round(), "crit_px": crit_px.round(), "pass": severity_ok},
         "system_accent": accent.map(hex),
-        "matrix_failed": failed,
-        "cases": f0,
+        "cases_failed": failed(&cases),
+        "matrix_failed": failed(&matrix),
+        "cases": cases,
         "matrix": matrix,
     });
     let _ = std::fs::write(out.join("selftest.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n");

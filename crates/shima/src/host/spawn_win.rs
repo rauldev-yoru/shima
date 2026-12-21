@@ -8,7 +8,7 @@
 
 use super::log::SharedLog;
 use super::{Backend, Child, Event, Input, Key, Sink, SpawnSpec, WRITE_TIMEOUT_MS, command_line, spawn_readers};
-use crate::winio::{UserOnly, wait_io};
+use shima_store::winio::{UserOnly, wait_io};
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -33,6 +33,13 @@ use windows::core::{PCWSTR, PWSTR};
 
 /// Room for the host's lines (a few hundred bytes each) while the plugin is busy elsewhere.
 const STDIN_BUFFER: u32 = 64 * 1024;
+
+/// Held by whoever creates a process in shima.exe, from the moment the spawner makes a plugin's
+/// inheritable pipe ends until they are closed after `CreateProcessW` (which the antivirus may
+/// hold for seconds). Any other process created meanwhile with handle inheritance on (std's
+/// `Command`, possibly the shell's handlers) would inherit those ends and keep the plugin's
+/// pipes open past its death; `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` only limits OUR child.
+pub static CREATE_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Raw values of every open plugin Job handle, for the control pipe's check ([`JobHandle`]
 /// keeps it: listed while open, unlisted under the lock before it closes, so a check never uses
@@ -111,6 +118,9 @@ fn decode(v: usize) -> Key {
 pub struct WinBackend {
     iocp: HANDLE,
 }
+
+// The IOCP handle is only passed to SetInformationJobObject, from the spawner thread.
+unsafe impl Send for WinBackend {}
 
 impl WinBackend {
     /// Creates the shared IOCP and its thread (blocked in `GetQueuedCompletionStatus`: no CPU idle).
@@ -243,11 +253,18 @@ pub struct WinChild {
     exit_ctx: *mut ExitCtx,
 }
 
+// Created on the spawner thread, then owned and used only by the UI thread: kernel handles and
+// the exit context (freed in Drop after the wait is unregistered) don't care which thread.
+unsafe impl Send for WinChild {}
+
 impl Backend for WinBackend {
     type Child = WinChild;
 
-    fn spawn(&mut self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<WinChild> {
+    fn spawn(&self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<WinChild> {
         let job = JobHandle::new(job(key, spec, self.iocp)?);
+        // Declared before the handles: dropped after them, so it is released only once our copies
+        // of the child's ends are closed (on success and on every early return).
+        let creating = CREATE_PROCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (in_w, in_r) = stdin_pipe(&UserOnly::new()?)?;
         let written = Owned(unsafe { CreateEventW(None, true, false, PCWSTR::null())? });
         let (out_r, out_w) = output_pipe()?;
@@ -319,6 +336,7 @@ impl Backend for WinBackend {
         drop(Owned(pi.hThread));
         // The child's ends now live in the child; closing ours lets stdout/stderr reach EOF.
         drop((in_r, out_w, err_w));
+        drop(creating);
         let (stdout, stderr) = unsafe { (File::from_raw_handle(out_r.release().0), File::from_raw_handle(err_r.release().0)) };
         let mut child =
             WinChild { pid: pi.dwProcessId, process: Owned(pi.hProcess), job, stdin: Some(in_w), written, exit_wait: HANDLE::default(), exit_ctx: std::ptr::null_mut() };

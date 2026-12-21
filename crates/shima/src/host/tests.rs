@@ -27,16 +27,21 @@ struct Rig {
     wake: Receiver<()>,
     clock: Clock,
     tmp: TempStore,
+    sink: Sink,
 }
 
 fn rig(name: &str, opts: Options) -> Rig {
+    rig_with(name, opts, StdBackend::default())
+}
+
+fn rig_with(name: &str, opts: Options, backend: StdBackend) -> Rig {
     let tmp = TempStore::new(&format!("host-{name}"));
     let (tx, wake) = mpsc::channel();
     let (inbox, sink) = Inbox::new(move || {
         let _ = tx.send(());
     });
-    let host = Host::new(StdBackend, sink, Options { store: tmp.store.clone(), ..opts });
-    Rig { host, inbox, wake, clock: Clock::default(), tmp }
+    let host = Host::new(backend, sink.clone(), Options { store: tmp.store.clone(), ..opts });
+    Rig { host, inbox, wake, clock: Clock::default(), tmp, sink }
 }
 
 impl Rig {
@@ -50,6 +55,15 @@ impl Rig {
 
     fn view(&self, id: &str) -> String {
         self.host.view_json(id).unwrap_or_default()
+    }
+
+    fn log(&self, id: &str) -> String {
+        std::fs::read_to_string(self.store().logs_dir().join(format!("{id}.log"))).unwrap_or_default()
+    }
+
+    /// Live alerts as `source/key`.
+    fn alerts(&self) -> Vec<String> {
+        self.host.alerts.live().iter().map(|l| format!("{}/{}", l.plugin, l.spec.key)).collect()
     }
 
     /// Pump until the view of `id` contains every needle (10 s at most); returns the view.
@@ -106,6 +120,46 @@ fn an_on_demand_plugin_runs_once_demanded_applies_its_view_and_alert_then_shuts_
     let st = r.pump(Duration::from_secs(10), |s| s["state"] == "Stopped");
     assert_eq!(st["state"], "Stopped");
     assert!(r.host.all_stopped() && !alive(pid));
+    assert!(r.alerts().is_empty(), "a stopped plugin's alerts are stale: {:?}", r.alerts());
+}
+
+#[test]
+fn a_spawn_held_by_the_antivirus_never_blocks_the_ui_thread() {
+    let held = Duration::from_millis(1500);
+    let mut r = rig_with("held", Options::default(), StdBackend { delay: held });
+    let dir = plugin_dir(&r.tmp, "held", &[], "startup");
+    let t = Instant::now();
+    r.host.add(&dir, r.clock.now()).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(200), "add returned after {:?}", t.elapsed());
+    assert_eq!((&r.status()["state"], &r.status()["pid"]), (&json!("Starting"), &Value::Null));
+    let (mut last, mut worst) = (Instant::now(), Duration::ZERO);
+    let st = r.pump_with(
+        Duration::from_secs(10),
+        |s| s["state"] == "Running",
+        |_, _| {
+            worst = worst.max(last.elapsed());
+            last = Instant::now();
+        },
+    );
+    assert_eq!((&st["state"], &st["restarts"]), (&json!("Running"), &json!(0)), "{st}");
+    assert!(t.elapsed() >= held && worst < Duration::from_millis(300), "a loop turn took {worst:?}");
+}
+
+#[test]
+fn the_page_on_screen_reaches_a_plugin_that_asked_and_a_command_carries_only_its_id() {
+    let mut r = rig("vis", Options::default());
+    let dir = plugin_dir(&r.tmp, "vis", &[], "startup");
+    r.host.add(&dir, r.clock.now()).unwrap();
+    r.pump(Duration::from_secs(10), |s| s["state"] == "Running");
+    r.host.set_visible(Some("vis"), r.clock.now());
+    r.host.invoke("vis", "reset", r.clock.now()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end && !r.log("vis").contains("invoked reset") {
+        r.pump(Duration::from_millis(50), |_| false);
+    }
+    let log = r.log("vis");
+    assert!(log.contains("visible True") && log.contains("invoked reset"), "{log}");
+    assert!(r.host.invoke("nope", "reset", r.clock.now()).is_err());
 }
 
 #[test]
@@ -117,6 +171,7 @@ fn a_crash_loop_ends_failed_with_the_exit_code() {
     let st = r.pump(Duration::from_secs(20), |s| s["state"] == "Failed");
     assert_eq!(st["state"], "Failed", "{st}");
     assert!(st["last_error"].as_str().unwrap().contains("exit code 3"), "{st}");
+    assert_eq!(r.alerts(), [format!("{HOST_SOURCE}/failed.crashy")], "one host alert says so");
 }
 
 #[test]
@@ -197,15 +252,21 @@ fn a_view_line_over_the_cap_is_refused_before_parsing_the_view() {
 }
 
 #[test]
-fn a_job_memory_limit_restarts_the_plugin() {
+fn a_restarting_plugin_keeps_its_alerts_and_pill_until_it_is_revoked() {
     let mut r = rig("hungry", Options::default());
-    let dir = plugin_dir(&r.tmp, "hungry", &[], "startup");
-    r.host.add(&dir, r.clock.now()).unwrap();
-    r.pump(Duration::from_secs(10), |s| s["state"] == "Running");
+    let store = r.store();
+    let m = install(&store, "hp", &[]);
+    approve(&store, &m);
+    r.host.discover(r.clock.now());
+    r.pump(Duration::from_secs(10), |s| s["state"] == "Running" && s["alerts"] == json!(["hello-py"]));
     r.host.on_event(Event { key: Key { slot: 0, run: 1 }, input: Input::MemoryLimit }, r.clock.now());
     let st = r.status();
     assert_eq!((&st["state"], &st["restarts"]), (&json!("Restarting"), &json!(1)), "{st}");
     assert!(st["last_error"].as_str().unwrap().starts_with("memory limit of 256 MB"), "{st}");
+    assert_eq!((&st["alerts"], r.host.owner().plugin), (&json!(["hello-py"]), Some("hp")), "one crash must not drop them");
+    revoke(&store, "hp");
+    r.host.reload("hp", r.clock.now()).unwrap();
+    assert_eq!((r.alerts(), r.host.owner().plugin), (vec![], None), "revoked while it waited to restart");
 }
 
 /// hello-py installed in the rig's store as `id` (its example manifest: a `greeting` setting and
@@ -299,10 +360,12 @@ fn a_plugin_missing_a_required_secret_waits_without_restarts_and_starts_once_it_
     let st = r.pump(Duration::from_millis(500), |_| false);
     assert_eq!((&st["state"], &st["pid"], &st["restarts"], &st["last_error"]), (&json!("NeedsSettings"), &Value::Null, &json!(0), &json!("token: Required")), "{st}");
     assert_eq!(r.host.next_deadline(r.clock.now()), None, "no backoff timer");
+    assert_eq!(r.alerts(), [format!("{HOST_SOURCE}/settings.hp")]);
     store.secrets("hp").set("token", Some("tok-12345")).unwrap();
     r.host.settings_changed("hp", r.clock.now()).unwrap();
     let st = r.pump(Duration::from_secs(10), |s| s["state"] == "Running");
     assert_eq!((&st["state"], &st["restarts"]), (&json!("Running"), &json!(0)), "{st}");
+    assert!(!r.alerts().iter().any(|a| a.starts_with(HOST_SOURCE)), "running again: {:?}", r.alerts());
 }
 
 #[test]
@@ -363,7 +426,7 @@ fn the_users_mutes_and_quiet_hours_reach_the_alert_queue() {
     let quiet = shima_core::settings::QuietSpan { start: "22:00".into(), end: "07:00".into() };
     store.save_island_settings(&shima_core::settings::IslandSettings { quiet_hours: Some(quiet), crit_bypasses_quiet: false }).unwrap();
     // The island reads its settings when the host is created.
-    r.host = Host::new(StdBackend, r.host.sink.clone(), Options { store, ..Options::default() });
+    r.host = Host::new(StdBackend::default(), r.sink.clone(), Options { store, ..Options::default() });
     assert_eq!((r.host.alerts.config.quiet.map(|q| q.start_min), r.host.alerts.config.crit_bypasses_quiet), (Some(22 * 60), false));
     r.host.discover(r.clock.now());
     // hello-py raises its `hello-py` alert right after its first view: the prefix mute drops it.

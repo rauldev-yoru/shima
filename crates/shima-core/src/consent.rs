@@ -26,6 +26,50 @@ pub struct ConsentFile {
     pub plugins: BTreeMap<String, Record>,
 }
 
+/// The `open_uri` schemes the user confirmed in the island at their first use (decision Q6),
+/// for the approval they were confirmed under.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmed {
+    pub hash: String,
+    #[serde(rename = "approvedAt")]
+    pub approved_at_ms: i64,
+    pub schemes: Vec<String>,
+}
+
+/// The island's own `%LOCALAPPDATA%\Shima\schemes.json`, `{id: Confirmed}`. Only the island
+/// writes it, so a confirmation can't race shima-settings rewriting consent.json (and undo a
+/// revoke); an entry counts only while its hash and approval time match the plugin's consent
+/// record, so a revoke or a new approval forgets it without anyone touching this file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SchemeFile(pub BTreeMap<String, Confirmed>);
+
+impl SchemeFile {
+    /// A corrupt file confirms nothing (the island asks again).
+    pub fn parse(bytes: &[u8]) -> SchemeFile {
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    fn current(&self, id: &str, r: &Record) -> Option<&Confirmed> {
+        self.0.get(id).filter(|c| c.hash == r.hash && c.approved_at_ms == r.approved_at_ms)
+    }
+
+    /// `id`, approved as `r`, may open `scheme` without asking.
+    pub fn confirmed(&self, id: &str, r: &Record, scheme: &str) -> bool {
+        self.current(id, r).is_some_and(|c| c.schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)))
+    }
+
+    /// Remember the user's yes for `id` under its approval `r` (an entry of an older approval
+    /// starts over).
+    pub fn confirm(&mut self, id: &str, r: &Record, scheme: &str) {
+        let mut schemes = self.current(id, r).map(|c| c.schemes.clone()).unwrap_or_default();
+        if !schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
+            schemes.push(scheme.to_ascii_lowercase());
+        }
+        self.0.insert(id.into(), Confirmed { hash: r.hash.clone(), approved_at_ms: r.approved_at_ms, schemes });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consent {
     /// Never approved, or approved for a folder that no longer exists.
@@ -101,5 +145,18 @@ mod tests {
         c.revoke("demo");
         assert_eq!(c.decide(&old, Some("f1")), Consent::Pending);
         assert!(!c.set_enabled("demo", true));
+    }
+
+    #[test]
+    fn a_confirmed_scheme_lasts_only_as_long_as_the_approval_it_was_given_under() {
+        let m = parse(br#"{"id": "demo", "name": "Demo", "version": "1.0.0", "shimaApi": 1, "entry": "demo.exe", "uriSchemes": ["example"]}"#, "0.1.0").unwrap();
+        let mut c = ConsentFile::default();
+        c.approve(&m, "f1", 1);
+        let mut s = SchemeFile::parse(b"not json");
+        s.confirm("demo", &c.plugins["demo"], "Example");
+        assert!(s.confirmed("demo", &c.plugins["demo"], "example"));
+        assert_eq!(SchemeFile::parse(serde_json::to_string(&s).unwrap().as_bytes()), s);
+        c.approve(&m, "f1", 2);
+        assert!(!s.confirmed("demo", &c.plugins["demo"], "example"), "approved again (or revoked and approved): asked again");
     }
 }

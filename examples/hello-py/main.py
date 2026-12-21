@@ -1,12 +1,15 @@
 """Shima plugin in plain Python (stdlib only, no SDK): protocol v1 over stdio, see
 docs/plugin-protocol.md. A counter view every 2 s and one alert, cleared at the 3rd tick; the
-`greeting` setting (hot reload) and whether the `token` secret is set are shown in the view.
+`greeting` setting (hot reload) and whether the `token` secret is set are shown in the view; its
+"Reiniciar" button is a `command` (`action/invoke`) and it logs `host/visibility` on stderr.
 `--crash-after S` / `--hang-after S` exit with code 3 / stop answering, `--flood` sends requests
 and never reads stdin, `--spam` reads stdin normally but sends `log` notifications as fast as it
 can: they exercise supervision, the stdin write timeout and the host's input budget.
 `--probe-control-pipe` (Windows) sends `settings-changed hello` and `quit` to the island's control
-pipe and logs the answers on stderr: a plugin must be refused there."""
-import itertools, json, queue, sys, threading, time
+pipe and `open hello` to a running shima-settings window's hand-off pipe, and logs the answers on
+stderr: a plugin must be refused at both. `--swap-buttons` adds a "Cambiar orden" button that
+swaps the order of its two buttons, so a click on the same spot lands on the other one."""
+import itertools, json, os, queue, sys, threading, time
 
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8", newline="\n")  # stdout = protocol only, "\n" framing
@@ -54,6 +57,23 @@ def probe_control_pipe():  # one command per connection; the island serves one c
         else:
             answer = "no answer"
         print(f"PROBE {command} -> {answer}", file=sys.stderr, flush=True)
+    # The settings window the test opened before the island: its pipe is named after the data folder.
+    for _ in range(100):
+        names = [n for n in os.listdir("\\\\.\\pipe\\") if n.startswith("shima-settings-")]
+        if names:
+            break
+        time.sleep(0.05)
+    for name in names:
+        try:
+            with open("\\\\.\\pipe\\" + name, "r+b", buffering=0) as pipe:
+                pipe.write(b"open hello\n")
+                answer = pipe.readline().decode(errors="replace").strip()
+        except OSError as e:
+            answer = f"error {e.errno}"
+        print(f"PROBE settings open hello -> {answer}", file=sys.stderr, flush=True)
+
+
+swapped = False  # --swap-buttons: the order of the two buttons
 
 
 def publish():  # every update is the whole view; rev must grow
@@ -64,7 +84,12 @@ def publish():  # every update is the whole view; rev must grow
 
 def view(n):
     items = [{"k": "Contador", "v": str(n)}, {"k": "Secreto configurado", "v": "sí" if has_token else "no"}]
-    page = {"id": "main", "title": "Hello (Python)", "body": [{"type": "kv", "id": "count", "items": items}]}
+    reset = {"type": "button", "id": "reset", "text": "Reiniciar", "action": {"kind": "command", "id": "reset"}}
+    body = [{"type": "kv", "id": "count", "items": items}, reset]
+    if "--swap-buttons" in sys.argv:
+        swap = {"type": "button", "id": "swap", "text": "Cambiar orden", "action": {"kind": "command", "id": "swap"}}
+        body[1] = {"type": "stack", "id": "buttons", "dir": "h", "gap": "s", "children": [swap, reset] if swapped else [reset, swap]}
+    page = {"id": "main", "title": "Hello (Python)", "body": body}
     return {"shima": "view/1", "rev": rev, "pill": {"relevance": 10, "center": {"type": "text", "text": f"{greeting} · {n}"}}, "pages": [page]}
 
 
@@ -115,7 +140,8 @@ while True:
         if v == 1:
             SECRETS = "secrets" in msg["params"].get("capabilities", {})
             greeting = msg["params"].get("settings", {}).get("greeting", greeting)
-            send({"id": mid, "result": {"protocolVersion": 1, "capabilities": {"settingsHotReload": True}, "pluginInfo": {"name": "hello-py", "version": "0.1.0"}}})
+            caps = {"settingsHotReload": True, "hostVisibility": True}
+            send({"id": mid, "result": {"protocolVersion": 1, "capabilities": caps, "pluginInfo": {"name": "hello-py", "version": "0.1.0"}}})
         else:
             send({"id": mid, "error": {"code": -32602, "message": "unsupported protocol version", "data": {"supported": [1], "requested": v}}})
     elif method == "initialized":
@@ -131,6 +157,17 @@ while True:
     elif method == "settings/changed":
         settings(msg["params"])
         publish()
+    elif method == "host/visibility":
+        print(f"visible {msg['params'].get('visible')}", file=sys.stderr, flush=True)
+    elif method == "action/invoke" and msg["params"].get("id") == "reset":
+        count = 0
+        print("invoked reset", file=sys.stderr, flush=True)
+        publish()
+        send({"id": mid, "result": {}})
+    elif method == "action/invoke" and msg["params"].get("id") == "swap":
+        swapped = not swapped
+        publish()
+        send({"id": mid, "result": {}})
     elif method in ("ping", "shutdown"):
         send({"id": mid, "result": {} if method == "ping" else None})
     elif method is not None and mid is not None:  # unknown request; notifications and responses need nothing

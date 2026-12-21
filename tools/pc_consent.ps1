@@ -14,7 +14,9 @@
     0. hello is Pending although its old record is still in consent.json (a reinstalled plugin is
        never approved by a stale record, and the record is not deleted on its own);
        hello-probe, running inside its Job, sends `settings-changed hello` and `quit` to the
-       control pipe: both answered `denied`, the island lives on;
+       control pipe and `open hello` to a settings window opened (no-activate) before the island:
+       all three answered `denied`, the island lives on; then a PowerShell pipe squats the settings
+       window's pipe name: a new settings launch sends it nothing and opens its own window;
     1. hello is Pending and no hello.exe runs;
     2. the dev-only paths are refused: `shima-settings --approve` without a data folder (run with
        LOCALAPPDATA/APPDATA pointing into the throwaway folder, so even a broken refusal could not
@@ -30,7 +32,7 @@
        approving with the hash approved before (what a reviewer saw) is refused;
     7. approved again -> Running; quit -> no plugin process left, the island never took the
        foreground.
-  Prints parseable lines: ORPHAN, STARTED, PROBE_PIPE, PENDING, REFUSED_APPROVE, REFUSED_PLUGIN,
+  Prints parseable lines: ORPHAN, STARTED, PROBE_PIPE, SQUAT, PENDING, REFUSED_APPROVE, REFUSED_PLUGIN,
   APPROVE, NEEDS, SECRET_SET, SECRET, SET, HOTRELOAD, CHANGED, TOCTOU, REAPPROVED, QUIT, LEFT,
   FOREGROUND, CLEANUP. Plain
   ASCII on purpose (PowerShell 5.1 reads scripts without a BOM as ANSI): non-ASCII characters are
@@ -51,7 +53,6 @@ $fakeProfile = Join-Path $data 'fake-profile'
 $env:SHIMA_DATA_DIR = $data
 $secret = 'tok-' + [guid]::NewGuid().ToString('N')
 $si = [string][char]0xED          # i acute ("si")
-$dot = [string][char]0xB7         # middle dot of the pill text
 $utf8 = New-Object Text.UTF8Encoding $false
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -123,6 +124,12 @@ try {
   Copy-Item (Join-Path $root 'consent-src\hello-probe\*') $probeDir
   $probeApproved = Settings @('--approve', 'hello-probe')
 
+  # A settings window of this data folder (no-activate): hello-probe will ask it to open a plugin.
+  $env:WNL_NO_ACTIVATE = '1'
+  $win1 = Start-Process -FilePath $settingsExe -WorkingDirectory $root -PassThru
+  $pipeName = $null
+  [void](Until { $script:pipeName = [IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*\shima-settings-*' } | Select-Object -First 1; [bool]$script:pipeName } 20000)
+
   $proc = Start-Process -FilePath $Exe -WorkingDirectory $root -PassThru
   $sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
   while (-not $up -and $sw.ElapsedMilliseconds -lt 15000) { try { [void](Q 'ping'); $up = $true } catch { Start-Sleep -Milliseconds 100 } }
@@ -134,12 +141,26 @@ try {
   $h = Hello
   "ORPHAN first_approve=$($first.StartsWith('OK approve hello')) record_kept=$kept state=$($h.state) consent=$($h.consent)"
 
-  # The probe plugin asked the island to quit from inside its Job: refused, the island lives on.
+  # The probe plugin asked the island to quit and the settings window to open a plugin, from
+  # inside its Job: both refused, the island lives on.
   $probeLines = { @(if (Test-Path $probeLog) { Get-Content $probeLog -Encoding UTF8 | Where-Object { $_ -like '* stderr PROBE *' } }) }
-  $probed = Until { (& $probeLines).Count -ge 2 }
+  $probed = Until { (& $probeLines).Count -ge 3 }
   $lines = & $probeLines
   foreach ($l in $lines) { "PROBELOG $l" }
-  "PROBE_PIPE ok=$probed approved=$($probeApproved.StartsWith('OK')) lines=$($lines.Count) denied=$(@($lines | Where-Object { $_ -match 'denied' }).Count) island_alive=$(-not $proc.HasExited) hello_state=$((Hello).state)"
+  "PROBE_PIPE ok=$probed approved=$($probeApproved.StartsWith('OK')) lines=$($lines.Count) denied=$(@($lines | Where-Object { $_ -match 'denied' }).Count) island_alive=$(-not $proc.HasExited) hello_state=$((Hello).state) settings_pipe=$([bool]$pipeName)"
+
+  # Something else holds the settings pipe's name: a new launch hands it nothing and opens its own
+  # window.
+  Stop-Process -Id $win1.Id -Force -ErrorAction SilentlyContinue; [void]$win1.WaitForExit(5000)
+  $squat = New-Object IO.Pipes.NamedPipeServerStream(($pipeName -replace '^\\\\\.\\pipe\\', ''), [IO.Pipes.PipeDirection]::InOut, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
+  $conn = $squat.WaitForConnectionAsync()
+  $win2 = Start-Process -FilePath $settingsExe -WorkingDirectory $root -PassThru
+  $own = Until { $win2.Refresh(); -not $win2.HasExited -and $win2.MainWindowHandle -ne [IntPtr]::Zero } 20000
+  $got = -1
+  if ($conn.IsCompleted) { $buf = New-Object byte[] 64; $rd = $squat.ReadAsync($buf, 0, 64); if ($rd.Wait(1000)) { $got = $rd.Result } }
+  "SQUAT connected=$($conn.IsCompleted) bytes_to_squatter=$got own_window=$own"
+  Stop-Process -Id $win2.Id -Force -ErrorAction SilentlyContinue
+  $squat.Dispose()
   $h = Hello
   "PENDING state=$($h.state) consent=$($h.consent) pid=$($h.pid) running_hello=$((Ours).Count)"
 
@@ -175,15 +196,15 @@ try {
   $blob = Join-Path $data 'Local\secrets\hello\token.bin'
   $blobText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($blob))
   $h = Hello; $pid1 = $h.pid
-  "SECRET ok=$ok state=$($h.state) pid=$pid1 restarts=$($h.restarts) greeting_default=$($v.Contains("Hola $dot")) shown_yes=$($v -match ('Secreto configurado"[^}]*"v":"s' + $si + '"')) value_in_view=$($v.Contains($secret)) logs=$($logs.Count) value_in_logs=$inLogs blob_bytes=$((Get-Item $blob).Length) plaintext_in_blob=$($blobText.Contains($secret))"
+  "SECRET ok=$ok state=$($h.state) pid=$pid1 restarts=$($h.restarts) greeting_default=$($v.Contains('"v":"Hola"')) shown_yes=$($v -match ('Secreto configurado"[^}]*"v":"s' + $si + '"')) value_in_view=$($v.Contains($secret)) logs=$($logs.Count) value_in_logs=$inLogs blob_bytes=$((Get-Item $blob).Length) plaintext_in_blob=$($blobText.Contains($secret))"
 
   "SET $(Settings @('--set', 'hello', 'greeting', 'Buenas'))"
-  $ok = Until { (View).Contains("Buenas $dot") }
+  $ok = Until { (View).Contains('"v":"Buenas"') }
   $h = Hello
-  "HOTRELOAD ok=$ok shown=$((View).Contains("Buenas $dot")) pid_same=$($h.pid -eq $pid1) restarts=$($h.restarts) hot_reload=$($h.hot_reload)"
+  "HOTRELOAD ok=$ok shown=$((View).Contains('"v":"Buenas"')) pid_same=$($h.pid -eq $pid1) restarts=$($h.restarts) hot_reload=$($h.hot_reload)"
 
   $m = [IO.File]::ReadAllText($manifestPath, $utf8) | ConvertFrom-Json
-  $m.permissions = @($m.permissions) + 'clipboard.write'
+  $m.permissions = @($m.permissions) + 'media'
   [IO.File]::WriteAllText($manifestPath, ($m | ConvertTo-Json -Depth 10), $utf8)
   $r = Q 'reload hello'
   $ok = Until { (Hello).state -eq 'Pending' }
@@ -218,6 +239,8 @@ try {
     if (-not $proc.WaitForExit(8000)) { "KILLED pid=$($proc.Id)"; $proc.Kill() }
   }
   foreach ($c in @(Ours) + @(Probes)) { "KILLED plugin pid=$($c.ProcessId)"; Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+  # The settings windows this run opened (normally closed already).
+  foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='shima-settings.exe'" | Where-Object { $_.ExecutablePath -like "$root\*" })) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Milliseconds 300
   Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
   "CLEANUP data_removed=$(-not (Test-Path $data))"

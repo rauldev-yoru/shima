@@ -1,7 +1,8 @@
 //! Plugin host: discovers the installed plugins (`shima_store`), runs the ones the user approved
 //! (consent bound to the manifest's hash; `--plugin <dir>` loads a dev plugin without consent)
 //! each in its own process through a [`Backend`] (Windows: Job Object per plugin; elsewhere: the
-//! `std::process` stand-in used by the tests), speaks protocol v1 through `shima_core::session`,
+//! `std::process` stand-in used by the tests), and the built-in plugins on threads of their own
+//! ([`inproc`], same messages and rules), speaks protocol v1 through `shima_core::session`,
 //! applies `ui/update` / `alert/*`, answers `secrets/*` for declared keys, hands settings over in
 //! `initialize` and `settings/changed`, and supervises (restart backoff, Failed after a crash
 //! loop, hang kill, ordered shutdown, reload when consent or settings change).
@@ -14,6 +15,7 @@
 //! starve input, paint or timers. Plugin identity always comes from the slot (the transport),
 //! never from anything the plugin sends.
 
+pub mod inproc;
 pub mod log;
 #[cfg(not(windows))]
 pub mod spawn_std;
@@ -21,6 +23,7 @@ pub mod spawn_std;
 pub mod spawn_win;
 
 use crate::strings;
+use inproc::{BuiltinChild, Run};
 use log::SharedLog;
 use serde_json::{Value, json};
 use shima_core::alerts::{AlertQueue, MuteFor, MuteRule, Raise};
@@ -32,7 +35,7 @@ use shima_core::pill::{Owner, PillBoard};
 use shima_core::protocol::{self as p, Code, Frame, Incoming, InitializeParams, RpcError};
 use shima_core::rate::{SECRET_WRITES_PER_MINUTE, TokenBucket, UpdateLimiter, secret_write_bucket};
 use shima_core::session::{Event as SessionEvent, Session, Timeouts};
-use shima_core::settings::{MAX_SECRET_BYTES, PluginSettings};
+use shima_core::settings::{MAX_SECRET_BYTES, PluginSettings, rank_in};
 use shima_core::supervise::{Next, Policy, Supervisor};
 use shima_core::validate::{self, Invalid, MAX_VIEW_BYTES};
 use shima_core::view::{Action, AlertSpec, IconRef, Severity, Tone, View};
@@ -65,6 +68,10 @@ pub const DRAIN_BATCH: usize = 64;
 /// A plugin's monochrome icon in its folder, drawn tinted in its tab.
 pub const ICON_FILE: &str = "icon.svg";
 pub const MAX_ICON_BYTES: u64 = 8 * 1024;
+
+/// A hung built-in's thread can't be killed, only left behind: with this many of them still
+/// running it is Failed and never started again (each retry would leave one more).
+pub const MAX_HUNG_THREADS: usize = 2;
 
 /// Source of the host's own alerts (a plugin failed or needs settings). Not a valid plugin id, so
 /// no plugin can raise or clear them.
@@ -266,21 +273,61 @@ pub trait Backend: Send + 'static {
     fn spawn(&self, key: Key, spec: &SpawnSpec, sink: &Sink, log: &SharedLog) -> std::io::Result<Self::Child>;
 }
 
+/// What a start runs: a plugin's program, or a built-in's body.
+enum Launch {
+    Program { program: PathBuf, args: Vec<String>, dir: PathBuf, limits: Limits },
+    Builtin { id: String, run: Run },
+}
+
 /// One start for the spawner thread.
 struct Job {
     key: Key,
-    program: PathBuf,
-    args: Vec<String>,
-    dir: PathBuf,
-    limits: Limits,
+    launch: Launch,
     budget: Budget,
     log: SharedLog,
 }
 
-type Spawned<C> = Arc<Mutex<Vec<(Key, std::io::Result<C>)>>>;
+/// A running plugin: a process from the [`Backend`], or a built-in on its own thread.
+pub enum Proc<C> {
+    Process(C),
+    Builtin(BuiltinChild),
+}
+
+impl<C: Child> Proc<C> {
+    fn inner(&mut self) -> &mut dyn Child {
+        match self {
+            Proc::Process(c) => c,
+            Proc::Builtin(b) => b,
+        }
+    }
+}
+
+impl<C: Child> Child for Proc<C> {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Proc::Process(c) => c.pid(),
+            Proc::Builtin(b) => b.pid(),
+        }
+    }
+
+    fn send(&mut self, line: &str) -> std::io::Result<()> {
+        self.inner().send(line)
+    }
+
+    fn close_stdin(&mut self) {
+        self.inner().close_stdin();
+    }
+
+    fn kill(&mut self, wait_ms: u32) -> Option<i64> {
+        self.inner().kill(wait_ms)
+    }
+}
+
+type Spawned<C> = Arc<Mutex<Vec<(Key, std::io::Result<Proc<C>>)>>>;
 
 /// Starts run on their own thread so a held `CreateProcessW` never freezes the island; each
-/// result waits in `done` and is announced by one [`Input::Spawned`].
+/// result waits in `done` and is announced by one [`Input::Spawned`]. Built-ins start there too,
+/// so they reach the host by the same path as any plugin.
 struct Spawner<C> {
     jobs: mpsc::Sender<Job>,
     done: Spawned<C>,
@@ -294,8 +341,13 @@ impl<C: Send + 'static> Spawner<C> {
         // Without the thread every send fails and each start ends as a failed spawn.
         let _ = std::thread::Builder::new().name("plugin-spawner".into()).spawn(move || {
             for j in rx {
-                let spec = SpawnSpec { program: &j.program, args: &j.args, dir: &j.dir, limits: j.limits, budget: j.budget };
-                let r = backend.spawn(j.key, &spec, &sink, &j.log);
+                let r = match &j.launch {
+                    Launch::Program { program, args, dir, limits } => {
+                        let spec = SpawnSpec { program, args, dir, limits: *limits, budget: j.budget };
+                        backend.spawn(j.key, &spec, &sink, &j.log).map(Proc::Process)
+                    }
+                    Launch::Builtin { id, run } => inproc::spawn(j.key, id, *run, j.budget, &sink, &j.log).map(Proc::Builtin),
+                };
                 if let Ok(mut d) = out.lock() {
                     d.push((j.key, r));
                 }
@@ -305,7 +357,7 @@ impl<C: Send + 'static> Spawner<C> {
         Spawner { jobs, done }
     }
 
-    fn take(&self, key: Key) -> Option<std::io::Result<C>> {
+    fn take(&self, key: Key) -> Option<std::io::Result<Proc<C>>> {
         let mut d = self.done.lock().ok()?;
         let i = d.iter().position(|(k, _)| *k == key)?;
         Some(d.remove(i).1)
@@ -313,7 +365,8 @@ impl<C: Send + 'static> Spawner<C> {
 }
 
 pub trait Child {
-    fn pid(&self) -> u32;
+    /// The plugin's own process; `None` for a built-in (it runs in the island's process).
+    fn pid(&self) -> Option<u32>;
     /// Write one line, waiting at most [`WRITE_TIMEOUT_MS`] for pipe space
     /// (`ErrorKind::TimedOut` past it).
     fn send(&mut self, line: &str) -> std::io::Result<()>;
@@ -321,6 +374,36 @@ pub trait Child {
     /// End the process tree. Waits up to `wait_ms` only for a process that is already exiting,
     /// to report its own exit code; a killed one reports `None`.
     fn kill(&mut self, wait_ms: u32) -> Option<i64>;
+}
+
+/// What a plugin writes on its way to the UI thread (a process's stdout reader, a built-in's
+/// output): its [`Budget`], then the [`Inbox`].
+pub struct Gate {
+    key: Key,
+    sink: Sink,
+    throttle: Throttle,
+}
+
+impl Gate {
+    pub fn new(key: Key, sink: &Sink, budget: Budget) -> Self {
+        Gate { key, sink: sink.clone(), throttle: Throttle::new(budget) }
+    }
+
+    /// Hand one frame (or the end) over, sleeping while over budget; `false` once the plugin
+    /// stayed over it for too long ([`Input::Flooding`] sent): stop reading it.
+    pub fn pass(&mut self, i: Incoming) -> bool {
+        let bytes = match &i {
+            Incoming::Frame(Frame::Line(l)) => l.len(),
+            Incoming::Frame(Frame::Oversize) => p::MAX_LINE,
+            Incoming::Eof => 0,
+        };
+        if bytes > 0 && !self.throttle.take(bytes) {
+            (self.sink)(Event { key: self.key, input: Input::Flooding });
+            return false;
+        }
+        (self.sink)(Event { key: self.key, input: Input::Stdout(i) });
+        true
+    }
 }
 
 /// stdout -> framed events, stderr -> the plugin log, each on its own small thread and each
@@ -334,21 +417,8 @@ pub fn spawn_readers(
     sink: &Sink,
     log: &SharedLog,
 ) -> std::io::Result<()> {
-    let sink = sink.clone();
-    let mut throttle = Throttle::new(budget);
-    p::spawn_reader("plugin-stdout", stdout, move |i| {
-        let bytes = match &i {
-            Incoming::Frame(Frame::Line(l)) => l.len(),
-            Incoming::Frame(Frame::Oversize) => p::MAX_LINE,
-            Incoming::Eof => 0,
-        };
-        if bytes > 0 && !throttle.take(bytes) {
-            sink(Event { key, input: Input::Flooding });
-            return false;
-        }
-        sink(Event { key, input: Input::Stdout(i) });
-        true
-    })?;
+    let mut gate = Gate::new(key, sink, budget);
+    p::spawn_reader("plugin-stdout", stdout, move |i| gate.pass(i))?;
     let log = log.clone();
     let mut throttle = Throttle::new(Budget { flood_after_ms: u64::MAX, ..budget });
     p::spawn_reader("plugin-stderr", stderr, move |i| {
@@ -476,29 +546,43 @@ pub struct Options {
     pub budget: Budget,
     /// Plugins, consent, settings, secrets and logs.
     pub store: Store,
+    /// Plugins compiled into Shima, loaded by [`Host::discover`] (the island passes
+    /// `crate::builtin::all()`).
+    pub builtins: Vec<Builtin>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { timeouts: Timeouts::default(), policy: Policy::default(), budget: Budget::default(), store: Store::from_env() }
+        Options { timeouts: Timeouts::default(), policy: Policy::default(), budget: Budget::default(), store: Store::from_env(), builtins: Vec::new() }
     }
 }
 
-/// How a plugin's consent stands; `Dev` = loaded with `--plugin`, which bypasses consent.
+/// A plugin compiled into Shima: its embedded manifest and the body its thread runs.
+#[derive(Clone, Debug)]
+pub struct Builtin {
+    pub manifest: Manifest,
+    pub run: Run,
+}
+
+/// How a plugin's consent stands; `Dev` = loaded with `--plugin`, which bypasses consent;
+/// `Builtin` = part of Shima (no consent), on unless the user turned it off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trust {
     Dev,
+    Builtin { enabled: bool },
     Installed(Consent),
 }
 
 impl Trust {
     fn runs(self) -> bool {
-        matches!(self, Trust::Dev | Trust::Installed(Consent::Approved))
+        matches!(self, Trust::Dev | Trust::Builtin { enabled: true } | Trust::Installed(Consent::Approved))
     }
 
     fn as_str(self) -> &'static str {
         match self {
             Trust::Dev => "dev",
+            Trust::Builtin { enabled: true } => "builtin",
+            Trust::Builtin { enabled: false } => "disabled",
             Trust::Installed(Consent::Pending) => "pending",
             Trust::Installed(Consent::Changed) => "changed",
             Trust::Installed(Consent::Disabled) => "disabled",
@@ -508,7 +592,10 @@ impl Trust {
 }
 
 struct Slot<C> {
+    /// The plugin folder (empty for a built-in).
     dir: PathBuf,
+    /// A built-in's body (runs on a thread of the island instead of a process).
+    builtin: Option<Run>,
     manifest: Manifest,
     trust: Trust,
     /// Stored values and mutes (`settings.json`).
@@ -541,6 +628,33 @@ struct Slot<C> {
     svg: Option<Arc<[u8]>>,
     /// `open_uri` schemes confirmed for a dev plugin (installed ones keep them in consent.json).
     dev_schemes: Vec<String>,
+    /// A built-in's threads that outlived their kill.
+    hung: Vec<std::thread::JoinHandle<i32>>,
+}
+
+impl<C: Child> Slot<Proc<C>> {
+    /// Kill `c` (see [`Child::kill`]), keeping a built-in's thread that is still running.
+    fn end(&mut self, mut c: Proc<C>, wait_ms: u32) -> Option<i64> {
+        let code = c.kill(wait_ms);
+        if let Proc::Builtin(b) = &mut c
+            && let Some(t) = b.left_running()
+        {
+            self.hung.push(t);
+        }
+        code
+    }
+
+    /// Kill the running plugin, if any.
+    fn end_child(&mut self, wait_ms: u32) -> Option<i64> {
+        let c = self.child.take()?;
+        self.end(c, wait_ms)
+    }
+
+    /// This built-in's threads still running after their kill.
+    fn hung_threads(&mut self) -> usize {
+        self.hung.retain(|t| !t.is_finished());
+        self.hung.len()
+    }
 }
 
 impl<C> Slot<C> {
@@ -567,11 +681,13 @@ pub struct Changes {
 pub struct Host<B: Backend> {
     spawner: Spawner<B::Child>,
     opts: Options,
-    slots: Vec<Slot<B::Child>>,
+    slots: Vec<Slot<Proc<B::Child>>>,
     /// Alerts of every plugin, keyed by the slot's plugin id, plus the host's own.
     pub alerts: AlertQueue,
     pills: PillBoard,
     changes: Changes,
+    /// Every loaded plugin in the user's order (island settings, as shima-settings shows it).
+    order: Vec<String>,
 }
 
 impl<B: Backend> Host<B> {
@@ -579,7 +695,28 @@ impl<B: Backend> Host<B> {
     pub fn new(backend: B, sink: Sink, opts: Options) -> Self {
         let alerts = AlertQueue::new(opts.store.island_settings().queue_config());
         let spawner = Spawner::new(backend, sink);
-        Host { spawner, opts, slots: Vec::new(), alerts, pills: PillBoard::default(), changes: Changes::default() }
+        Host { spawner, opts, slots: Vec::new(), alerts, pills: PillBoard::default(), changes: Changes::default(), order: Vec::new() }
+    }
+
+    /// A plugin's place in the user's order (1 = first): it breaks ties on the pill and, at the
+    /// same severity, on the banner. The host's own alerts (and the dev pipe's) are 0.
+    pub fn rank(&self, plugin: &str) -> u32 {
+        rank_in(&self.order, plugin)
+    }
+
+    /// Read the user's order again (after a plugin was added or the island settings changed)
+    /// and apply it to the pill and to the live alerts.
+    fn reorder(&mut self) {
+        let (installed, builtins) = shima_core::settings::split_builtins(self.slots.iter().map(|s| (s.manifest.id.as_str(), s.builtin.is_some())));
+        let order = self.opts.store.island_settings().order(&installed, &builtins);
+        if order == self.order {
+            return;
+        }
+        self.order = order;
+        self.pills.set_order(&self.order);
+        let order = &self.order;
+        self.alerts.rerank(|p| rank_in(order, p));
+        self.touch();
     }
 
     /// Something the island draws changed (besides a view).
@@ -595,17 +732,23 @@ impl<B: Backend> Host<B> {
     /// start now, `onDemand` ones on [`Self::demand`].
     pub fn add(&mut self, dir: &Path, now: Now) -> Result<(), String> {
         let manifest = load_manifest(dir)?;
-        self.add_slot(dir, manifest, Trust::Dev, now)
+        self.add_slot(dir, None, manifest, Trust::Dev, now)
     }
 
-    /// Every installed plugin; only the approved ones start. Returns the unusable folders.
+    /// The built-in plugins (on unless the user turned them off) and every installed plugin;
+    /// only the approved ones start. Returns the unusable folders.
     pub fn discover(&mut self, now: Now) -> Vec<String> {
+        for b in self.opts.builtins.clone() {
+            let trust = self.builtin_trust(&b.manifest.id);
+            // Ids are unique among built-ins: this can't fail.
+            let _ = self.add_slot(Path::new(""), Some(b.run), b.manifest, trust, now);
+        }
         let consent = self.opts.store.consent();
         let mut errors = Vec::new();
         for d in self.opts.store.discover() {
             let added = d.manifest.and_then(|m| {
                 let trust = Trust::Installed(consent.decide(&m, d.folder.as_deref()));
-                self.add_slot(&d.dir, m, trust, now)
+                self.add_slot(&d.dir, None, m, trust, now)
             });
             if let Err(e) = added {
                 errors.push(format!("{}: {e}", d.dir.display()));
@@ -614,16 +757,33 @@ impl<B: Backend> Host<B> {
         errors
     }
 
-    fn add_slot(&mut self, dir: &Path, manifest: Manifest, trust: Trust, now: Now) -> Result<(), String> {
+    fn builtin_trust(&self, id: &str) -> Trust {
+        Trust::Builtin { enabled: !self.opts.store.island_settings().disabled_builtins.iter().any(|d| d == id) }
+    }
+
+    /// `rescan` from shima-settings ("Buscar plugins"): plugin folders added since the island
+    /// started are loaded (Pending until approved) and loaded ones whose folder is gone stop (their
+    /// records stay, listed as orphans by shima-settings).
+    pub fn rescan(&mut self, now: Now) -> Result<(), String> {
+        let found: Vec<String> = self.opts.store.discover().into_iter().filter_map(|d| d.manifest.ok().map(|m| m.id)).collect();
+        let gone = self.slots.iter().filter(|s| matches!(s.trust, Trust::Installed(_)) && !found.contains(&s.manifest.id)).map(|s| s.manifest.id.clone());
+        let new = found.iter().filter(|id| !self.loaded(id)).cloned();
+        let ids: Vec<String> = gone.chain(new).collect();
+        let errors: Vec<String> = ids.iter().filter_map(|id| self.reload(id, now).err()).collect();
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+
+    fn add_slot(&mut self, dir: &Path, builtin: Option<Run>, manifest: Manifest, trust: Trust, now: Now) -> Result<(), String> {
         if self.slots.iter().any(|s| s.manifest.id == manifest.id) {
             return Err(format!("plugin id {:?} loaded twice", manifest.id));
         }
         let log = log::RotatingLog::open(&self.opts.store.logs_dir(), &manifest.id);
         let startup = manifest.activation == Activation::Startup;
         let settings = self.opts.store.plugin_settings(&manifest.id);
-        let svg = load_icon(dir);
+        let svg = builtin.is_none().then(|| load_icon(dir)).flatten();
         self.slots.push(Slot {
             dir: dir.to_path_buf(),
+            builtin,
             manifest,
             trust,
             settings,
@@ -648,8 +808,10 @@ impl<B: Backend> Host<B> {
             wants_visibility: false,
             svg,
             dev_schemes: Vec::new(),
+            hung: Vec::new(),
         });
         self.settle(self.slots.len() - 1, now);
+        self.reorder();
         self.touch();
         Ok(())
     }
@@ -660,7 +822,7 @@ impl<B: Backend> Host<B> {
         let s = &self.slots[i];
         let state = match s.trust {
             Trust::Installed(Consent::Pending | Consent::Changed) => State::Pending,
-            Trust::Installed(Consent::Disabled) => State::Disabled,
+            Trust::Installed(Consent::Disabled) | Trust::Builtin { enabled: false } => State::Disabled,
             _ if s.demanded => return self.start(i, now),
             _ => State::Stopped,
         };
@@ -678,6 +840,9 @@ impl<B: Backend> Host<B> {
     }
 
     fn start(&mut self, i: usize, now: Now) {
+        if self.hung_out(i, None, now) {
+            return;
+        }
         let store = self.opts.store.clone();
         let s = &mut self.slots[i];
         s.run += 1;
@@ -692,21 +857,31 @@ impl<B: Backend> Host<B> {
             let (title, body) = (strings::needs_settings(l, &s.manifest.name), strings::open_settings(l));
             return self.host_alert(i, "settings", "Settings", (title, body), now);
         }
-        let program = match resolve_program(&s.manifest, &s.dir) {
-            Ok(p) => p,
-            Err(e) => return self.fail(i, e.to_string(), now),
+        let launch = match s.builtin {
+            Some(run) => Launch::Builtin { id: s.manifest.id.clone(), run },
+            None => {
+                let program = match resolve_program(&s.manifest, &s.dir) {
+                    Ok(p) => p,
+                    Err(e) => return self.fail(i, e.to_string(), now),
+                };
+                let units = command_line_units(&program.to_string_lossy(), &s.manifest.entry.args);
+                if units > MAX_COMMAND_LINE {
+                    return self.fail(i, format!("command line of {units} UTF-16 units with {} (Windows allows {MAX_COMMAND_LINE})", program.display()), now);
+                }
+                Launch::Program { program, args: s.manifest.entry.args.clone(), dir: s.dir.clone(), limits: s.manifest.limits }
+            }
         };
-        let units = command_line_units(&program.to_string_lossy(), &s.manifest.entry.args);
-        if units > MAX_COMMAND_LINE {
-            return self.fail(i, format!("command line of {units} UTF-16 units with {} (Windows allows {MAX_COMMAND_LINE})", program.display()), now);
-        }
         // Known secrets never reach the log: set before the stderr reader starts (in spawn).
         for v in store.secrets(&s.manifest.id).values(s.manifest.settings.secret_keys()) {
             log::add_secret(&s.log, &v);
         }
         let key = Key { slot: i, run: s.run };
-        let job = Job { key, program, args: s.manifest.entry.args.clone(), dir: s.dir.clone(), limits: s.manifest.limits, budget: self.opts.budget, log: s.log.clone() };
-        log::write(&s.log, "host", &format!("spawning {}", job.program.display()));
+        let what = match &launch {
+            Launch::Program { program, .. } => program.display().to_string(),
+            Launch::Builtin { id, .. } => format!("built-in {id}"),
+        };
+        log::write(&s.log, "host", &format!("spawning {what}"));
+        let job = Job { key, launch, budget: self.opts.budget, log: s.log.clone() };
         (s.spawning, s.state) = (true, State::Starting);
         s.early.clear();
         self.touch();
@@ -724,15 +899,16 @@ impl<B: Backend> Host<B> {
         let s = &mut self.slots[i];
         if key.run != s.run || !s.spawning {
             // Stopped or restarted while it was being created: that process is not wanted.
-            if let Ok(mut c) = result {
-                c.kill(0);
+            if let Ok(c) = result {
+                s.end(c, 0);
             }
             return;
         }
         s.spawning = false;
         match result {
             Ok(child) => {
-                log::write(&s.log, "host", &format!("started pid {}", child.pid()));
+                let at = child.pid().map_or_else(|| "on its thread".into(), |pid| format!("pid {pid}"));
+                log::write(&s.log, "host", &format!("started {at}"));
                 s.child = Some(child);
             }
             Err(e) => return self.crashed(i, format!("spawn failed: {e}"), now, 0),
@@ -808,9 +984,7 @@ impl<B: Backend> Host<B> {
     /// Never retried (missing program, incompatible protocol, crash loop).
     fn fail(&mut self, i: usize, why: String, now: Now) {
         let s = &mut self.slots[i];
-        if let Some(mut c) = s.child.take() {
-            c.kill(0);
-        }
+        s.end_child(0);
         log::write(&s.log, "host", &format!("failed: {why}"));
         (s.session, s.restart_at, s.kill_at, s.state, s.last_error) = (None, None, None, State::Failed, Some(why));
         let l = strings::lang();
@@ -828,12 +1002,16 @@ impl<B: Backend> Host<B> {
             return self.stopped(i, wait_ms, now);
         }
         let s = &mut self.slots[i];
-        let code = s.child.take().and_then(|mut c| c.kill(wait_ms));
+        let code = s.end_child(wait_ms);
         let why = match code {
             Some(c) => format!("{why} (exit code {c})"),
             None => why,
         };
         s.session = None;
+        if self.hung_out(i, Some(&why), now) {
+            return;
+        }
+        let s = &mut self.slots[i];
         match s.sup.crashed(now.mono) {
             Next::RestartAt(t) => {
                 log::write(&s.log, "host", &format!("{why}; restart in {} ms", t - now.mono));
@@ -845,6 +1023,18 @@ impl<B: Backend> Host<B> {
                 self.fail(i, why, now);
             }
         }
+    }
+
+    /// A built-in with [`MAX_HUNG_THREADS`] threads still running goes Failed instead of
+    /// starting again (`why`: what just took it down); `true` when it did.
+    fn hung_out(&mut self, i: usize, why: Option<&str>, now: Now) -> bool {
+        let n = self.slots[i].hung_threads();
+        if n < MAX_HUNG_THREADS {
+            return false;
+        }
+        let hung = format!("built-in hung: {n} of its threads never ended");
+        self.fail(i, why.map_or_else(|| hung.clone(), |w| format!("{w}; {hung}")), now);
+        true
     }
 
     /// Write one line to the plugin; `false` when the write timed out and the plugin was taken
@@ -947,7 +1137,8 @@ impl<B: Backend> Host<B> {
             }
             "alert/raise" => {
                 let mutes = s.settings.live_mutes(now.wall);
-                let r = answer_alert(&s.manifest, &params, |spec| self.alerts.raise(&id, 0, spec, &mutes, now.wall));
+                let rank = rank_in(&self.order, &id);
+                let r = answer_alert(&s.manifest, &params, |spec| self.alerts.raise(&id, rank, spec, &mutes, now.wall));
                 self.touch();
                 r
             }
@@ -1039,7 +1230,7 @@ impl<B: Backend> Host<B> {
 
     fn stopped(&mut self, i: usize, wait_ms: u32, now: Now) {
         let s = &mut self.slots[i];
-        let code = s.child.take().and_then(|mut c| c.kill(wait_ms));
+        let code = s.end_child(wait_ms);
         log::write(&s.log, "host", &format!("stopped (exit code {})", code.map_or("?".into(), |c| c.to_string())));
         (s.session, s.kill_at, s.restart_at, s.state) = (None, None, None, State::Stopped);
         let after = s.after_stop.take();
@@ -1109,7 +1300,7 @@ impl<B: Backend> Host<B> {
         let s = &mut self.slots[i];
         (s.manifest, s.trust, s.settings, s.last_error) = (m, trust, settings, None);
         s.sup = Supervisor::new(self.opts.policy);
-        s.svg = load_icon(&s.dir);
+        s.svg = s.builtin.is_none().then(|| load_icon(&s.dir)).flatten();
         s.dev_schemes.clear();
         // Failed or waiting for settings no more (it gets a fresh try, or doesn't run at all).
         self.clear_host_alerts(i);
@@ -1141,11 +1332,18 @@ impl<B: Backend> Host<B> {
         let i = self.slots.iter().position(|s| s.manifest.id == id);
         match (i, found) {
             (Some(i), _) if self.slots[i].trust == Trust::Dev => Err(format!("{id} is a dev plugin (--plugin)")),
+            (Some(i), _) if self.slots[i].builtin.is_some() => {
+                let trust = self.builtin_trust(id);
+                log::write(&self.slots[i].log, "host", &format!("reload: {}", trust.as_str()));
+                let m = self.slots[i].manifest.clone();
+                self.replace_after_stop(i, m, trust, now);
+                Ok(())
+            }
             (None, None) => Err(format!("{id} is not installed")),
             (None, Some(d)) => {
                 let m = d.manifest?;
                 let trust = Trust::Installed(self.opts.store.consent().decide(&m, d.folder.as_deref()));
-                self.add_slot(&d.dir, m, trust, now)
+                self.add_slot(&d.dir, None, m, trust, now)
             }
             (Some(i), found) => {
                 let (m, trust, why) = match found.map(|d| (d.manifest, d.folder)) {
@@ -1202,16 +1400,19 @@ impl<B: Backend> Host<B> {
         Ok(())
     }
 
-    /// `island-settings`: the island's own settings (quiet hours) changed.
+    /// `island-settings`: the island's own settings (quiet hours, the plugin order) changed.
     pub fn island_settings(&mut self) {
         self.alerts.config = self.opts.store.island_settings().queue_config();
+        self.reorder();
     }
 
-    /// The approved (or dev) plugins as the island draws them: one tab each.
+    /// The approved (or dev) plugins and the enabled built-ins as the island draws them: one tab
+    /// each, in the user's order.
     pub fn faces(&self) -> Vec<Face<'_>> {
-        self.slots
-            .iter()
-            .filter(|s| s.trust.runs())
+        let mut shown: Vec<&Slot<_>> = self.slots.iter().filter(|s| s.trust.runs()).collect();
+        shown.sort_by_key(|s| self.rank(&s.manifest.id));
+        shown
+            .into_iter()
             .map(|s| Face {
                 id: &s.manifest.id,
                 name: &s.manifest.name,
@@ -1373,8 +1574,10 @@ impl<B: Backend> Host<B> {
                     "name": s.manifest.name,
                     "version": s.manifest.version,
                     "consent": s.trust.as_str(),
+                    "builtin": s.builtin.is_some(),
+                    "rank": self.rank(&s.manifest.id),
                     "state": s.state.as_str(),
-                    "pid": s.child.as_ref().map(|c| c.pid()),
+                    "pid": s.child.as_ref().and_then(Child::pid),
                     "restarts": s.sup.restarts,
                     "last_backoff_ms": s.sup.last_backoff_ms,
                     "last_error": s.last_error,

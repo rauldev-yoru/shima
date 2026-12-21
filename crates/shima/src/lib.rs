@@ -4,7 +4,9 @@
 //!   choice, command line), tested on Linux. Views, layout, alerts and the plugin protocol live
 //!   in `shima-core`.
 //! * [`host`]: the plugin host (processes, supervision, logs); a Job Object backend on Windows
-//!   and a `std::process` stand-in elsewhere, so its logic is tested on Linux.
+//!   and a `std::process` stand-in elsewhere, so its logic is tested on Linux; built-in plugins
+//!   run on threads through its in-process transport.
+//! * [`builtin`]: the plugins compiled into Shima (the clock), on the same SDK as any plugin.
 //! * [`ui`]: what the island shows (pill, tabs, banner, scheme question), what clicks do and the
 //!   mouse's hover intent, portable and tested on Linux; [`strings`]: the island's own words.
 //! * [`check`]: `--plugin-check`, the protocol conformance runner (any OS).
@@ -12,6 +14,7 @@
 //!   and `--selftest`.
 //! * Settings run in the separate `shima-settings.exe` (egui), so this process never links egui.
 
+pub mod builtin;
 pub mod check;
 pub mod host;
 #[cfg(windows)]

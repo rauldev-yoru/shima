@@ -61,6 +61,12 @@
        "type": "time",
        "format": "clock",
        "style": "title"
+      },
+      {
+       "type": "time",
+       "format": "date",
+       "style": "footnote",
+       "tone": "secondary"
       }
      ]
     }

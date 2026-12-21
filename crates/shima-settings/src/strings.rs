@@ -14,6 +14,16 @@ pub const NAV_PLUGINS: &str = "Plugins";
 pub const NAV_ISLAND: &str = "Isla";
 
 pub const NO_PLUGINS: &str = "No hay plugins instalados. Copia la carpeta de un plugin en:";
+pub const RESCAN: &str = "Buscar plugins";
+pub const RESCAN_DONE: &str = "Lista actualizada; la isla cargó los plugins nuevos.";
+pub const RESCAN_OFF: &str = "Lista actualizada. Shima no está corriendo: los cargará al iniciar.";
+pub const RESCAN_BUSY: &str = "Lista actualizada; la isla está ocupada y cargará los plugins nuevos en cuanto se libere.";
+pub const RESCAN_ERROR: &str = "Lista actualizada, pero la isla no pudo cargar los plugins nuevos.";
+pub const BUILTIN: &str = "Integrado";
+pub const BUILTIN_HINT: &str = "Viene con Shima: no necesita aprobación y no se puede quitar, solo desactivar.";
+pub const MOVE_UP: &str = "Subir";
+pub const MOVE_DOWN: &str = "Bajar";
+pub const ORDER_HINT: &str = "El orden de la lista decide quién gana la pastilla y, a igual gravedad, qué alerta se muestra primero.";
 pub const SELECT_PLUGIN: &str = "Elige un plugin de la lista.";
 
 pub const STATE_INVALID: &str = "Manifiesto inválido";
@@ -24,6 +34,7 @@ pub const STATE_ACTIVE: &str = "Activo";
 pub const STATE_NEEDS_SETTINGS: &str = "Falta configurar";
 pub const STATE_FAILED: &str = "Falló";
 pub const STATE_APPROVED: &str = "Aprobado";
+pub const STATE_ENABLED: &str = "Activado";
 
 pub const REVIEW: &str = "Revisar permisos y aprobar";
 pub const ENABLE: &str = "Activar";
@@ -104,6 +115,7 @@ pub fn refused(r: &Refused) -> (String, Option<String>) {
         Refused::NotInstalled(id) => (format!("«{id}» ya no está instalado."), None),
         Refused::BadManifest(why) => (invalid_manifest(why), Some(why.clone())),
         Refused::NotApproved(id) => (format!("«{id}» no está aprobado."), None),
+        Refused::CannotMove(id) => (format!("«{id}» ya está en ese extremo de la lista."), None),
         Refused::NotASetting(key) => (format!("«{key}» no es un ajuste de este plugin."), None),
         Refused::NotASecret(key) => (format!("«{key}» no es un secreto de este plugin."), None),
         Refused::ChangedWhileShown(id) => (format!("«{id}» cambió mientras lo revisabas: revísalo de nuevo."), None),
@@ -155,6 +167,7 @@ pub fn program_error(e: &ProgramError) -> String {
         ProgramError::Missing(p) => format!("no existe {}", p.display()),
         ProgramError::Outside(real) => format!("apunta fuera de la carpeta del plugin ({})", real.display()),
         ProgramError::Io(e) => format!("no se pudo comprobar ({e})"),
+        ProgramError::Builtin => "corre dentro de Shima".into(),
     };
     format!("El programa no se encuentra: {why}. El plugin no podrá arrancar.")
 }
@@ -167,8 +180,19 @@ pub fn mute_row(pattern: &str, left: &str) -> String {
     format!("{pattern} · {left}")
 }
 
-pub fn list_item(name: &str, state: &str) -> String {
-    format!("{name} · {state}")
+/// `position`: 1-based place in the user's order, the rank the island uses; `None` for a folder
+/// the island doesn't load (invalid manifest).
+pub fn list_item(position: Option<usize>, name: &str, state: &str, builtin: bool) -> String {
+    let head = position.map_or_else(|| name.to_owned(), |p| format!("{p} · {name}"));
+    if builtin { format!("{head} · {state} · {BUILTIN}") } else { format!("{head} · {state}") }
+}
+
+pub fn move_up(name: &str) -> String {
+    format!("Subir «{name}»")
+}
+
+pub fn move_down(name: &str) -> String {
+    format!("Bajar «{name}»")
 }
 
 pub fn id_version(id: &str, version: &str) -> String {

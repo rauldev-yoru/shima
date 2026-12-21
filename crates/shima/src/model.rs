@@ -4,6 +4,7 @@
 //! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
 //! island (`crate::island`) only turns these numbers into a window region and Direct2D drawing.
 
+use shima_core::alerts::Presence;
 use shima_core::layout::{BANNER_W, PAGE_MAX_H, PAGE_W, PILL_H, PILL_W};
 use shima_core::view::Severity;
 use std::path::PathBuf;
@@ -184,6 +185,22 @@ pub enum Command {
     Hover(bool),
     Raise(Severity, String, Option<String>),
     Tap(f32, f32),
+    /// Dev only: `sim <timechange|resume|intl>` posts that system message to the island's own
+    /// window (time set or zone changed, back from sleep, regional format changed; the last one as
+    /// a private message to the same handler: Windows won't post WM_SETTINGCHANGE), so a test can
+    /// watch the clock re-arm without touching the user's settings.
+    Sim(SystemEvent),
+}
+
+/// System changes that move the clock: the island lays out again and re-arms its minute timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemEvent {
+    /// WM_TIMECHANGE (the time was set, or the time zone changed).
+    TimeChange,
+    /// WM_POWERBROADCAST / PBT_APMRESUMEAUTOMATIC (timers don't advance while asleep).
+    Resume,
+    /// WM_SETTINGCHANGE "intl" (Settings > Time & language: 12/24 h, the date format).
+    Intl,
 }
 
 /// A box id as `invoke` takes it: printable, no spaces.
@@ -207,6 +224,9 @@ impl Command {
                 let coord = |v: &str| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=4096.0).contains(v));
                 Some(Self::Tap(coord(x)?, coord(y)?))
             }
+            ("sim", Some("timechange")) => Some(Self::Sim(SystemEvent::TimeChange)),
+            ("sim", Some("resume")) => Some(Self::Sim(SystemEvent::Resume)),
+            ("sim", Some("intl")) => Some(Self::Sim(SystemEvent::Intl)),
             ("hover", Some("on")) => Some(Self::Hover(true)),
             ("hover", Some("off")) => Some(Self::Hover(false)),
             ("raise", Some(a)) => {
@@ -246,16 +266,18 @@ impl Command {
             Self::Hover(_) => "hover",
             Self::Raise(..) => "raise",
             Self::Tap(..) => "tap",
+            Self::Sim(_) => "sim",
             Self::JobCheck(_) => "job-check",
             Self::Notice(Notice::Reload(_)) => shima_store::island::RELOAD,
             Self::Notice(Notice::SettingsChanged(_)) => shima_store::island::SETTINGS_CHANGED,
             Self::Notice(Notice::IslandSettings) => shima_store::island::ISLAND_SETTINGS,
+            Self::Notice(Notice::Rescan) => shima_store::island::RESCAN,
         }
     }
 
     /// Commands that act like the user's mouse: refused unless the island runs with `SHIMA_DEV=1`.
     pub fn dev_only(&self) -> bool {
-        matches!(self, Self::Invoke(_) | Self::Hover(_) | Self::Raise(..) | Self::Tap(..))
+        matches!(self, Self::Invoke(_) | Self::Hover(_) | Self::Raise(..) | Self::Tap(..) | Self::Sim(_))
     }
 }
 
@@ -276,6 +298,12 @@ pub struct Snapshot {
     pub frames_since_idle: u64,
     /// Frames drawn by a one-shot timer (the clock's minute, a countdown, a banner leaving).
     pub timer_frames: u64,
+    /// When that timer fires next (Unix ms; `None` = not armed).
+    pub timer_due_ms: Option<i64>,
+    /// When the last frame was drawn (Unix ms): the clock's land on the minute.
+    pub last_frame_ms: i64,
+    /// System time / format / resume messages handled ([`SystemEvent`]).
+    pub system_events: u64,
     pub animations_started: u64,
     /// Duration and frame count of the last animation that settled.
     pub last_anim_ms: u32,
@@ -288,6 +316,9 @@ pub struct Snapshot {
     pub banner: Option<String>,
     pub high_contrast: bool,
     pub reduced_motion: bool,
+    /// Windows' notification state as the banner sees it: `free`, `quiet` (Focus: only crit
+    /// pops) or `busy` (full screen, presentation: nothing pops).
+    pub presence: &'static str,
 }
 
 impl Snapshot {
@@ -303,6 +334,9 @@ impl Snapshot {
             "frames_rendered_total": self.frames_rendered_total,
             "frames_since_idle": self.frames_since_idle,
             "timer_frames": self.timer_frames,
+            "timer_due_ms": self.timer_due_ms,
+            "last_frame_ms": self.last_frame_ms,
+            "system_events": self.system_events,
             "animations_started": self.animations_started,
             "last_anim_ms": self.last_anim_ms,
             "last_anim_frames": self.last_anim_frames,
@@ -313,6 +347,7 @@ impl Snapshot {
             "banner": self.banner,
             "high_contrast": self.high_contrast,
             "reduced_motion": self.reduced_motion,
+            "presence": self.presence,
         })
         .to_string()
     }
@@ -356,7 +391,7 @@ impl D3dDriver {
 // ---------------------------------------------------------------- command line
 
 /// Island mode arguments: `[--d3d warp|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>]
-/// [--dev-dry-effects]`. Installed plugins are discovered and run with the user's consent;
+/// [--dev-dry-effects] [--dev-presence free|quiet|busy]`. Installed plugins are discovered and run with the user's consent;
 /// `--plugin <dir>` is a dev path that loads a folder WITHOUT consent, so it is refused unless
 /// `SHIMA_DEV=1`, like the control pipe's dev commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -370,6 +405,9 @@ pub struct IslandArgs {
     pub dry_effects: bool,
     /// `SHIMA_DEV=1`: the pipe's dev commands work.
     pub dev: bool,
+    /// Dev/test only: Windows' notification state as given, not read (a test on a PC whose user
+    /// is in a full-screen app still sees banners pop).
+    pub presence: Option<Presence>,
 }
 
 impl IslandArgs {
@@ -389,9 +427,18 @@ impl IslandArgs {
                 "--dev-ping-idle-ms" => out.ping_idle_ms = Some(value()?.parse().ok().filter(|&v: &i64| v > 0).ok_or("--dev-ping-idle-ms takes a positive number")?),
                 "--dev-dry-effects" if !dev => return Err(format!("--dev-dry-effects is for test runs: set {}=1", Self::DEV_ENV)),
                 "--dev-dry-effects" => out.dry_effects = true,
+                "--dev-presence" if !dev => return Err(format!("--dev-presence is for test runs: set {}=1", Self::DEV_ENV)),
+                "--dev-presence" => {
+                    out.presence = Some(match value()?.as_str() {
+                        "free" => Presence::Free,
+                        "quiet" => Presence::QuietTime,
+                        "busy" => Presence::Busy,
+                        _ => return Err("--dev-presence takes free, quiet or busy".into()),
+                    })
+                }
                 other => {
                     return Err(format!(
-                        "unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --plugin-check <dir> or --settings"
+                        "unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --clock-check, --plugin-check <dir> or --settings"
                     ));
                 }
             }
@@ -416,13 +463,20 @@ mod tests {
     #[test]
     fn island_args_take_repeated_plugins_and_dev_flags_only_in_dev_runs() {
         let a = |v: &[&str], dev| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), dev);
-        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000", "--dev-dry-effects"], true).unwrap();
-        let want = IslandArgs { d3d: Some("hw".into()), plugins: vec!["a".into(), "b".into()], ping_idle_ms: Some(1000), dry_effects: true, dev: true };
+        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000", "--dev-dry-effects", "--dev-presence", "free"], true).unwrap();
+        let want = IslandArgs {
+            d3d: Some("hw".into()),
+            plugins: vec!["a".into(), "b".into()],
+            ping_idle_ms: Some(1000),
+            dry_effects: true,
+            dev: true,
+            presence: Some(Presence::Free),
+        };
         assert_eq!(got, want);
         assert!(a(&["--plugin"], true).is_err());
         assert!(a(&["--dev-ping-idle-ms", "0"], true).is_err());
         assert!(a(&["--bogus"], true).is_err());
-        for dev_only in [&["--plugin", "a"][..], &["--dev-dry-effects"]] {
+        for dev_only in [&["--plugin", "a"][..], &["--dev-dry-effects"], &["--dev-presence", "free"]] {
             assert!(a(dev_only, false).unwrap_err().contains("SHIMA_DEV=1"), "{dev_only:?} skips consent or effects: refused outside dev runs");
         }
     }
@@ -501,7 +555,21 @@ mod tests {
 
     #[test]
     fn commands_are_an_allowlist() {
-        for c in ["state", "expand", "collapse", "quit", "ping", "plugins", "boxes", "view hello", "reload hello", "settings-changed hello", "island-settings"] {
+        for c in [
+            "state",
+            "expand",
+            "collapse",
+            "quit",
+            "ping",
+            "plugins",
+            "boxes",
+            "view hello",
+            "reload hello",
+            "settings-changed hello",
+            "island-settings",
+            "rescan",
+            "sim resume",
+        ] {
             assert_eq!(Command::parse(c).map(|c| c.name()), c.split(' ').next(), "{c}");
         }
         assert_eq!(Command::parse(" EXPAND\r\n"), Some(Command::Expand));
@@ -520,6 +588,7 @@ mod tests {
             "raise warn a @shima",
             "raise warn a b c",
             "hover maybe",
+            "sim sleep",
             "invoke",
             "tap 1",
             "tap NaN 2",

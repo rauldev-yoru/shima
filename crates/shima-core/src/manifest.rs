@@ -75,6 +75,8 @@ pub enum Program {
     /// `.exe` path relative to the plugin folder, `/` or `\` separated.
     Exe(String),
     Interpreter(Interpreter),
+    /// Compiled into Shima and run in its process ([`parse_builtin`] only).
+    Builtin,
 }
 
 impl Program {
@@ -83,6 +85,7 @@ impl Program {
         match self {
             Program::Exe(p) => p,
             Program::Interpreter(i) => i.as_str(),
+            Program::Builtin => BUILTIN_ENTRY,
         }
     }
 }
@@ -289,6 +292,24 @@ pub fn command_line_units(program: &str, args: &[String]) -> usize {
 
 /// Parse and validate. `host_version` is the running Shima's version (for `minShimaVersion`).
 pub fn parse(bytes: &[u8], host_version: &str) -> Result<Manifest, ManifestError> {
+    parse_as(bytes, host_version, false)
+}
+
+/// A built-in plugin's manifest (compiled into Shima): the same fields and checks, plus
+/// `"entry": "builtin"`, which a plugin folder's manifest can never use (nothing installed runs
+/// inside the island's process). Its `version` is always `host_version`: it ships with Shima, so a
+/// second copy in the JSON would only drift on the next bump.
+pub fn parse_builtin(bytes: &[u8], host_version: &str) -> Result<Manifest, ManifestError> {
+    let mut v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| ManifestError(e.to_string()))?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert("version".into(), host_version.into());
+    }
+    parse_as(&serde_json::to_vec(&v).unwrap_or_default(), host_version, true)
+}
+
+const BUILTIN_ENTRY: &str = "builtin";
+
+fn parse_as(bytes: &[u8], host_version: &str, builtin: bool) -> Result<Manifest, ManifestError> {
     let bad = |m: String| Err(ManifestError(m));
     if bytes.len() > MAX_MANIFEST_BYTES {
         return bad(format!("larger than {MAX_MANIFEST_BYTES} bytes"));
@@ -316,6 +337,8 @@ pub fn parse(bytes: &[u8], host_version: &str) -> Result<Manifest, ManifestError
         RawEntry::Command(c) => (c.command, c.args),
     };
     let program = match serde_json::from_value::<Interpreter>(program.clone().into()) {
+        _ if builtin && program == BUILTIN_ENTRY && args.is_empty() => Program::Builtin,
+        _ if builtin => return bad(format!("a built-in's entry is {BUILTIN_ENTRY:?}")),
         Ok(i) => Program::Interpreter(i),
         Err(_) if exe_path_ok(&program) => Program::Exe(program),
         Err(_) => return bad(format!("entry {program:?}: a relative .exe inside the plugin folder, or python / node / uv")),
@@ -405,6 +428,7 @@ mod tests {
             ("entry", json!("C:\\demo.exe")),
             ("entry", json!("demo.bat")),
             ("entry", json!({"command": "bash", "args": ["x.sh"]})),
+            ("entry", json!("builtin")),
             ("entry", json!({"command": "python", "args": ["é".repeat(MAX_ARG_CHARS + 1)]})),
             // Quoting doubles every `"`: 16 such args go over CreateProcessW's 32767.
             ("entry", json!({"command": "python", "args": vec!["\"".repeat(MAX_ARG_CHARS); MAX_ARGS]})),

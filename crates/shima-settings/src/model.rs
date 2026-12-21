@@ -1,10 +1,12 @@
 //! What the settings window does, without egui, so the window and the dev/test CLI share it:
-//! the plugin list with each plugin's state, consent (approve, enable/disable, revoke), the
-//! settings form, secrets, mutes and the island's quiet hours. Every change is written through
-//! `shima_store` and then announced to the running island over its pipe.
+//! the plugin list (built-ins and installed plugins, in the user's order) with each plugin's
+//! state, consent (approve, enable/disable, revoke), the order, the settings form, secrets, mutes
+//! and the island's quiet hours. Every change is written through `shima_store` and then announced
+//! to the running island over its pipe.
 
 use serde_json::Value;
 use shima_core::alerts::{MuteFor, MuteRule};
+use shima_core::builtin;
 use shima_core::consent::Consent;
 use shima_core::manifest::{Manifest, command_line};
 use shima_core::settings::{Field, FieldError, Kind, MAX_SECRET_BYTES, PluginSettings, QuietSpan, parse_hhmm};
@@ -86,11 +88,13 @@ impl Env for System {
     }
 }
 
-/// One installed plugin (a folder of the plugins folder). Everything the window shows about it is
-/// read here, once per refresh, never per frame.
+/// One plugin: a built-in, or a folder of the plugins folder. Everything the window shows about
+/// it is read here, once per refresh, never per frame.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
+    /// Part of Shima ("Integrado"): no consent, no folder; only turned on or off.
+    pub builtin: bool,
     pub dir: PathBuf,
     pub manifest: Result<Manifest, String>,
     pub consent: Consent,
@@ -114,6 +118,8 @@ pub enum Status {
     Failed(Option<String>),
     /// Approved; not running right now (island off, starting, on demand…).
     Approved,
+    /// A built-in that is on; not running right now.
+    Enabled,
 }
 
 impl Entry {
@@ -127,26 +133,75 @@ impl Entry {
             (_, Consent::Approved, Some("NeedsSettings")) => Status::NeedsSettings,
             (_, Consent::Approved, _) if self.needs_settings => Status::NeedsSettings,
             (_, Consent::Approved, Some("Failed")) => Status::Failed(rt.and_then(|r| r.last_error.clone())),
+            (_, Consent::Approved, _) if self.builtin => Status::Enabled,
             (_, Consent::Approved, _) => Status::Approved,
         }
     }
 }
 
-/// The installed plugins with their consent.
+/// The built-in and installed plugins with their consent, in the user's order (what ranks them
+/// on the island).
 pub fn entries(store: &Store, env: &dyn Env) -> Vec<Entry> {
-    let (consent, now_ms) = (store.consent(), env.now_ms());
-    store
-        .discover()
-        .into_iter()
-        .map(|d| {
-            let id = d.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let c = d.manifest.as_ref().map_or(Consent::Pending, |m| consent.decide(m, d.folder.as_deref()));
-            let needs_settings = d.manifest.as_ref().is_ok_and(|m| store.plugin_config(m, &store.plugin_settings(&id), now_ms).is_err());
-            let runs = d.manifest.as_ref().map_or_else(|_| (String::new(), None), |m| what_runs(env, m, &d.dir));
-            let link = program::folder_link(&d.dir);
-            Entry { id, dir: d.dir, manifest: d.manifest, consent: c, needs_settings, runs, link }
-        })
-        .collect()
+    let (consent, island, now_ms) = (store.consent(), store.island_settings(), env.now_ms());
+    let needs = |m: &Manifest, id: &str| store.plugin_config(m, &store.plugin_settings(id), now_ms).is_err();
+    let builtins = builtin::manifests().into_iter().map(|m| {
+        let on = !island.disabled_builtins.contains(&m.id);
+        let c = if on { Consent::Approved } else { Consent::Disabled };
+        Entry {
+            id: m.id.clone(),
+            builtin: true,
+            dir: PathBuf::new(),
+            needs_settings: needs(&m, &m.id),
+            manifest: Ok(m),
+            consent: c,
+            runs: (String::new(), Some(ProgramError::Builtin)),
+            link: None,
+        }
+    });
+    let installed = store.discover().into_iter().map(|d| {
+        let id = d.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The island loads the built-in under that id, never this folder.
+        let manifest = d.manifest.and_then(|m| if builtin::is_builtin(&m.id) { Err(format!("id {:?} is taken by a built-in plugin", m.id)) } else { Ok(m) });
+        let c = manifest.as_ref().map_or(Consent::Pending, |m| consent.decide(m, d.folder.as_deref()));
+        let needs_settings = manifest.as_ref().is_ok_and(|m| needs(m, &id));
+        let runs = manifest.as_ref().map_or_else(|_| (String::new(), None), |m| what_runs(env, m, &d.dir));
+        let link = program::folder_link(&d.dir);
+        Entry { id, builtin: false, dir: d.dir, manifest, consent: c, needs_settings, runs, link }
+    });
+    let mut all: Vec<Entry> = builtins.chain(installed).collect();
+    let order = plugin_order(&island, &all);
+    // The island loads no invalid folder: they go last, unranked, after the ones it orders.
+    all.sort_by_key(|e| order.iter().position(|o| *o == e.id && e.manifest.is_ok()).unwrap_or(usize::MAX));
+    all
+}
+
+fn plugin_order(island: &shima_core::settings::IslandSettings, all: &[Entry]) -> Vec<String> {
+    let (installed, builtins) = split(all);
+    island.order(&installed, &builtins)
+}
+
+/// The `(installed, builtins)` the island loads: valid manifests only (a folder named like a
+/// built-in is invalid, see [`entries`]).
+fn split(all: &[Entry]) -> (Vec<&str>, Vec<&str>) {
+    shima_core::settings::split_builtins(all.iter().filter(|e| e.manifest.is_ok()).map(|e| (e.id.as_str(), e.builtin)))
+}
+
+/// Move plugin `id` one place up (or down) in the user's order; the island re-ranks at once.
+pub fn move_plugin(store: &Store, env: &dyn Env, id: &str, up: bool) -> Done {
+    let all = entries(store, env);
+    let (installed, builtins) = split(&all);
+    let mut s = store.island_settings();
+    if !s.move_plugin(id, up, &installed, &builtins) {
+        return Err(Refused::CannotMove(id.into()));
+    }
+    store.save_island_settings(&s)?;
+    tell(env, Notice::IslandSettings)
+}
+
+/// "Buscar plugins": the island loads plugin folders added since it started and stops the ones
+/// removed (the window reads the folder itself on every refresh).
+pub fn rescan(env: &dyn Env) -> Outcome {
+    env.notify(&Notice::Rescan)
 }
 
 /// What the consent dialog says runs: the resolved program and its args as one command line,
@@ -177,6 +232,8 @@ pub enum Refused {
     /// The manifest doesn't validate (the reason, as the validator gives it).
     BadManifest(String),
     NotApproved(String),
+    /// Already first (or last): nothing to move.
+    CannotMove(String),
     NotASetting(String),
     NotASecret(String),
     /// The manifest on disk is not the one the consent dialog showed: nothing was approved.
@@ -224,6 +281,16 @@ pub fn approve(store: &Store, env: &dyn Env, id: &str, shown_hash: &str) -> Done
 }
 
 pub fn set_enabled(store: &Store, env: &dyn Env, id: &str, enabled: bool) -> Done {
+    if builtin::is_builtin(id) {
+        // A built-in has no consent record: its off switch lives in the island's settings.
+        let mut s = store.island_settings();
+        s.disabled_builtins.retain(|d| d != id);
+        if !enabled {
+            s.disabled_builtins.push(id.into());
+        }
+        store.save_island_settings(&s)?;
+        return tell(env, Notice::Reload(id.into()));
+    }
     let mut c = store.consent();
     if !c.set_enabled(id, enabled) {
         return Err(Refused::NotApproved(id.into()));

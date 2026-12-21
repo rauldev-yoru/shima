@@ -1,8 +1,10 @@
 //! shima-settings: the on-demand settings window (egui), a separate process so the resident
-//! island never links egui. Pages: **Plugins** (installed plugins with their state, the consent
-//! dialog, enable/disable/revoke, the settings form generated from the manifest's schema, secrets
-//! and alert mutes) and **Isla** (global quiet hours). Every change goes through [`model`] (shared
-//! with the dev/test CLI in [`cli`]) and is announced to the running island over its pipe.
+//! island never links egui. Pages: **Plugins** (built-in and installed plugins with their state,
+//! in the user's order with "Subir" / "Bajar", "Buscar plugins", the consent dialog,
+//! enable/disable/revoke, the settings form generated from the manifest's schema, secrets and
+//! alert mutes) and **Isla** (global quiet hours). Every change goes through [`model`] (shared
+//! with the dev/test CLI in [`cli`]) and is announced to the running island over its pipe. The
+//! window reads everything again when it gets the focus back (no folder watching).
 //!
 //! * [`SettingsApp::ui`] draws everything into any `egui::Ui`: eframe calls it from the exe,
 //!   tests from an `egui_kittest::Harness`.
@@ -24,8 +26,10 @@ use shima_core::consent::Consent;
 use shima_core::manifest::{Manifest, Program};
 use shima_core::settings::{FieldError, Kind, PluginSettings};
 use shima_core::theme::{Rgba, Theme};
+use shima_store::program::ProgramError;
 use shima_store::{Orphan, Store, Zeroizing};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use strings as s;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +70,21 @@ struct Banner {
     detail: Option<String>,
 }
 
+/// What the consent dialog shows, read once when it opens: refreshes (focus, the island asking)
+/// never change it, so "Aprobar" approves exactly what was on screen.
+struct Review {
+    id: String,
+    manifest: Manifest,
+    runs: (String, Option<ProgramError>),
+    link: Option<PathBuf>,
+}
+
+impl Review {
+    fn of(e: &Entry) -> Option<Review> {
+        Some(Review { id: e.id.clone(), manifest: e.manifest.as_ref().ok()?.clone(), runs: e.runs.clone(), link: e.link.clone() })
+    }
+}
+
 pub struct SettingsApp {
     store: Store,
     env: Box<dyn Env>,
@@ -74,9 +93,10 @@ pub struct SettingsApp {
     runtime: HashMap<String, Runtime>,
     /// Records of plugins whose folder is gone.
     orphans: Vec<Orphan>,
-    selected: Option<String>,
-    /// The plugin whose consent dialog is open.
-    consent_for: Option<String>,
+    /// `(id, built-in?)`: an installed folder may carry a built-in's id (shown invalid).
+    selected: Option<(String, bool)>,
+    /// The open consent dialog.
+    consent_for: Option<Review>,
     form: Option<Form>,
     island: IslandForm,
     status: Option<Banner>,
@@ -124,6 +144,7 @@ fn status_text(st: &Status) -> (&'static str, Rgba) {
         Status::NeedsSettings => (s::STATE_NEEDS_SETTINGS, t.warn),
         Status::Failed(_) => (s::STATE_FAILED, t.crit),
         Status::Approved => (s::STATE_APPROVED, t.info),
+        Status::Enabled => (s::STATE_ENABLED, t.info),
     }
 }
 
@@ -169,9 +190,10 @@ impl SettingsApp {
     /// Select plugin `id` on the plugins page, with its consent dialog when it waits for one.
     fn open(&mut self, id: &str) {
         (self.page, self.status) = (Page::Plugins, None);
-        self.select(id);
-        if self.entry(id).is_some_and(|e| e.manifest.is_ok() && matches!(e.consent, Consent::Pending | Consent::Changed)) {
-            self.consent_for = Some(id.into());
+        let builtin = self.entry(id).is_some_and(|e| e.builtin);
+        self.select(id, builtin);
+        if let Some(e) = self.entry(id).filter(|e| matches!(e.consent, Consent::Pending | Consent::Changed)) {
+            self.consent_for = Review::of(e);
         }
     }
 
@@ -185,16 +207,19 @@ impl SettingsApp {
 
     /// What the selected plugin's form shows from disk: which secrets are stored, its mutes.
     fn load_form(&mut self) {
+        let Some(id) = self.form.as_ref().map(|f| f.id.clone()) else { return };
+        let secrets = self.store.secrets(&id);
+        let keys = self.entry(&id).and_then(|e| e.manifest.as_ref().ok()).map(|m| m.settings.secret_keys().map(String::from).collect::<Vec<_>>());
+        let saved = self.store.plugin_settings(&id);
         let Some(form) = self.form.as_mut() else { return };
-        let secrets = self.store.secrets(&form.id);
-        let keys =
-            self.entries.iter().find(|e| e.id == form.id).and_then(|e| e.manifest.as_ref().ok()).map(|m| m.settings.secret_keys().map(String::from).collect::<Vec<_>>());
         form.stored = keys.unwrap_or_default().into_iter().filter(|k| secrets.has(k)).collect();
-        form.saved = self.store.plugin_settings(&form.id);
+        form.saved = saved;
     }
 
+    /// The plugin the island loads under `id` (a folder carrying a built-in's id is invalid and
+    /// never this one).
     fn entry(&self, id: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.id == id)
+        self.entries.iter().find(|e| e.id == id && e.manifest.is_ok())
     }
 
     /// The selected plugin's form holds something not saved yet (a changed setting, a typed
@@ -205,9 +230,9 @@ impl SettingsApp {
         saved.is_some_and(|d| d != f.drafts) || f.secrets.values().any(|v| !v.is_empty()) || !f.mute_pattern.is_empty()
     }
 
-    fn select(&mut self, id: &str) {
-        self.selected = Some(id.into());
-        self.form = self.entry(id).and_then(|e| e.manifest.as_ref().ok()).map(|m| Form {
+    fn select(&mut self, id: &str, builtin: bool) {
+        self.selected = Some((id.into(), builtin));
+        self.form = self.entry(id).filter(|e| e.builtin == builtin).and_then(|e| e.manifest.as_ref().ok()).map(|m| Form {
             id: id.into(),
             drafts: model::drafts(m, &self.store.plugin_settings(id)),
             errors: HashMap::new(),
@@ -256,6 +281,10 @@ impl SettingsApp {
             self.open(&id);
         }
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+            // Back to the window: plugins may have been copied in, or the island changed states.
+            self.refresh();
+        }
         if !std::mem::replace(&mut self.styled, true) {
             ctx.set_visuals_of(egui::Theme::Dark, visuals());
             ctx.set_theme(egui::Theme::Dark);
@@ -287,35 +316,54 @@ impl SettingsApp {
                 egui::CentralPanel::default().show(ui, |ui| self.island_page(ui));
             }
         }
-        if let Some(id) = self.consent_for.clone() {
-            self.consent_dialog(&ctx, &id);
+        if let Some(review) = self.consent_for.take() {
+            self.consent_dialog(&ctx, review);
         }
     }
 
     fn plugins_page(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("plugin-list").exact_size(230.0).show(ui, |ui| {
             ui.add_space(6.0);
-            if self.entries.is_empty() {
+            if ui.button(s::RESCAN).clicked() {
+                let (text, error, detail) = match model::rescan(self.env.as_ref()) {
+                    Outcome::Applied => (s::RESCAN_DONE, false, None),
+                    Outcome::IslandOff => (s::RESCAN_OFF, false, None),
+                    Outcome::IslandBusy => (s::RESCAN_BUSY, false, None),
+                    Outcome::IslandError(e) => (s::RESCAN_ERROR, true, Some(e)),
+                };
+                self.status = Some(Banner { text: text.into(), error, detail });
+                self.refresh();
+            }
+            ui.add_space(4.0);
+            if self.entries.iter().all(|e| e.builtin) {
                 ui.label(s::NO_PLUGINS);
                 ui.label(RichText::new(self.store.plugins_dir().display().to_string()).small());
             }
             let mut pick = None;
+            // Numbered like the island ranks them: it loads no invalid folder.
+            let mut rank = 0;
             for e in &self.entries {
                 let name = e.manifest.as_ref().map_or(e.id.as_str(), |m| m.name.as_str());
                 let (state, tone) = status_text(&e.status(self.runtime.get(&e.id)));
-                let text = RichText::new(s::list_item(name, state)).color(color(tone));
-                if ui.selectable_label(self.selected.as_deref() == Some(&e.id), text).clicked() {
-                    pick = Some(e.id.clone());
+                let position = e.manifest.is_ok().then(|| {
+                    rank += 1;
+                    rank
+                });
+                let text = RichText::new(s::list_item(position, name, state, e.builtin)).color(color(tone));
+                let key = (e.id.clone(), e.builtin);
+                if ui.selectable_label(self.selected.as_ref() == Some(&key), text).clicked() {
+                    pick = Some(key);
                 }
             }
-            if let Some(id) = pick {
+            if let Some((id, builtin)) = pick {
                 self.status = None;
-                self.select(&id);
+                self.select(&id, builtin);
             }
             self.orphans_list(ui);
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.selected.clone().and_then(|id| self.entry(&id).cloned()) {
+            let shown = self.selected.as_ref().and_then(|(id, b)| self.entries.iter().find(|e| e.id == *id && e.builtin == *b)).cloned();
+            egui::ScrollArea::vertical().show(ui, |ui| match shown {
                 Some(e) => self.details(ui, &e),
                 None => {
                     ui.label(s::SELECT_PLUGIN);
@@ -370,8 +418,19 @@ impl SettingsApp {
                 return;
             }
         };
-        ui.heading(&m.name);
+        ui.horizontal(|ui| {
+            ui.heading(&m.name);
+            if e.builtin {
+                let t = Theme::dark();
+                egui::Frame::new().fill(color(t.fill(shima_core::view::Tone::Info))).corner_radius(9.0).inner_margin(egui::Margin::symmetric(8, 1)).show(ui, |ui| {
+                    ui.label(RichText::new(s::BUILTIN).small().strong().color(color(t.on_fill(shima_core::view::Tone::Info))));
+                });
+            }
+        });
         ui.label(RichText::new(s::id_version(&m.id, &m.version)).color(color(Theme::dark().secondary)));
+        if e.builtin {
+            ui.label(RichText::new(s::BUILTIN_HINT).color(color(Theme::dark().secondary)));
+        }
         if let Some(d) = &m.description {
             ui.label(d);
         }
@@ -392,7 +451,7 @@ impl SettingsApp {
                 Consent::Pending | Consent::Changed => {
                     if ui.button(s::REVIEW).clicked() {
                         self.status = None;
-                        self.consent_for = Some(e.id.clone());
+                        self.consent_for = Review::of(e);
                     }
                 }
                 Consent::Approved | Consent::Disabled => {
@@ -400,18 +459,19 @@ impl SettingsApp {
                     if ui.button(if enabled { s::DISABLE } else { s::ENABLE }).clicked() {
                         done = Some(model::set_enabled(&self.store, self.env.as_ref(), &e.id, !enabled));
                     }
-                    if ui.button(s::REVOKE).clicked() {
+                    if !e.builtin && ui.button(s::REVOKE).clicked() {
                         done = Some(model::revoke(&self.store, self.env.as_ref(), &e.id));
                     }
                 }
             }
-            if ui.button(s::OPEN_FOLDER).clicked() {
+            if !e.builtin && ui.button(s::OPEN_FOLDER).clicked() {
                 self.env.open_folder(&e.dir);
             }
             if let Some(r) = done {
                 self.report(r);
             }
         });
+        self.order_row(ui, e, &m.name);
         ui.add_space(8.0);
         if self.form.as_ref().is_some_and(|f| f.id == e.id) {
             self.settings_section(ui, m);
@@ -419,6 +479,26 @@ impl SettingsApp {
             if m.allows("alerts") {
                 self.mutes_section(ui, m);
             }
+        }
+    }
+
+    /// "Subir" / "Bajar": the plugin's place in the order the island ranks by (valid entries only,
+    /// as numbered in the list).
+    fn order_row(&mut self, ui: &mut egui::Ui, e: &Entry, name: &str) {
+        let ranked: Vec<&Entry> = self.entries.iter().filter(|x| x.manifest.is_ok()).collect();
+        let at = ranked.iter().position(|x| x.id == e.id).unwrap_or(0);
+        let last = ranked.len().saturating_sub(1);
+        let mut done = None;
+        ui.horizontal(|ui| {
+            for (up, text, label, can) in [(true, s::MOVE_UP, s::move_up(name), at > 0), (false, s::MOVE_DOWN, s::move_down(name), at < last)] {
+                if ui.add_enabled(can, egui::Button::new(text)).accessible_name(label).clicked() {
+                    done = Some(model::move_plugin(&self.store, self.env.as_ref(), &e.id, up));
+                }
+            }
+        });
+        ui.label(RichText::new(s::ORDER_HINT).color(color(Theme::dark().secondary)));
+        if let Some(r) = done {
+            self.report(r);
         }
     }
 
@@ -609,11 +689,9 @@ impl SettingsApp {
         }
     }
 
-    fn consent_dialog(&mut self, ctx: &egui::Context, id: &str) {
-        let Some((m, (runs, unresolved), link)) = self.entry(id).and_then(|e| Some((e.manifest.as_ref().ok()?.clone(), e.runs.clone(), e.link.clone()))) else {
-            self.consent_for = None;
-            return;
-        };
+    /// Draws `review` (taken out of `consent_for` for the frame) and puts it back while open.
+    fn consent_dialog(&mut self, ctx: &egui::Context, review: Review) {
+        let Review { manifest: m, runs: (runs, unresolved), link, .. } = &review;
         let t = Theme::dark();
         let none = || s::CONSENT_NONE.to_owned();
         // E.g. "changed while you reviewed it": the backdrop hides the page's status line.
@@ -644,11 +722,11 @@ impl SettingsApp {
             ui.add_space(6.0);
             // Full width and wrapped: a real path is longer than the grid's value column.
             ui.label(RichText::new(s::CONSENT_RUNS).color(color(t.secondary)));
-            ui.add(egui::Label::new(runs).wrap());
-            if let Some(e) = &unresolved {
+            ui.add(egui::Label::new(runs.as_str()).wrap());
+            if let Some(e) = unresolved {
                 ui.label(RichText::new(s::program_error(e)).color(color(t.crit)));
             }
-            if let Some(real) = &link {
+            if let Some(real) = link {
                 ui.add(egui::Label::new(RichText::new(s::folder_link(real)).color(color(t.warn))).wrap());
             }
             ui.label(RichText::new(s::CONSENT_NATIVE).color(color(t.warn)));
@@ -682,17 +760,16 @@ impl SettingsApp {
         }
         match answer {
             Some(true) => {
-                self.consent_for = None;
-                let r = model::approve(&self.store, self.env.as_ref(), id, &m.consent_hash());
+                let r = model::approve(&self.store, self.env.as_ref(), &review.id, &m.consent_hash());
                 let changed = matches!(r, Err(Refused::ChangedWhileShown(_)));
                 self.report(r);
-                // Show what is on disk now: the user reviews the new manifest before approving.
+                // The report says it changed; the dialog now shows what is on disk, frozen again.
                 if changed {
-                    self.consent_for = Some(id.into());
+                    self.consent_for = self.entry(&review.id).and_then(Review::of);
                 }
             }
-            Some(false) => self.consent_for = None,
-            None => {}
+            Some(false) => {}
+            None => self.consent_for = Some(review),
         }
     }
 }

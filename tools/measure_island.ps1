@@ -117,7 +117,8 @@ function Measure-Driver($d) {
     $w = [Diagnostics.Stopwatch]::StartNew()
     while ($w.ElapsedMilliseconds -lt 40000) {
       $list = @((Q 'plugins') | ConvertFrom-Json | ForEach-Object { $_ })
-      $running = @($list | Where-Object { $_.state -eq 'Running' }).Count
+      # The --plugin ones (built-ins run too, but are not what this measures).
+      $running = @($list | Where-Object { $_.state -eq 'Running' -and $_.consent -eq 'dev' }).Count
       if ($running -eq $Plugins.Count -and -not ((Q 'state') | ConvertFrom-Json).banner) { break }
       Start-Sleep -Milliseconds 250
     }

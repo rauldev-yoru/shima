@@ -3,7 +3,9 @@
 //!
 //! * `cases`: the live island's surfaces composed by `crate::ui` exactly as the window does (pill
 //!   with owner, `+N` and badge; tabs with each plugin state, stale, hover and a plugin SVG icon;
-//!   banner with its actions and its mute menu; the scheme question), dark and high contrast.
+//!   banner with its actions and its mute menu; the scheme question; the built-in clock's pill and
+//!   page in a 12 h (en-US) and a 24 h (de-DE) locale through Windows' own formatting, checked to
+//!   read `2:40 PM` / `14:40`; the empty pill), dark and high contrast.
 //! * `matrix`: every `shima-core` fixture (one per component and per surface).
 //!
 //! Both at 96 and 144 DPI, laid out with DirectWrite metrics, with these checks:
@@ -19,6 +21,7 @@
 //!
 //! Modeled after oyenza-studio's `--selftest` PNG matrix (MIT, see THIRD-PARTY-NOTICES.md).
 
+use super::locale::WinFormat;
 use super::paint::{Body, ICON_FAMILY, Painter, TEXT_FAMILY, find_font};
 use super::render::{pcwstr, wide};
 use crate::host::{Face, HOST_SOURCE, Health};
@@ -30,7 +33,7 @@ use shima_core::fixtures::{all, compose};
 use shima_core::layout::{self, BannerState, Ctx, Frame, Prim, Rect};
 use shima_core::pill::PillBoard;
 use shima_core::theme::{MIN_CONTRAST, Rgba, Theme};
-use shima_core::time::{Clock, parse_iso};
+use shima_core::time::{Clock, LocalFormat, Plain, civil, civil_ms, parse_iso};
 use shima_core::validate::parse_view;
 use shima_core::view::{AlertSpec, View};
 use std::collections::HashMap;
@@ -55,6 +58,15 @@ const MARGIN: f32 = 8.0;
 /// The example plugin's icon: the live cases draw it in its tab.
 const HELLO_SVG: &[u8] = include_bytes!("../../../../examples/hello/icon.svg");
 const NOW: &str = "2026-12-17T14:40:51-05:00";
+/// Locales of the clock cases (their own Windows formats, no user overrides) and how their short
+/// time reads at [`NOW`]: starts with, ends with (the space before `PM` may be a narrow one).
+const CLOCK_12H: &str = "en-US";
+const CLOCK_24H: &str = "de-DE";
+const CLOCK_READS: [(&str, &str, &str); 2] = [(CLOCK_12H, "2:40", "PM"), (CLOCK_24H, "14:40", "14:40")];
+/// Short time pictures with seconds and quoted text (Windows' TIME_NOSECONDS mangles them, see
+/// `minutes_picture`) and what [`CLOCK_12H`] must write for them at 14:05:09.
+const TIME_PICTURES: [(&str, &str); 5] =
+    [("HH'h'mm'm'ss's'", "14h05m"), ("HH.mm.ss 'Uhr'", "14.05 Uhr"), ("HH 'h' mm 'min' ss 's'", "14 h 05 min"), ("h:mm:ss tt", "2:05 PM"), ("tt h:mm:ss", "PM 2:05")];
 
 fn save_png(wic: &IWICImagingFactory, bmp: &IWICBitmap, path: &Path) -> Result<()> {
     unsafe {
@@ -299,7 +311,16 @@ fn hostile_svg_files() -> [(&'static str, String); 3] {
 /// tab draws the fallback glyph (`Puzzle`) and D2D never sees it.
 fn hostile_svgs(dir: &Path, theme: &Theme, painter: &Painter) -> Vec<Value> {
     let now = parse_iso(NOW).unwrap_or_default();
-    let ctx = Ctx { theme, measure: painter, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: strings::lang(), hover: None, anim: None };
+    let ctx = Ctx {
+        theme,
+        measure: painter,
+        clock: Clock { now_ms: now, utc_offset_min: -300 },
+        local: &Plain,
+        received_ms: now,
+        lang: strings::lang(),
+        hover: None,
+        anim: None,
+    };
     let puzzle = shima_core::icons::resolve("Puzzle");
     hostile_svg_files()
         .into_iter()
@@ -346,18 +367,31 @@ impl LiveWorld {
                     {"type": "button", "id": "copy", "text": "Copiar", "action": {"kind": "copy", "text_to_copy": "hola"}}]}]}]}))?;
         let other = live_view(json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 5, "center": {"type": "text", "text": "x"}},
             "pages": [{"id": "o", "title": "Python", "body": [{"type": "kv", "id": "count", "items": [{"k": "Contador", "v": "2"}]}]}]}))?;
-        Ok(LiveWorld { views: vec![hello, other], svg: Arc::from(HELLO_SVG) })
+        Ok(LiveWorld { views: vec![hello, other, crate::builtin::clock::view(true)], svg: Arc::from(HELLO_SVG) })
     }
 
-    fn faces(&self, now: i64) -> Vec<Face<'_>> {
+    fn faces(&self, cast: Cast, now: i64) -> Vec<Face<'_>> {
         let face = |id, name, health, view, svg| Face { id, name, health, view, received_ms: now, svg };
-        vec![
-            face("hello", "Hello", Health::Running, Some(&self.views[0]), Some(self.svg.clone())),
-            face("hello-py", "Hello (Python)", Health::Running, Some(&self.views[1]), None),
-            face("broken", "Roto", Health::Failed, None, None),
-            face("needs", "Config", Health::NeedsSettings, None, None),
-        ]
+        match cast {
+            Cast::Demo => vec![
+                face("hello", "Hello", Health::Running, Some(&self.views[0]), Some(self.svg.clone())),
+                face("hello-py", "Hello (Python)", Health::Running, Some(&self.views[1]), None),
+                face("broken", "Roto", Health::Failed, None, None),
+                face("needs", "Config", Health::NeedsSettings, None, None),
+            ],
+            Cast::Clock(_) => vec![face("clock", "Reloj", Health::Running, Some(&self.views[2]), None)],
+            Cast::Nobody => Vec::new(),
+        }
     }
+}
+
+/// Who a live case has: the demo plugins, only the built-in clock formatted in a fixed locale
+/// (Windows' own data for it, not the user's), or nobody (the empty pill).
+#[derive(Clone, Copy)]
+enum Cast {
+    Demo,
+    Clock(&'static str),
+    Nobody,
 }
 
 /// One live case: the UI state, how long after the view arrived (stale), the alerts it has.
@@ -366,6 +400,7 @@ struct LiveCase {
     ui: Ui,
     age_ms: i64,
     alerts: Vec<(&'static str, Value)>,
+    cast: Cast,
 }
 
 fn live_cases() -> Vec<LiveCase> {
@@ -379,32 +414,49 @@ fn live_cases() -> Vec<LiveCase> {
     let crit = json!({"key": "oom", "severity": "crit", "title": "Sin memoria", "body": "El servidor mató un proceso"});
     let question = Question { plugin: "hello".into(), name: "Hello".into(), scheme: "shima-demo".into(), uri: "shima-demo://hello".into() };
     vec![
-        LiveCase { name: "live-pill-owner", ui: Ui::default(), age_ms: 0, alerts: vec![("hello", json!({"key": "note", "severity": "info", "title": "Nota"}))] },
-        LiveCase { name: "live-page-tabs", ui: page("hello"), age_ms: 0, alerts: vec![] },
-        LiveCase { name: "live-page-hover", ui: Ui { hover: Some("reset".into()), ..page("hello") }, age_ms: 0, alerts: vec![] },
-        LiveCase { name: "live-page-stale", ui: page("hello"), age_ms: 61_000, alerts: vec![] },
-        LiveCase { name: "live-page-failed", ui: page("broken"), age_ms: 0, alerts: vec![] },
-        LiveCase { name: "live-page-needs-settings", ui: page("needs"), age_ms: 0, alerts: vec![] },
+        LiveCase {
+            name: "live-pill-owner",
+            ui: Ui::default(),
+            age_ms: 0,
+            alerts: vec![("hello", json!({"key": "note", "severity": "info", "title": "Nota"}))],
+            cast: Cast::Demo,
+        },
+        LiveCase { name: "live-page-tabs", ui: page("hello"), age_ms: 0, alerts: vec![], cast: Cast::Demo },
+        LiveCase { name: "live-page-hover", ui: Ui { hover: Some("reset".into()), ..page("hello") }, age_ms: 0, alerts: vec![], cast: Cast::Demo },
+        LiveCase { name: "live-page-stale", ui: page("hello"), age_ms: 61_000, alerts: vec![], cast: Cast::Demo },
+        LiveCase { name: "live-page-failed", ui: page("broken"), age_ms: 0, alerts: vec![], cast: Cast::Demo },
+        LiveCase { name: "live-page-needs-settings", ui: page("needs"), age_ms: 0, alerts: vec![], cast: Cast::Demo },
         LiveCase {
             name: "live-banner-actions",
             ui: Ui { hovering: true, ..Ui::default() },
             age_ms: 0,
             alerts: vec![("hello", warn.clone()), (HOST_SOURCE, failed.clone())],
+            cast: Cast::Demo,
         },
-        LiveCase { name: "live-banner-mute", ui: Ui { hovering: true, mute_menu: true, ..Ui::default() }, age_ms: 0, alerts: vec![("hello", warn)] },
-        LiveCase { name: "live-banner-crit", ui: Ui::default(), age_ms: 0, alerts: vec![("hello", crit)] },
-        LiveCase { name: "live-banner-host", ui: Ui { hovering: true, ..Ui::default() }, age_ms: 0, alerts: vec![(HOST_SOURCE, failed)] },
-        LiveCase { name: "live-confirm-scheme", ui: Ui { question: Some(question), ..Ui::default() }, age_ms: 0, alerts: vec![] },
+        LiveCase { name: "live-banner-mute", ui: Ui { hovering: true, mute_menu: true, ..Ui::default() }, age_ms: 0, alerts: vec![("hello", warn)], cast: Cast::Demo },
+        LiveCase { name: "live-banner-crit", ui: Ui::default(), age_ms: 0, alerts: vec![("hello", crit)], cast: Cast::Demo },
+        LiveCase { name: "live-banner-host", ui: Ui { hovering: true, ..Ui::default() }, age_ms: 0, alerts: vec![(HOST_SOURCE, failed)], cast: Cast::Demo },
+        LiveCase { name: "live-confirm-scheme", ui: Ui { question: Some(question), ..Ui::default() }, age_ms: 0, alerts: vec![], cast: Cast::Demo },
+        LiveCase { name: "live-pill-clock-12h", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Clock(CLOCK_12H) },
+        LiveCase { name: "live-pill-clock-24h", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Clock(CLOCK_24H) },
+        LiveCase { name: "live-page-clock-12h", ui: page("clock"), age_ms: 0, alerts: vec![], cast: Cast::Clock(CLOCK_12H) },
+        LiveCase { name: "live-page-clock-24h", ui: page("clock"), age_ms: 0, alerts: vec![], cast: Cast::Clock(CLOCK_24H) },
+        LiveCase { name: "live-pill-empty", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Nobody },
     ]
 }
 
 /// Compose a live case with `crate::ui`, as the island does.
 fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter) -> Result<Frame> {
     let now = parse_iso(NOW).ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
-    let faces = world.faces(now - c.age_ms);
+    let faces = world.faces(c.cast, now - c.age_ms);
     let mut pills = PillBoard::default();
-    pills.set("hello", Some(10), now);
-    pills.set("hello-py", Some(5), now);
+    for f in &faces {
+        pills.set(f.id, f.view.and_then(|v| v.pill.as_ref()).map(|p| p.relevance), now);
+    }
+    let local: Box<dyn LocalFormat> = match c.cast {
+        Cast::Clock(locale) => Box::new(WinFormat::fixed(locale)),
+        _ => Box::new(Plain),
+    };
     let mut q = AlertQueue::default();
     for (plugin, a) in &c.alerts {
         q.raise(plugin, 0, serde_json::from_value(a.clone()).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?, &[], now);
@@ -416,6 +468,7 @@ fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter)
         banner: banner.as_ref().map(|(l, n)| (l, *n)),
         listed: q.listed(),
         clock: Clock { now_ms: now, utc_offset_min: -300 },
+        local: local.as_ref(),
         theme,
         measure: painter,
         anim: None,
@@ -427,7 +480,16 @@ fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter)
 fn banner_glyph_coverage(off: &Offscreen, painter: &Painter, theme: &Theme, severity: &str) -> Result<f64> {
     let bad = |e: String| windows::core::Error::new(E_FAIL, e);
     let now = parse_iso(NOW).ok_or_else(|| bad("NOW".into()))?;
-    let ctx = Ctx { theme, measure: painter, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: strings::lang(), hover: None, anim: None };
+    let ctx = Ctx {
+        theme,
+        measure: painter,
+        clock: Clock { now_ms: now, utc_offset_min: -300 },
+        local: &Plain,
+        received_ms: now,
+        lang: strings::lang(),
+        hover: None,
+        anim: None,
+    };
     let a: AlertSpec = serde_json::from_value(json!({"key": "k", "severity": severity, "title": "t"})).map_err(|e| bad(e.to_string()))?;
     let f = layout::banner(&a, 0, BannerState::default(), &ctx);
     let glyph = f.prims.iter().find(|p| matches!(p, Prim::Glyph { .. })).cloned().ok_or_else(|| bad(format!("{severity} banner without a glyph")))?;
@@ -459,6 +521,7 @@ fn run_inner(out: &Path) -> Result<bool> {
     let dark = Theme::dark();
     let world = LiveWorld::new()?;
     let mut cases = Vec::new();
+    let mut clock_reads = Vec::new();
     for c in live_cases() {
         let themes: Vec<(&str, &Theme)> = match c.name {
             "live-pill-owner" | "live-page-tabs" | "live-banner-actions" => vec![("", &dark), ("-hc-black", &hc_black), ("-hc-white", &hc_white)],
@@ -469,6 +532,12 @@ fn run_inner(out: &Path) -> Result<bool> {
             for dpi in [96u32, 144] {
                 run(&mut cases, &format!("{}{suffix}@{dpi}", c.name), dpi, theme, &frame)?;
             }
+            if let (Cast::Clock(locale), Ui { expanded: false, .. }) = (c.cast, &c.ui) {
+                // The pill must read what Windows writes for that locale (the box's label is the text).
+                let text = frame.boxes.iter().find(|b| b.id == "time").and_then(|b| b.label.clone()).unwrap_or_default();
+                let pass = CLOCK_READS.iter().any(|(l, head, tail)| *l == locale && text.starts_with(head) && text.ends_with(tail) && !text.contains(":51"));
+                clock_reads.push(json!({"locale": locale, "text": text, "pass": pass}));
+            }
         }
     }
 
@@ -476,14 +545,14 @@ fn run_inner(out: &Path) -> Result<bool> {
     let fixtures = all().map_err(|e| windows::core::Error::new(E_FAIL, e))?;
     let mut matrix = Vec::new();
     for (name, fx) in &fixtures {
-        let frame = compose(fx, &dark, &painter).map_err(|e| windows::core::Error::new(E_FAIL, format!("{name}: {e}")))?;
+        let frame = compose(fx, &dark, &painter, &Plain).map_err(|e| windows::core::Error::new(E_FAIL, format!("{name}: {e}")))?;
         for dpi in [96u32, 144] {
             run(&mut matrix, &format!("{name}@{dpi}"), dpi, &dark, &frame)?;
         }
     }
     if let (Some(a), Some((_, fx))) = (accent, fixtures.iter().find(|(n, _)| n == "component-button")) {
         let theme = Theme::dark().with_accent(a);
-        let frame = compose(fx, &theme, &painter).map_err(|e| windows::core::Error::new(E_FAIL, e))?;
+        let frame = compose(fx, &theme, &painter, &Plain).map_err(|e| windows::core::Error::new(E_FAIL, e))?;
         run(&mut matrix, "component-button-system-accent@96", 96, &theme, &frame)?;
     }
     // The SVG path must really draw (a broken one silently falls back to the Puzzle glyph).
@@ -497,6 +566,16 @@ fn run_inner(out: &Path) -> Result<bool> {
     let (warn_px, crit_px) = (banner_glyph_coverage(&off, &painter, &dark, "warn")?, banner_glyph_coverage(&off, &painter, &dark, "crit")?);
     let severity_ok = crit_px >= 0.6 * warn_px;
     all_ok &= severity_ok;
+    all_ok &= clock_reads.len() == CLOCK_READS.len() && clock_reads.iter().all(|r| r["pass"] == true);
+    let (fixed, at) = (WinFormat::fixed(CLOCK_12H), civil(civil_ms(2027, 1, 15, 14, 5, 9, 0)));
+    let time_pictures: Vec<Value> = TIME_PICTURES
+        .iter()
+        .map(|(picture, want)| {
+            let text = fixed.time_in(picture, at);
+            json!({"picture": picture, "text": text, "pass": text.as_deref() == Some(*want)})
+        })
+        .collect();
+    all_ok &= time_pictures.iter().all(|r| r["pass"] == true);
     let failed = |rows: &[Value]| rows.iter().filter(|r| r["pass"] == false).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
     let report = json!({
         "result": if all_ok { "PASS" } else { "FAIL" },
@@ -507,6 +586,8 @@ fn run_inner(out: &Path) -> Result<bool> {
         "svg_pixels": svg_pixels,
         "hostile_svgs": hostile,
         "severity_glyphs": {"warn_px": warn_px.round(), "crit_px": crit_px.round(), "pass": severity_ok},
+        "clock_reads": clock_reads,
+        "time_pictures": time_pictures,
         "system_accent": accent.map(hex),
         "cases_failed": failed(&cases),
         "matrix_failed": failed(&matrix),

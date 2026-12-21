@@ -10,7 +10,8 @@
   hello-lazy} next to this script (pushed by `./dev.sh pc-island`; hello-fresh is hello.exe with
   fresh bytes appended, so the antivirus holds its first start; hello-lazy is installed into the
   data folder and approved with the settings CLI: onDemand, a required secret). Starts the island
-  with SHIMA_DEV=1 (dev pipe commands, `--plugin`), `--dev-dry-effects` (open_url / open_uri /
+  with SHIMA_DEV=1 (dev pipe commands, `--plugin`), `--dev-presence free` (banners pop even while
+  the user is in a full-screen app), `--dev-dry-effects` (open_url / open_uri /
   copy are reported, never performed: no app opens, the clipboard is untouched),
   WNL_NO_ACTIVATE=1 (inherited by shima-settings, which then never takes the foreground) and a
   throwaway SHIMA_DATA_DIR. Never moves the mouse or types: hover and clicks are pipe commands;
@@ -95,6 +96,8 @@ function Children { @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($
 $names = @('hello', 'hello-py', 'hello-fresh', 'hello-crashy')
 $plugArgs = @(); foreach ($n in $names) { $plugArgs += @('--plugin', ('"' + (Join-Path $root "plugins\$n") + '"')) }
 $plugArgs += '--dev-dry-effects'
+# The user may be in a full-screen app (Windows says busy: no banner pops): banners are pinned on.
+$plugArgs += @('--dev-presence', 'free')
 # hello-lazy is installed and approved like a user would (the settings window only lists
 # installed plugins). This first start of the new shima-settings bytes also takes the antivirus
 # hold, so the window opens quickly later.

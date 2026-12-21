@@ -190,7 +190,7 @@
         "pill": {
           "type": "object",
           "properties": {
-            "relevance": {"type": "integer", "minimum": 0, "maximum": 100},
+            "relevance": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Highest owns the pill (ties: the user's plugin order). 0 (the default) = fallback claim: owns it only while no other plugin claims above 0, never counted in +N. To claim nothing, omit `pill`"},
             "leading": {"$ref": "#/$defs/node"},
             "center": {"$ref": "#/$defs/node"},
             "trailing": {"$ref": "#/$defs/node"},

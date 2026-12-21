@@ -44,6 +44,17 @@
 #                               left (island visible < 2 min). Captures of the shape rect only,
 #                               corners masked here, into .pc-captures/ (and SHIMA_CAPTURE_COPY_DIR
 #                               from the environment or .pc.env when set)
+#   ./dev.sh pc-clock           build-win -> pc-stop -> push both exes, tools/pc_clock.ps1 and hello
+#                               -> on the PC, in a throwaway SHIMA_DATA_DIR with hello installed and
+#                               approved by the settings CLI: hello (relevance 10) owns the pill over
+#                               the built-in clock (0); two warn alerts rank by the user's order and
+#                               `shima-settings --move clock up` flips them live; hello off, the
+#                               pill reads the user's own Windows short time (= --clock-check =
+#                               .NET's culture); collapsed idle for ~2 min draws one frame per
+#                               minute, on the minute, and none between; time-set / resume / format
+#                               messages re-arm the minute timer without drawing; the clock off too,
+#                               the pill is empty. Island on screen ~2.5 min, never focused; captures
+#                               of the shape only, corners masked, into .pc-captures/
 #   ./dev.sh pc-plugins         build-win -> pc-stop -> push shima.exe, tools/pc_plugins.ps1 and 6
 #                               plugin folders (hello, hello-crashy = --crash-after 0, hello-hang =
 #                               --hang-after 0, hello-py, hello-flood = hello-py --flood, hello-spam
@@ -250,7 +261,7 @@ cmd_pc_selftest() {
     line FAIL pc-selftest "no selftest.json" "$T0"; return 1
   fi
   local summary result
-  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
+  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) clock_reads=[\([.clock_reads[] | "\(.locale)=\(.text):\(.pass)"] | join(","))] time_pictures=[\([.time_pictures[] | "\(.text):\(.pass)"] | join(","))] max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
   result=$(jq -r .result "$json")
   echo "SELFTEST $json"
   [ "$result" = PASS ] || rc=1
@@ -548,6 +559,64 @@ cmd_pc_island() {
   return $rc
 }
 
+cmd_pc_clock() {
+  local T0 t0 out rc=0; T0=$(now)
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  $PC stop "$PC_SUBDIR\\plugins\\hello\\hello.exe" >/dev/null 2>&1
+  local src="$LOG_DIR/clock-plugins"
+  rm -rf "$src"; mkdir -p "$src/hello"
+  cp "$WIN_HELLO_EXE" examples/hello/shima-plugin.json examples/hello/icon.svg "$src/hello/"
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/pc_clock.ps1 || return 1
+  t0=$(now)
+  if out=$($PC push "$src"/* --to "$PC_SUBDIR\\plugins" 2>&1); then line PASS pc-push-plugins "hello" "$t0"
+  else echo "$out"; line FAIL pc-push-plugins "" "$t0"; return 1; fi
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_clock.ps1"
+  t0=$(now)
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 300 2>&1 | tr -d '\r')
+  local log="$LOG_DIR/pc-clock.log"
+  echo "$out" >"$log"
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    # The orphaned script would keep the island on screen (see pc-plugins): stop both now.
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\clock-run" --out "$LOG_DIR/clock-run-leftover" --remove 2>&1 | tail -1
+    line FAIL pc-clock-run "exec timed out; script, island and data removed log=$log" "$t0"; return 1
+  fi
+  grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-clock-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-clock-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-clock-prepare CHECK 'approve=True clock_check_picture=.+'
+  check pc-clock-owner OWNER 'owner=hello clock=Running/builtin/builtin=True clock_pid= ranks=hello:1,clock:2'
+  check pc-clock-rank RANK 'before=hello/ranka move=\[OK move clock up island=applied\] after=clock/rankb left= order=clock:1,hello:2'
+  check pc-clock-text CLOCK 'owner=clock .* same=True'
+  check pc-clock-page PAGE 'tab=clock time=\[.+\] date=\[.+\]'
+  # One frame per minute boundary crossed, each a timer frame drawn within 250 ms of :00, none between.
+  local f; f=$(grep '^FRAMES' <<<"$out" | tail -1)
+  local frames bounds timer maxoff anims
+  frames=$(sed -n 's/.* frames=\([0-9]*\) .*/\1/p' <<<"$f"); bounds=$(sed -n 's/.* boundaries=\([0-9]*\) .*/\1/p' <<<"$f")
+  timer=$(sed -n 's/.* timer_frames=\([0-9]*\) .*/\1/p' <<<"$f"); maxoff=$(sed -n 's/.* max_offset_ms=\([0-9]*\) .*/\1/p' <<<"$f")
+  anims=$(sed -n 's/.* animations=\([0-9]*\) .*/\1/p' <<<"$f")
+  if [ -n "$frames" ] && [ "$frames" -ge 2 ] && [ "$frames" = "$bounds" ] && [ "$frames" = "$timer" ] && [ "${maxoff:-9999}" -lt 250 ] && [ "$anims" = 0 ] && grep -q 'due_aligned=True' <<<"$f"; then
+    line PASS pc-clock-frames "${f#FRAMES }" "$(now)"
+  else line FAIL pc-clock-frames "${f:-no FRAMES line}" "$(now)"; rc=1; fi
+  check pc-clock-sim SIM 'events=3 frames=0 due_aligned=True due_in_ms=[0-9]+'
+  check pc-clock-empty EMPTY 'owner= mode=pill disable=\[OK disable clock island=applied\] box=pill/empty label=Shima timer_due=$'
+  check pc-clock-quit QUIT 'exited=True'
+  check pc-clock-left LEFT 'pids=\[\]'
+  check pc-clock-focus FOREGROUND 'taken=False'
+  check pc-clock-cleanup CLEANUP 'data_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-clock-killed "" "$(now)"; rc=1; fi
+  t0=$(now)
+  local caps="$CAPTURES/clock-$(date +%Y%m%d-%H%M%S)"
+  local copy; copy=$(pc_env SHIMA_CAPTURE_COPY_DIR)
+  local saved; saved=$(python3 tools/mask_capture.py "$log" "$caps" ${copy:+"$copy"} 2>&1)
+  if grep -q '^CAPTURE' <<<"$saved"; then line PASS pc-clock-captures "pngs=$(grep -c "^CAPTURE $caps" <<<"$saved") dir=$caps" "$t0"
+  else echo "$saved"; line FAIL pc-clock-captures "" "$t0"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-clock "log=$log" "$T0"; else line FAIL pc-clock "log=$log" "$T0"; fi
+  return $rc
+}
+
 cmd_pc_show_settings() {
   local T0 t0 out rc=0 pid png; T0=$(now)
   build_win pc-build || return 1
@@ -597,6 +666,7 @@ case "${1:-}" in
   pc-plugins) cmd_pc_plugins ;;
   pc-consent) cmd_pc_consent ;;
   pc-island) cmd_pc_island ;;
+  pc-clock) cmd_pc_clock ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
   pc-measure) shift; cmd_pc_measure "$@" ;;

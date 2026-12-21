@@ -16,8 +16,10 @@
 //!   MA_NOACTIVATE, so the island never takes focus.
 //! * Idle renders nothing: the message loop blocks in GetMessage; a frame loop (paced by
 //!   DwmFlush) runs only while the shape springs or a bounded pulse/sweep is on screen; host-
-//!   advanced values (clock, countdowns, a banner leaving, staleness) arm one one-shot timer. With
-//!   animations off (Settings > Accessibility) the shape jumps to its target in one frame.
+//!   advanced values (the clock's minute, countdowns, a banner leaving, staleness) arm one one-shot
+//!   timer. A time set, a zone or regional-format change and a resume from sleep lay out again
+//!   and re-arm it (timers don't run while asleep). With animations off (Settings >
+//!   Accessibility) the shape jumps to its target in one frame.
 //! * Hosts the installed plugins the user approved (and `--plugin` folders with `SHIMA_DEV=1`);
 //!   shima-settings tells it what changed through the control pipe (`reload`,
 //!   `settings-changed`, `island-settings`). The plugins' threads fill the host's [`Inbox`]
@@ -25,6 +27,7 @@
 //!   low-priority timer continues a backlog, so input, paint and timers keep their turn.
 
 pub mod effects;
+pub mod locale;
 pub mod paint;
 pub mod pipe;
 pub mod render;
@@ -33,7 +36,7 @@ pub mod selftest;
 use crate::host::spawn_win::WinBackend;
 use crate::host::{Clock, Host, Inbox, Options};
 use crate::model::{
-    Command, D3dDriver, IslandArgs, Morph, PILL, Shape, Snapshot, TOP_MARGIN, ack_json, canvas_dips, canvas_px, error_json, shape_rect_dips, window_origin,
+    Command, D3dDriver, IslandArgs, Morph, PILL, Shape, Snapshot, SystemEvent, TOP_MARGIN, ack_json, canvas_dips, canvas_px, error_json, shape_rect_dips, window_origin,
 };
 use crate::ui::{DEV_SOURCE, Effect, Intent, IntentStep, LEAVE_GRACE_MS, NodeClock, Scene, Surface, Ui, banner_id};
 use paint::{Body, Painter};
@@ -70,6 +73,10 @@ const GRACE_TIMER: usize = 5;
 const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_PLUGIN: u32 = WM_APP + 2;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+/// `sim intl`: Windows refuses to post WM_SETTINGCHANGE (sync-only), so the pipe posts this one,
+/// routed to the same handler.
+const WM_APP_SIM_SETTINGCHANGE: u32 = WM_APP + 4;
 /// While an alert waits out Windows' busy state (full screen, presentation): nothing tells us
 /// when it ends.
 const PRESENCE_RECHECK_MS: i64 = 60_000;
@@ -86,6 +93,8 @@ struct App {
     /// One log line per GPU incident, not one per frame while it lasts.
     gpu_error_logged: bool,
     painter: Painter,
+    /// The user's clock and date formats.
+    local: locale::WinFormat,
     theme: Theme,
     reduced_motion: bool,
     dpi: u32,
@@ -124,6 +133,10 @@ struct App {
     frames_total: u64,
     frames_since_idle: u64,
     timer_frames: u64,
+    /// When the one-shot surface timer fires (Unix ms).
+    timer_due: Option<i64>,
+    last_frame_ms: i64,
+    system_events: u64,
     animations: u64,
     anim_started: Instant,
     anim_frames: u64,
@@ -161,6 +174,7 @@ fn primary_monitor() -> (RECT, u32) {
 }
 
 /// The local clock now (Unix ms shifted by the zone), for the clock, `time` nodes and quiet hours.
+/// Read from Windows every time, so a new time zone counts at once.
 fn local_ms() -> i64 {
     let t = unsafe { GetLocalTime() };
     let n = |v: u16| i64::from(v);
@@ -228,6 +242,7 @@ impl App {
             banner: banner.as_ref().map(|(l, n)| (l, *n)),
             listed: self.host.alerts.listed(),
             clock,
+            local: &self.local,
             theme: &self.theme,
             measure: &self.painter,
             anim,
@@ -285,6 +300,7 @@ impl App {
         }
         self.frames_total += 1;
         self.frames_since_idle += 1;
+        self.last_frame_ms = self.ticks.now().wall;
         self.update_region();
     }
 
@@ -312,7 +328,11 @@ impl App {
     /// Lay out what is on screen again and draw it if it changed (springing to a new shape when
     /// its size did). Returns whether a frame was drawn.
     fn refresh(&mut self) -> bool {
-        self.presence = if self.host.alerts.live().is_empty() { Presence::Free } else { effects::presence() };
+        self.presence = match self.args.presence {
+            Some(p) => p,
+            None if self.host.alerts.live().is_empty() => Presence::Free,
+            None => effects::presence(),
+        };
         let mut c = self.compose();
         if c.banner != self.banner || (c.surface == Surface::Confirm && self.surface != Surface::Confirm) {
             // What a click lands on changed under the pointer (a banner's time ran out, a crit took
@@ -423,6 +443,7 @@ impl App {
         let recheck = waiting.then_some(now + PRESENCE_RECHECK_MS);
         let alerts = self.host.alerts.next_deadline(now, local_min);
         let next = [self.frame.next_change, alerts, self.stale_at, recheck].into_iter().flatten().min();
+        self.timer_due = next;
         unsafe {
             match next {
                 Some(t) => {
@@ -449,6 +470,9 @@ impl App {
                 frames_rendered_total: self.frames_total,
                 frames_since_idle: self.frames_since_idle,
                 timer_frames: self.timer_frames,
+                timer_due_ms: self.timer_due,
+                last_frame_ms: self.last_frame_ms,
+                system_events: self.system_events,
                 animations_started: self.animations,
                 last_anim_ms: self.last_anim_ms,
                 last_anim_frames: self.last_anim_frames,
@@ -462,6 +486,11 @@ impl App {
                 banner: self.banner.clone(),
                 high_contrast: self.theme.hc,
                 reduced_motion: self.reduced_motion,
+                presence: match self.presence {
+                    Presence::Free => "free",
+                    Presence::QuietTime => "quiet",
+                    Presence::Busy => "busy",
+                },
             };
         }
     }
@@ -487,15 +516,28 @@ impl App {
     }
 
     /// High contrast or the animation setting changed: everything is drawn again. These messages
-    /// also come for unrelated changes (environment, time zone, taskbar): then nothing is drawn.
+    /// also come for other changes (the regional format, environment, taskbar): then the surface
+    /// is only laid out again, and drawn if its text changed (a 12 h clock turned 24 h).
     fn restyle(&mut self) {
         let look = effects::system_look();
-        if look == (self.theme, self.reduced_motion) {
-            return;
+        if look != (self.theme, self.reduced_motion) {
+            (self.theme, self.reduced_motion) = look;
+            self.frame = Frame::default();
         }
-        (self.theme, self.reduced_motion) = look;
-        self.frame = Frame::default();
         self.refresh();
+    }
+
+    /// The time, its zone or format changed, or the PC woke up: lay out again (the clock reads
+    /// Windows each time) and re-arm the one-shot timer on the next minute.
+    fn system_event(&mut self, e: SystemEvent) {
+        self.system_events += 1;
+        match e {
+            SystemEvent::Intl => self.restyle(),
+            SystemEvent::TimeChange | SystemEvent::Resume => {
+                self.refresh();
+            }
+        }
+        self.publish();
     }
 
     /// After plugin work: re-arm the one-shot timer for the next protocol deadline, refresh the
@@ -822,7 +864,8 @@ impl App {
                 if plugin.as_deref().is_some_and(|p| !self.host.loaded(p)) {
                     return error_json("no such plugin");
                 }
-                let r = self.host.alerts.raise(plugin.as_deref().unwrap_or(DEV_SOURCE), 0, spec, &[], now.wall);
+                let source = plugin.as_deref().unwrap_or(DEV_SOURCE);
+                let r = self.host.alerts.raise(source, self.host.rank(source), spec, &[], now.wall);
                 self.refresh();
                 json!({"ok": true, "cmd": "raise", "result": format!("{r:?}")}).to_string()
             }
@@ -831,6 +874,17 @@ impl App {
             Command::Notice(Notice::IslandSettings) => {
                 self.host.island_settings();
                 ack_json(c)
+            }
+            Command::Notice(Notice::Rescan) => done(self.host.rescan(now)),
+            Command::Sim(e) => {
+                // The real message, through the window procedure, like the system sends it.
+                let (msg, wp) = match e {
+                    SystemEvent::TimeChange => (WM_TIMECHANGE, 0),
+                    SystemEvent::Resume => (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+                    SystemEvent::Intl => (WM_APP_SIM_SETTINGCHANGE, 0),
+                };
+                let posted = unsafe { PostMessageW(Some(self.hwnd), msg, WPARAM(wp), LPARAM(0)) };
+                return posted.map_or_else(|e| error_json(&e.to_string()), |()| ack_json(c));
             }
             // Answered by the pipe thread itself.
             Command::State | Command::Ping | Command::Plugins | Command::JobCheck(_) => ack_json(c),
@@ -952,9 +1006,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+        WM_SETTINGCHANGE | WM_APP_SIM_SETTINGCHANGE => {
+            with_app(|a| a.system_event(SystemEvent::Intl));
+            LRESULT(0)
+        }
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             with_app(|a| a.restyle());
             LRESULT(0)
+        }
+        WM_TIMECHANGE => {
+            with_app(|a| a.system_event(SystemEvent::TimeChange));
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC => {
+            with_app(|a| a.system_event(SystemEvent::Resume));
+            LRESULT(1)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             with_app(|a| a.layout());
@@ -1036,7 +1102,7 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_APP_PLUGIN, WPARAM(0), LPARAM(0));
     });
     let backend = WinBackend::new(sink.clone()).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
-    let mut opts = Options::default();
+    let mut opts = Options { builtins: crate::builtin::all(), ..Options::default() };
     if let Some(ms) = args.ping_idle_ms {
         opts.timeouts.ping_idle_ms = ms;
     }
@@ -1061,6 +1127,7 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         gpu: Some(gpu),
         gpu_error_logged: false,
         painter: Painter::new()?,
+        local: locale::WinFormat::user(),
         theme,
         reduced_motion,
         dpi,
@@ -1088,6 +1155,9 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         frames_total: 0,
         frames_since_idle: 0,
         timer_frames: 0,
+        timer_due: None,
+        last_frame_ms: 0,
+        system_events: 0,
         animations: 0,
         anim_started: Instant::now(),
         anim_frames: 0,

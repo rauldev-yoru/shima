@@ -5,6 +5,7 @@
 //! unit-tested on Linux.
 
 pub mod alerts;
+pub mod builtin;
 pub mod consent;
 pub mod diff;
 #[cfg(any(test, feature = "fixtures"))]

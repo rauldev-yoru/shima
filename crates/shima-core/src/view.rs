@@ -26,7 +26,8 @@ pub struct View {
 /// Closed pill content of one plugin; only the owner's is shown.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Pill {
-    /// 0-100; 0 never owns the pill (the clock does).
+    /// 0-100; 0 = a fallback claim (the built-in clock): it owns the pill only while no other
+    /// plugin claims it, and never counts in `+N`. A plugin that wants no pill sends no `Pill`.
     #[serde(default)]
     pub relevance: u8,
     #[serde(default)]
@@ -325,7 +326,10 @@ pub enum TimeFormat {
     Relative,
     Elapsed,
     Countdown,
+    /// The user's short time without seconds (Windows' own format).
     Clock,
+    /// The user's long date.
+    Date,
 }
 
 /// Rendered and advanced by the host: plugins never publish once per second.

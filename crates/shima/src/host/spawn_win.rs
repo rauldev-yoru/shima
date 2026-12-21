@@ -349,8 +349,8 @@ impl Backend for WinBackend {
 }
 
 impl Child for WinChild {
-    fn pid(&self) -> u32 {
-        self.pid
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
     }
 
     fn send(&mut self, line: &str) -> std::io::Result<()> {

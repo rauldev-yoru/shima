@@ -9,6 +9,7 @@
 //! `shima.exe --selftest <dir>`      render the island states and the component/surface fixture
 //!                                   matrix to PNG offscreen, with checks in `selftest.json`
 //! `shima.exe --identity-check <out.json>`  package identity + notification access report
+//! `shima.exe --clock-check`         the clock's text now in the user's Windows formats (JSON)
 //! `shima.exe --plugin-check <dir>`  protocol conformance run of one plugin (any OS)
 //! `shima.exe --settings`            start `shima-settings.exe` (egui, separate process)
 
@@ -46,6 +47,8 @@ fn main() {
             let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| "selftest".into());
             shima::island::selftest::run(&dir)
         }
+        #[cfg(windows)]
+        Some("--clock-check") => shima::island::locale::check(),
         #[cfg(windows)]
         Some("--identity-check") => {
             let out = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| "identity-check.json".into());

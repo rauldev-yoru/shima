@@ -9,7 +9,7 @@ use shima_core::alerts::{Live, MuteFor};
 use shima_core::layout::{self, Anim, BannerState, Body, Ctx, Frame, NodeBox, Target, TextMeasure};
 use shima_core::pill::Owner;
 use shima_core::theme::Theme;
-use shima_core::time::Clock;
+use shima_core::time::{Clock, LocalFormat};
 use shima_core::view::{Action, Page, Tone};
 use std::collections::HashMap;
 
@@ -194,6 +194,8 @@ pub struct Scene<'a> {
     /// Live alerts off the banner (the pill's badge).
     pub listed: usize,
     pub clock: Clock,
+    /// How the clock and dates read (Windows' formats in the island).
+    pub local: &'a dyn LocalFormat,
     pub theme: &'a Theme,
     pub measure: &'a dyn TextMeasure,
     /// See [`Ctx::anim`].
@@ -281,7 +283,8 @@ impl Ui {
     pub fn compose(&self, s: &Scene) -> (Surface, Frame) {
         let surface = self.surface(s);
         let lang = strings::lang();
-        let ctx = |received_ms: i64| Ctx { theme: s.theme, measure: s.measure, clock: s.clock, received_ms, lang, hover: self.hover.as_deref(), anim: s.anim };
+        let ctx =
+            |received_ms: i64| Ctx { theme: s.theme, measure: s.measure, clock: s.clock, local: s.local, received_ms, lang, hover: self.hover.as_deref(), anim: s.anim };
         let frame = match surface {
             Surface::Pill => {
                 let face = s.owner.plugin.and_then(|p| s.faces.iter().find(|f| f.id == p));
@@ -480,6 +483,7 @@ mod tests {
     use shima_core::layout::fake::FakeMeasure;
     use shima_core::layout::{BANNER_OPEN_ID, CONFIRM_OPEN_ID, SETTINGS_ID};
     use shima_core::pill::PillBoard;
+    use shima_core::time::Plain;
     use shima_core::validate::parse_view;
     use shima_core::view::View;
 
@@ -522,7 +526,17 @@ mod tests {
 
     fn scene<'a>(w: &'a World, alerts: &'a mut AlertQueue, faces: &'a [Face<'a>], now: i64) -> Scene<'a> {
         let banner = alerts.banner(now, 12 * 60, Presence::Free);
-        Scene { faces, owner: w.pills.owner(), banner, listed: 0, clock: Clock { now_ms: now, utc_offset_min: -300 }, theme: &w.theme, measure: &FakeMeasure, anim: None }
+        Scene {
+            faces,
+            owner: w.pills.owner(),
+            banner,
+            listed: 0,
+            clock: Clock { now_ms: now, utc_offset_min: -300 },
+            local: &Plain,
+            theme: &w.theme,
+            measure: &FakeMeasure,
+            anim: None,
+        }
     }
 
     fn click(ui: &mut Ui, s: &Scene, id: &str, confirmed: bool) -> Effect {
@@ -570,8 +584,16 @@ mod tests {
             let now = 2_701;
             let ages = nodes.ages(now);
             let clock = Clock { now_ms: NOW, utc_offset_min: -300 };
-            let ctx =
-                Ctx { theme: &theme, measure: &FakeMeasure, clock, received_ms: NOW, lang: strings::lang(), hover: None, anim: Some(Anim { t: now, changed: &ages }) };
+            let ctx = Ctx {
+                theme: &theme,
+                measure: &FakeMeasure,
+                clock,
+                local: &Plain,
+                received_ms: NOW,
+                lang: strings::lang(),
+                hover: None,
+                anim: Some(Anim { t: now, changed: &ages }),
+            };
             assert!(!layout::pill(slot.view.as_ref(), 0, 0, &ctx).animating, "dot_changes={dot_changes}");
         }
     }

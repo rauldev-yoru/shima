@@ -1,5 +1,6 @@
 //! Host-advanced time: formats `time` nodes for "now" and says when the text next changes, so
-//! the island arms one one-shot timer instead of redrawing on a tick (idle = 0 frames).
+//! the island arms one one-shot timer instead of redrawing on a tick (idle = 0 frames). The
+//! wall-clock formats (`clock`, `date`) follow the user's OS settings through [`LocalFormat`].
 
 use crate::view::{Time, TimeFormat};
 
@@ -88,16 +89,171 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// "HH:MM" of `ms` in local time.
-pub fn clock_text(ms: i64, utc_offset_min: i32) -> String {
-    let local = ms + utc_offset_min as i64 * MIN;
-    let m = local.div_euclid(MIN).rem_euclid(24 * 60);
-    format!("{:02}:{:02}", m / 60, m % 60)
+/// A local calendar date-time (what Windows calls a SYSTEMTIME); `weekday` 0 = Sunday.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Civil {
+    pub year: i64,
+    pub month: u8,
+    pub day: u8,
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub ms: u16,
 }
 
-/// When "HH:MM" next changes.
+/// The calendar fields of `local_ms` (Unix ms already shifted by the zone).
+pub fn civil(local_ms: i64) -> Civil {
+    let days = local_ms.div_euclid(DAY);
+    let rest = local_ms.rem_euclid(DAY);
+    // Inverse of days_from_civil (same public-domain algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Civil {
+        year,
+        month,
+        day,
+        weekday: (days + 4).rem_euclid(7) as u8,
+        hour: (rest / HOUR) as u8,
+        minute: (rest % HOUR / MIN) as u8,
+        second: (rest % MIN / SEC) as u8,
+        ms: (rest % SEC) as u16,
+    }
+}
+
+/// How wall-clock text reads: the island asks Windows (the user's short time without seconds and
+/// long date, which change with Settings > Time & language), tests and other OSes a fixed form.
+pub trait LocalFormat {
+    fn short_time(&self, t: Civil) -> String;
+    fn long_date(&self, t: Civil) -> String;
+}
+
+/// `14:39` and `2026-12-17`: the stand-in off Windows and in tests.
+pub struct Plain;
+
+impl LocalFormat for Plain {
+    fn short_time(&self, t: Civil) -> String {
+        format!("{:02}:{:02}", t.hour, t.minute)
+    }
+
+    fn long_date(&self, t: Civil) -> String {
+        format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
+    }
+}
+
+/// When the minute of `ms` next changes (every zone is a whole number of minutes off UTC).
 pub fn next_minute(ms: i64) -> i64 {
     next_boundary(0, ms, MIN)
+}
+
+/// A piece of a Windows time picture (`GetTimeFormatEx`'s `lpFormat`): a run of one field letter,
+/// or literal text (quoted or not in the picture).
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Field(char, usize),
+    Text(String),
+}
+
+fn pieces(picture: &str) -> Vec<Piece> {
+    fn text(out: &mut Vec<Piece>, s: &str) {
+        match out.last_mut() {
+            Some(Piece::Text(t)) => t.push_str(s),
+            _ => out.push(Piece::Text(s.to_owned())),
+        }
+    }
+    let mut out = Vec::new();
+    let mut chars = picture.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            'h' | 'H' | 'm' | 's' | 't' => {
+                let mut n = 1;
+                while chars.next_if_eq(&c).is_some() {
+                    n += 1;
+                }
+                out.push(Piece::Field(c, n));
+            }
+            '\'' => {
+                let mut lit = String::new();
+                loop {
+                    match chars.next() {
+                        Some('\'') if chars.next_if_eq(&'\'').is_some() => lit.push('\''),
+                        Some('\'') | None => break,
+                        Some(c) => lit.push(c),
+                    }
+                }
+                text(&mut out, &lit);
+            }
+            c => text(&mut out, c.encode_utf8(&mut [0; 4])),
+        }
+    }
+    out
+}
+
+/// The short time picture without seconds, for `GetTimeFormatEx` with no flags. Windows'
+/// `TIME_NOSECONDS` mangles quoted text after the seconds (measured: `HH.mm.ss 'Uhr'` gives
+/// `14.05 2r`, `HH 'h' mm 'min' ss 's'` gives `14 h 05min`), so the seconds go here instead: with
+/// the separator before them (`h:mm:ss tt` -> `h:mm tt`), or, when the minutes carry a unit,
+/// with the seconds' own unit (`HH'h'mm'm'ss's'` -> `HH'h'mm'm'`). `marker`: the AM/PM text to
+/// write in place of `t`/`tt` (a fixed locale's own, since `GetTimeFormatEx` refuses
+/// `LOCALE_NOUSEROVERRIDE`); `None` leaves them to Windows.
+pub fn minutes_picture(picture: &str, marker: Option<&str>) -> String {
+    let mut p = pieces(picture);
+    if let Some(i) = p.iter().position(|x| matches!(x, Piece::Field('s', _))) {
+        let text_at = |j: usize| matches!(p.get(j), Some(Piece::Text(_)));
+        let before = i.checked_sub(1).filter(|&b| text_at(b));
+        let after = Some(i + 1).filter(|&a| text_at(a));
+        let last = after == Some(p.len() - 1);
+        let unit = before.is_some_and(|b| matches!(&p[b], Piece::Text(t) if t.chars().any(char::is_alphabetic)));
+        if unit {
+            if let Some(Piece::Text(t)) = before.map(|b| &mut p[b]) {
+                t.truncate(t.trim_end().len());
+            }
+            if let Some(Piece::Text(t)) = after.map(|a| &mut p[a]) {
+                let rest = t.trim_start().trim_start_matches(|c: char| !c.is_whitespace());
+                *t = if last { String::new() } else { rest.to_owned() };
+            }
+            p.remove(i);
+        } else {
+            p.remove(i);
+            if let Some(b) = before {
+                p.remove(b);
+            }
+        }
+    }
+    // Texts that end up side by side are merged: `'a''b'` would read as `a'b`.
+    let mut merged: Vec<Piece> = Vec::new();
+    for piece in p {
+        let piece = match (piece, marker) {
+            (Piece::Field('t', n), Some(m)) => Piece::Text(if n == 1 { m.chars().take(1).collect() } else { m.to_owned() }),
+            (piece, _) => piece,
+        };
+        match (merged.last_mut(), piece) {
+            (Some(Piece::Text(t)), Piece::Text(next)) => t.push_str(&next),
+            (_, piece) => merged.push(piece),
+        }
+    }
+    let mut out = String::new();
+    for piece in merged {
+        match piece {
+            Piece::Field(c, n) => out.extend(std::iter::repeat_n(c, n)),
+            Piece::Text(t) if t.is_empty() => {}
+            Piece::Text(t) => out.push_str(&format!("'{}'", t.replace('\'', "''"))),
+        }
+    }
+    out
+}
+
+/// When the local day of `ms` next changes.
+fn next_midnight(ms: i64, utc_offset_min: i32) -> i64 {
+    let off = i64::from(utc_offset_min) * MIN;
+    next_boundary(0, ms + off, DAY) - off
 }
 
 fn next_boundary(origin: i64, now: i64, unit: i64) -> i64 {
@@ -109,13 +265,16 @@ fn hm(ms: i64) -> (i64, i64) {
 }
 
 /// Text of a `time` node at `clock`, plus the instant it next changes (`None` = never).
-pub fn format(t: &Time, clock: Clock, lang: Lang) -> (String, Option<i64>) {
+pub fn format(t: &Time, clock: Clock, lang: Lang, local: &dyn LocalFormat) -> (String, Option<i64>) {
     let now = clock.now_ms;
     let instant = t.since.as_deref().or(t.until.as_deref()).and_then(parse_iso);
     let es = lang == Lang::Es;
+    let at_local = |ms: i64| civil(ms + i64::from(clock.utc_offset_min) * MIN);
     match (t.format, instant) {
-        (TimeFormat::Clock, Some(at)) => (clock_text(at, clock.utc_offset_min), None),
-        (TimeFormat::Clock, None) => (clock_text(now, clock.utc_offset_min), Some(next_minute(now))),
+        (TimeFormat::Clock, Some(at)) => (local.short_time(at_local(at)), None),
+        (TimeFormat::Clock, None) => (local.short_time(at_local(now)), Some(next_minute(now))),
+        (TimeFormat::Date, Some(at)) => (local.long_date(at_local(at)), None),
+        (TimeFormat::Date, None) => (local.long_date(at_local(now)), Some(next_midnight(now, clock.utc_offset_min))),
         (_, None) => ("—".into(), None),
         (TimeFormat::Elapsed, Some(at)) => {
             let d = (now - at).max(0);
@@ -186,28 +345,50 @@ mod tests {
     fn relative_and_elapsed_change_on_minute_boundaries() {
         let at = parse_iso(AT).unwrap();
         let rel = t(TimeFormat::Relative, Some(AT), None);
-        assert_eq!(format(&rel, clock(at + 30 * SEC), Lang::Es), ("ahora".into(), Some(at + MIN)));
-        assert_eq!(format(&rel, clock(at + 3 * MIN + 5 * SEC), Lang::Es), ("hace 3 min".into(), Some(at + 4 * MIN)));
-        assert_eq!(format(&rel, clock(at + 2 * HOUR), Lang::En).0, "2 h ago");
+        assert_eq!(format(&rel, clock(at + 30 * SEC), Lang::Es, &Plain), ("ahora".into(), Some(at + MIN)));
+        assert_eq!(format(&rel, clock(at + 3 * MIN + 5 * SEC), Lang::Es, &Plain), ("hace 3 min".into(), Some(at + 4 * MIN)));
+        assert_eq!(format(&rel, clock(at + 2 * HOUR), Lang::En, &Plain).0, "2 h ago");
         let el = t(TimeFormat::Elapsed, Some(AT), None);
-        assert_eq!(format(&el, clock(at + 75 * MIN), Lang::Es), ("1 h 15 min".into(), Some(at + 76 * MIN)));
+        assert_eq!(format(&el, clock(at + 75 * MIN), Lang::Es, &Plain), ("1 h 15 min".into(), Some(at + 76 * MIN)));
     }
 
     #[test]
     fn countdown_ticks_seconds_only_in_the_last_minute() {
         let at = parse_iso(AT).unwrap();
         let cd = t(TimeFormat::Countdown, None, Some(AT));
-        assert_eq!(format(&cd, clock(at - 4 * MIN - 30 * SEC), Lang::Es), ("5 min".into(), Some(at - 4 * MIN)));
-        assert_eq!(format(&cd, clock(at - 45 * SEC), Lang::Es), ("45 s".into(), Some(at - 44 * SEC)));
-        assert_eq!(format(&cd, clock(at + SEC), Lang::Es), ("0 s".into(), None));
+        assert_eq!(format(&cd, clock(at - 4 * MIN - 30 * SEC), Lang::Es, &Plain), ("5 min".into(), Some(at - 4 * MIN)));
+        assert_eq!(format(&cd, clock(at - 45 * SEC), Lang::Es, &Plain), ("45 s".into(), Some(at - 44 * SEC)));
+        assert_eq!(format(&cd, clock(at + SEC), Lang::Es, &Plain), ("0 s".into(), None));
     }
 
     #[test]
-    fn clock_format_uses_local_offset() {
+    fn clock_and_date_use_the_local_offset_and_change_on_the_minute_and_at_midnight() {
         let at = parse_iso(AT).unwrap();
-        assert_eq!(format(&t(TimeFormat::Clock, Some(AT), None), clock(0), Lang::Es), ("14:39".into(), None));
-        let (now_text, next) = format(&t(TimeFormat::Clock, None, None), clock(at), Lang::Es);
+        assert_eq!(format(&t(TimeFormat::Clock, Some(AT), None), clock(0), Lang::Es, &Plain), ("14:39".into(), None));
+        let (now_text, next) = format(&t(TimeFormat::Clock, None, None), clock(at), Lang::Es, &Plain);
         assert_eq!(now_text, "14:39");
         assert_eq!(next, Some(at + 9 * SEC)); // :51 -> next minute
+        let midnight = parse_iso("2026-12-18T00:00:00-05:00").unwrap();
+        assert_eq!(format(&t(TimeFormat::Date, None, None), clock(at), Lang::Es, &Plain), ("2026-12-17".into(), Some(midnight)));
+        let c = civil(civil_ms(2028, 2, 29, 23, 59, 58, 7));
+        assert_eq!((c.year, c.month, c.day, c.weekday, c.hour, c.minute, c.second, c.ms), (2028, 2, 29, 2, 23, 59, 58, 7));
+    }
+
+    #[test]
+    fn the_short_time_picture_drops_the_seconds_with_their_separator_or_their_unit() {
+        for (picture, want) in [
+            ("h:mm:ss tt", "h':'mm' 'tt"),
+            ("HH.mm.ss 'Uhr'", "HH'.'mm' Uhr'"),
+            ("HH'h'mm'm'ss's'", "HH'h'mm'm'"),
+            ("HH 'h' mm 'min' ss 's'", "HH' h 'mm' min'"),
+            ("h'h'mm'm'ss's' tt", "h'h'mm'm 'tt"),
+            ("tt h:mm:ss", "tt' 'h':'mm"),
+            ("HH:mm", "HH':'mm"),
+            ("H 'o''clock' mm", "H' o''clock 'mm"),
+        ] {
+            assert_eq!(minutes_picture(picture, None), want, "{picture}");
+        }
+        assert_eq!(minutes_picture("h:mm:ss tt", Some("PM")), "h':'mm' PM'", "a fixed locale's own marker");
+        assert_eq!(minutes_picture("h:mm t", Some("PM")), "h':'mm' P'");
     }
 }

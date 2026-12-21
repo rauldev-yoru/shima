@@ -5,7 +5,7 @@
 use crate::alerts::MuteFor;
 use crate::icons;
 use crate::theme::{Rgba, Theme, contrast, font_size, gap};
-use crate::time::{self, Clock, Lang};
+use crate::time::{self, Clock, Lang, LocalFormat};
 use crate::view::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,6 +34,8 @@ pub const INDETERMINATE_MS: i64 = 30_000;
 const SWEEP_MS: i64 = 1_200;
 /// Box ids of the host's own controls.
 pub const SETTINGS_ID: &str = "host:settings";
+/// The pill nobody owns (its box, for the control pipe's `boxes`).
+pub const EMPTY_PILL_ID: &str = "pill/empty";
 pub const BANNER_OPEN_ID: &str = "banner:open";
 pub const CONFIRM_OPEN_ID: &str = "confirm:open";
 pub const CONFIRM_CANCEL_ID: &str = "confirm:cancel";
@@ -260,6 +262,8 @@ pub struct Ctx<'a> {
     pub theme: &'a Theme,
     pub measure: &'a dyn TextMeasure,
     pub clock: Clock,
+    /// How `clock` and `date` time nodes read (the user's OS formats in the island).
+    pub local: &'a dyn LocalFormat,
     /// When the laid-out view arrived (playback position is interpolated from it).
     pub received_ms: i64,
     pub lang: Lang,
@@ -401,6 +405,11 @@ impl<'a> Builder<'a> {
         self.f.boxes.push(NodeBox { id, rect, label: n.label().map(str::to_owned), target });
     }
 
+    /// A `time` node's box: what it reads now is its name (screen readers, the pipe's `boxes`).
+    fn read_as(&mut self, n: &Node, path: &str, rect: Rect, text: String) {
+        self.f.boxes.push(NodeBox { id: n.id.clone().unwrap_or_else(|| path.to_owned()), rect, label: Some(text), target: None });
+    }
+
     fn boxed(&mut self, id: String, rect: Rect, label: &str, target: Target) {
         self.f.boxes.push(NodeBox { id, rect, label: Some(label.to_owned()), target: Some(target) });
     }
@@ -443,7 +452,7 @@ impl<'a> Builder<'a> {
     }
 
     fn time_text(&mut self, t: &Time) -> String {
-        let (text, next) = time::format(t, self.ctx.clock, self.lang);
+        let (text, next) = time::format(t, self.ctx.clock, self.lang, self.ctx.local);
         self.next(next);
         text
     }
@@ -489,7 +498,8 @@ impl<'a> Builder<'a> {
                 let font = Font::of(t.style, Weight::Regular);
                 let m = self.measure(&s, font, w, 1);
                 self.text(Rect::new(x, y, w, m.h), &s, font, Align::Start, 1, th.tone(t.tone));
-                m.h
+                self.read_as(n, path, Rect::new(x, y, w, m.h), s);
+                return m.h;
             }
             Kind::Row(r) => {
                 self.row(n, path, x, y, w, r);
@@ -612,7 +622,7 @@ impl<'a> Builder<'a> {
             Kind::Badge(b) => self.badge_width(b),
             Kind::Dot(_) => 8.0,
             Kind::Time(t) => {
-                let (s, _) = time::format(t, self.ctx.clock, self.lang);
+                let (s, _) = time::format(t, self.ctx.clock, self.lang, self.ctx.local);
                 self.measure(&s, Font::of(TextStyle::Caption, Weight::Regular), max_w, 1).w
             }
             Kind::Text(t) => self.measure(&t.text, Font::of(TextStyle::Caption, t.weight), max_w, 1).w,
@@ -634,6 +644,8 @@ impl<'a> Builder<'a> {
                 let s = self.time_text(t);
                 let tone = if t.tone == Tone::Neutral { Tone::Secondary } else { t.tone };
                 self.line((x, cy, w), &s, Font::of(TextStyle::Caption, Weight::Regular), Align::End, th.tone(tone));
+                self.read_as(n, path, Rect::new(x, cy - 9.0, w, 18.0), s);
+                return w;
             }
             Kind::Text(t) => {
                 let tone = if t.tone == Tone::Neutral { Tone::Secondary } else { t.tone };
@@ -929,6 +941,8 @@ impl<'a> Builder<'a> {
             Kind::Time(t) => {
                 let s = self.time_text(t);
                 self.line((r.x, cy, r.w), &s, Font::of(t.style, Weight::Semibold), Align::Center, th.tone(t.tone));
+                self.read_as(n, path, r, s);
+                return;
             }
             Kind::NowPlaying(np) => {
                 self.glyph(Rect::new(r.x, cy - 8.0, 16.0, 16.0), "MusicNote", 16.0, th.secondary);
@@ -942,7 +956,8 @@ impl<'a> Builder<'a> {
 
 /// Closed pill. `owner` is the arbitration winner; `others` the other claimants (`+N`);
 /// `listed` live alerts off the banner (info ones only ever show here) light a badge dot.
-/// Without an owner the pill shows the clock.
+/// Without an owner (the built-in clock disabled and no plugin claiming it) the pill stays an
+/// empty capsule of the same size: still there to hover, and no spring when an owner arrives.
 pub fn pill(owner: Option<&View>, others: usize, listed: usize, ctx: &Ctx) -> Frame {
     let lang = owner.map_or(ctx.lang, |v| v.locale.as_deref().map_or(ctx.lang, |l| Lang::from_locale(Some(l))));
     let mut b = Builder::new(ctx, lang, PILL_W, PILL_H, PILL_H / 2.0);
@@ -956,11 +971,7 @@ pub fn pill(owner: Option<&View>, others: usize, listed: usize, ctx: &Ctx) -> Fr
         inner.w -= 12.0;
     }
     let Some(p) = owner.and_then(|v| v.pill.as_ref()) else {
-        let clock = Node {
-            id: Some("clock".into()),
-            kind: Kind::Time(Time { since: None, until: None, format: TimeFormat::Clock, tone: Tone::Neutral, style: TextStyle::Body }),
-        };
-        b.slot(&clock, "pill/center", inner);
+        b.f.boxes.push(NodeBox { id: EMPTY_PILL_ID.into(), rect: inner, label: Some("Shima".into()), target: None });
         return b.f;
     };
     let has_compact = p.leading.is_some() || p.center.is_some() || p.trailing.is_some();
@@ -1242,7 +1253,16 @@ mod tests {
 
     fn ctx<'a>(theme: &'a Theme) -> Ctx<'a> {
         let now = parse_iso(NOW).unwrap();
-        Ctx { theme, measure: &FakeMeasure, clock: Clock { now_ms: now, utc_offset_min: -300 }, received_ms: now, lang: Lang::Es, hover: None, anim: None }
+        Ctx {
+            theme,
+            measure: &FakeMeasure,
+            clock: Clock { now_ms: now, utc_offset_min: -300 },
+            local: &crate::time::Plain,
+            received_ms: now,
+            lang: Lang::Es,
+            hover: None,
+            anim: None,
+        }
     }
 
     fn view(v: serde_json::Value) -> View {
@@ -1280,10 +1300,15 @@ mod tests {
     }
 
     #[test]
-    fn pill_without_owner_shows_the_clock() {
+    fn a_pill_without_owner_is_an_empty_capsule_and_a_time_slot_reads_as_its_text() {
         let th = Theme::dark();
         let f = pill(None, 0, 0, &ctx(&th));
-        assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text == "14:40")));
+        assert!((f.w, f.h) == (PILL_W, PILL_H) && f.prims.is_empty());
+        assert_eq!(f.boxes.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), [EMPTY_PILL_ID]);
+        let clock = view(json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 0, "center": {"type": "time", "id": "now", "format": "clock"}}}));
+        let f = pill(Some(&clock), 0, 0, &ctx(&th));
+        assert!(f.boxes.iter().any(|b| b.id == "now" && b.label.as_deref() == Some("14:40")));
+        assert_eq!(f.next_change, Some(parse_iso("2026-12-17T14:41:00-05:00").unwrap()));
     }
 
     #[test]

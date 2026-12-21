@@ -1,0 +1,7 @@
+{
+ "id": "clock",
+ "name": "Reloj",
+ "description": "La hora en la pastilla y la fecha en su página, con los formatos de Windows.",
+ "shimaApi": 1,
+ "entry": "builtin"
+}

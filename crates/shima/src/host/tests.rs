@@ -99,6 +99,19 @@ impl Rig {
     fn pump(&mut self, max: Duration, done: impl Fn(&Value) -> bool) -> Value {
         self.pump_with(max, done, |_, _| {})
     }
+
+    fn status_of(&self, id: &str) -> Value {
+        let all: Value = serde_json::from_str(&self.host.status_json()).unwrap();
+        all.as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap_or_default()
+    }
+
+    /// Pump until `done` (several plugins), `max` at most.
+    fn pump_until(&mut self, max: Duration, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + max;
+        while Instant::now() < end && !done(self) {
+            self.pump(Duration::from_millis(50), |_| false);
+        }
+    }
 }
 
 fn alive(pid: u64) -> bool {
@@ -424,7 +437,7 @@ fn the_users_mutes_and_quiet_hours_reach_the_alert_queue() {
     s.muted.push(shima_core::alerts::MuteRule { pattern: "hello-*".into(), until_ms: None });
     store.save_plugin_settings("hp", &s).unwrap();
     let quiet = shima_core::settings::QuietSpan { start: "22:00".into(), end: "07:00".into() };
-    store.save_island_settings(&shima_core::settings::IslandSettings { quiet_hours: Some(quiet), crit_bypasses_quiet: false }).unwrap();
+    store.save_island_settings(&shima_core::settings::IslandSettings { quiet_hours: Some(quiet), crit_bypasses_quiet: false, ..Default::default() }).unwrap();
     // The island reads its settings when the host is created.
     r.host = Host::new(StdBackend::default(), r.sink.clone(), Options { store, ..Options::default() });
     assert_eq!((r.host.alerts.config.quiet.map(|q| q.start_min), r.host.alerts.config.crit_bypasses_quiet), (Some(22 * 60), false));
@@ -432,4 +445,108 @@ fn the_users_mutes_and_quiet_hours_reach_the_alert_queue() {
     // hello-py raises its `hello-py` alert right after its first view: the prefix mute drops it.
     let st = r.pump(Duration::from_secs(10), |s| s["view_rev"].as_u64() >= Some(2));
     assert_eq!((&st["state"], &st["alerts"]), (&json!("Running"), &json!([])), "{st}");
+}
+
+fn builtin(id: &str, run: Run) -> Builtin {
+    let m = json!({"id": id, "name": id, "shimaApi": 1, "entry": "builtin"});
+    Builtin { manifest: manifest::parse_builtin(m.to_string().as_bytes(), "0.1.0").unwrap(), run }
+}
+
+#[test]
+fn a_built_in_runs_in_process_like_any_plugin_and_a_panicking_one_ends_failed() {
+    struct Boom;
+    impl shima_plugin::Plugin for Boom {
+        fn start(&mut self, _: &mut shima_plugin::Host, _: &shima_plugin::InitializeParams) -> Option<Duration> {
+            panic!("boom")
+        }
+        fn tick(&mut self, _: &mut shima_plugin::Host) -> Option<Duration> {
+            None
+        }
+    }
+    fn boom(link: shima_plugin::Link) -> i32 {
+        shima_plugin::serve("boom", "0.1.0", Boom, link)
+    }
+    let policy = Policy { backoff_min_ms: 20, ..Policy::default() };
+    let clock = crate::builtin::all().into_iter().find(|b| b.manifest.id == "clock").unwrap();
+    let mut r = rig("builtin", Options { policy, builtins: vec![clock, builtin("boom", boom)], ..Options::default() });
+    r.host.discover(r.clock.now());
+    r.pump_until(Duration::from_secs(20), |r| r.status_of("clock")["view_rev"] == 1 && r.status_of("boom")["state"] == "Failed");
+    let (c, b) = (r.status_of("clock"), r.status_of("boom"));
+    assert_eq!((&c["state"], &c["consent"], &c["builtin"], &c["pid"]), (&json!("Running"), &json!("builtin"), &json!(true), &Value::Null), "{c}");
+    assert_eq!(r.host.owner().plugin, Some("clock"), "relevance 0 owns the pill while nobody else claims it");
+    assert_eq!((&b["state"], &b["restarts"]), (&json!("Failed"), &json!(4)), "{b}");
+    assert!(b["last_error"].as_str().unwrap().contains("exit code 101") && r.log("boom").contains("panicked: boom"), "{b}");
+    let mut s = r.store().island_settings();
+    s.disabled_builtins.push("clock".into());
+    r.store().save_island_settings(&s).unwrap();
+    r.host.reload("clock", r.clock.now()).unwrap();
+    r.pump_until(Duration::from_secs(5), |r| r.status_of("clock")["state"] == "Disabled");
+    assert_eq!((&r.status_of("clock")["state"], r.host.owner().plugin), (&json!("Disabled"), None), "turned off: the empty pill");
+}
+
+#[test]
+fn a_built_in_that_stops_answering_pings_ends_failed_once_two_of_its_threads_are_left_hung() {
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    struct Stuck;
+    impl shima_plugin::Plugin for Stuck {
+        fn start(&mut self, _: &mut shima_plugin::Host, _: &shima_plugin::InitializeParams) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+        fn tick(&mut self, _: &mut shima_plugin::Host) -> Option<Duration> {
+            while !RELEASE.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        }
+    }
+    fn stuck(link: shima_plugin::Link) -> i32 {
+        shima_plugin::serve("stuck", "0.1.0", Stuck, link)
+    }
+    let timeouts = Timeouts { ping_idle_ms: 100, ping_ms: 150, ..Timeouts::default() };
+    let policy = Policy { backoff_min_ms: 20, ..Policy::default() };
+    let mut r = rig("stuck", Options { timeouts, policy, builtins: vec![builtin("stuck", stuck)], ..Options::default() });
+    r.host.discover(r.clock.now());
+    let st = r.pump(Duration::from_secs(20), |s| s["state"] == "Failed");
+    assert_eq!((&st["state"], &st["restarts"]), (&json!("Failed"), &json!(1)), "{st}");
+    assert!(st["last_error"].as_str().unwrap().ends_with("built-in hung: 2 of its threads never ended"), "{st}");
+    RELEASE.store(true, Ordering::Release);
+}
+
+#[test]
+fn the_users_order_ranks_alerts_and_pill_ties_live_and_a_rescan_finds_added_and_removed_plugins() {
+    let mut r = rig("order", Options::default());
+    let store = r.store();
+    for id in ["a", "b"] {
+        let m = install(&store, id, &[]);
+        approve(&store, &m);
+    }
+    r.host.discover(r.clock.now());
+    r.pump_until(Duration::from_secs(10), |r| ["a", "b"].iter().all(|id| r.status_of(id)["view_rev"].as_u64() >= Some(1)));
+    let now = r.clock.now();
+    for slot in [0, 1] {
+        r.host.call(slot, "alert/raise", json!({"key": "k", "severity": "warn", "title": "t"}), 0, now).unwrap();
+    }
+    let banner = |r: &mut Rig| r.host.alerts.banner(now.wall, 12 * 60, shima_core::alerts::Presence::Free).map(|(l, _)| l.plugin.clone());
+    assert_eq!((banner(&mut r).as_deref(), r.host.owner().plugin), (Some("a"), Some("a")), "installed order first");
+    let mut s = store.island_settings();
+    assert!(s.move_plugin("b", true, &["a", "b"], &[]));
+    store.save_island_settings(&s).unwrap();
+    r.host.island_settings();
+    assert_eq!((banner(&mut r).as_deref(), r.host.owner().plugin), (Some("b"), Some("b")), "moved up, no restart");
+    install(&store, "c", &[]);
+    std::fs::remove_dir_all(store.plugins_dir().join("a")).unwrap();
+    r.host.rescan(r.clock.now()).unwrap();
+    r.pump_until(Duration::from_secs(10), |r| r.status_of("a")["state"] == "Disabled");
+    assert_eq!((&r.status_of("c")["state"], &r.status_of("a")["state"]), (&json!("Pending"), &json!("Disabled")));
+}
+
+#[test]
+fn a_plugin_found_after_start_ranks_like_the_settings_window_shows_it() {
+    let mut r = rig("order-late", Options::default());
+    let store = r.store();
+    install(&store, "hello", &[]);
+    r.host.discover(r.clock.now());
+    install(&store, "alpha", &[]);
+    r.host.rescan(r.clock.now()).unwrap();
+    assert_eq!((r.host.rank("alpha"), r.host.rank("hello")), (1, 2), "sorted by id like Store::discover, not appended");
 }

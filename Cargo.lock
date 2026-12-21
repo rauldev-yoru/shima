@@ -2771,6 +2771,7 @@ dependencies = [
  "libc",
  "serde_json",
  "shima-core",
+ "shima-plugin",
  "shima-store",
  "windows",
  "windows-future",
@@ -2802,6 +2803,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shima-core",
+ "windows",
 ]
 
 [[package]]

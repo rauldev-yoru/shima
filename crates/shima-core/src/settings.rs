@@ -407,6 +407,13 @@ pub struct IslandSettings {
     pub quiet_hours: Option<QuietSpan>,
     #[serde(default = "yes")]
     pub crit_bypasses_quiet: bool,
+    /// Plugin ids in the order the user gave them ("Subir" / "Bajar"): first wins a tie on the
+    /// pill and, at the same severity, the banner.
+    #[serde(default)]
+    pub plugin_order: Vec<String>,
+    /// Built-in plugins the user turned off (they have no consent record to keep it in).
+    #[serde(default)]
+    pub disabled_builtins: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -415,7 +422,7 @@ fn yes() -> bool {
 
 impl Default for IslandSettings {
     fn default() -> Self {
-        IslandSettings { quiet_hours: None, crit_bypasses_quiet: true }
+        IslandSettings { quiet_hours: None, crit_bypasses_quiet: true, plugin_order: Vec::new(), disabled_builtins: Vec::new() }
     }
 }
 
@@ -433,6 +440,53 @@ impl IslandSettings {
             .filter(|q| q.start_min != q.end_min);
         QueueConfig { quiet, crit_bypasses_quiet: self.crit_bypasses_quiet }
     }
+
+    /// Every plugin present in the user's order: the saved order (ids still present), then
+    /// installed plugins it doesn't name, by id, then built-ins it doesn't name. A plugin the
+    /// user installed was picked on purpose, so it outranks a built-in until moved.
+    pub fn order(&self, installed: &[&str], builtins: &[&str]) -> Vec<String> {
+        let present = |id: &str| installed.contains(&id) || builtins.contains(&id);
+        // Sorted like `Store::discover` (folder name = id) whatever order the caller loaded them
+        // in: the island appends plugins found after it started, the settings window doesn't.
+        let mut unnamed = installed.to_vec();
+        unnamed.sort_unstable();
+        let mut out: Vec<String> = Vec::new();
+        for id in self.plugin_order.iter().map(String::as_str).filter(|id| present(id)).chain(unnamed).chain(builtins.iter().copied()) {
+            if !out.iter().any(|o| o == id) {
+                out.push(id.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Move `id` one place up (or down) in [`Self::order`] and keep the whole order; `false` when
+    /// it is not there or already at that end.
+    pub fn move_plugin(&mut self, id: &str, up: bool, installed: &[&str], builtins: &[&str]) -> bool {
+        let mut order = self.order(installed, builtins);
+        let Some(i) = order.iter().position(|o| o == id) else { return false };
+        let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|&j| j < order.len()) };
+        let Some(j) = j else { return false };
+        order.swap(i, j);
+        self.plugin_order = order;
+        true
+    }
+}
+
+/// A source's place in `order` (1 = first) for ties on the pill and the banner. Host sources
+/// (`@…`, never a plugin id: see [`crate::manifest::id_ok`]) come first; a plugin missing from
+/// the order comes last.
+pub fn rank_in(order: &[String], source: &str) -> u32 {
+    if source.starts_with('@') {
+        return 0;
+    }
+    order.iter().position(|o| o == source).map_or(u32::MAX, |i| i as u32 + 1)
+}
+
+/// The `(installed, builtins)` ids that [`IslandSettings::order`] takes, from `(id, built-in?)`
+/// pairs in discovery order.
+pub fn split_builtins<'a>(plugins: impl IntoIterator<Item = (&'a str, bool)>) -> (Vec<&'a str>, Vec<&'a str>) {
+    let (builtins, installed): (Vec<_>, Vec<_>) = plugins.into_iter().partition(|&(_, b)| b);
+    (installed.into_iter().map(|(id, _)| id).collect(), builtins.into_iter().map(|(id, _)| id).collect())
 }
 
 #[cfg(test)]
@@ -531,5 +585,21 @@ mod tests {
         assert_eq!(s.queue_config(), QueueConfig { quiet: Some(QuietHours { start_min: 22 * 60 + 30, end_min: 7 * 60 }), crit_bypasses_quiet: false });
         assert!(IslandSettings::parse(br#"{"quietHours": {"start": "24:00", "end": "7:00"}}"#).queue_config().quiet.is_none());
         assert!(IslandSettings::parse(b"").crit_bypasses_quiet, "crit passes by default");
+    }
+
+    #[test]
+    fn the_plugin_order_keeps_the_users_moves_and_puts_new_plugins_before_built_ins() {
+        let mut s = IslandSettings { plugin_order: vec!["gone".into(), "b".into()], ..IslandSettings::default() };
+        assert_eq!(s.order(&["a", "b"], &["clock"]), ["b", "a", "clock"]);
+        assert_eq!(s.order(&["z", "b", "a"], &["clock"]), ["b", "a", "z", "clock"], "unnamed ones by id, not by load order");
+        assert!(s.move_plugin("clock", true, &["a", "b"], &["clock"]));
+        assert_eq!(s.order(&["a", "b", "new"], &["clock"]), ["b", "clock", "a", "new"]);
+        assert!(!s.move_plugin("b", true, &["a", "b"], &["clock"]), "already first");
+    }
+
+    #[test]
+    fn host_sources_rank_first_and_a_plugin_missing_from_the_order_last() {
+        let order = ["a".to_owned(), "b".to_owned()];
+        assert_eq!([rank_in(&order, "@shima"), rank_in(&order, "b"), rank_in(&order, "gone")], [0, 2, u32::MAX]);
     }
 }

@@ -221,6 +221,13 @@ impl AlertQueue {
         }
     }
 
+    /// The user reordered the plugins: every live alert takes its plugin's new rank.
+    pub fn rerank(&mut self, rank: impl Fn(&str) -> u32) {
+        for l in &mut self.live {
+            l.rank = rank(&l.plugin);
+        }
+    }
+
     /// `alert/clear` from the plugin: gone, no cooldown.
     pub fn clear(&mut self, plugin: &str, key: &str) -> bool {
         let n = self.live.len();
@@ -463,6 +470,8 @@ mod tests {
         q.raise("a", 0, spec("a-new", "warn"), &[], now);
         q.raise("a", 0, old, &[], now);
         assert_eq!(banner_key(&mut q, now, Presence::Free), Some(("old".into(), 2)));
+        q.rerank(|p| u32::from(p == "a"));
+        assert_eq!(banner_key(&mut q, now, Presence::Free), Some(("b-warn".into(), 2)), "moved up, b takes the banner");
         q.raise("b", 1, spec("b-crit", "crit"), &[], now);
         assert_eq!(banner_key(&mut q, now + 1, Presence::Free), Some(("b-crit".into(), 3)));
     }

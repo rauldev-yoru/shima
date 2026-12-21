@@ -437,7 +437,7 @@ impl Walker<'_> {
             Kind::Time(t) => {
                 let instant = t.since.as_deref().or(t.until.as_deref());
                 let parsed = instant.map(crate::time::parse_iso);
-                if parsed == Some(None) || (instant.is_none() && t.format != TimeFormat::Clock) {
+                if parsed == Some(None) || (instant.is_none() && !matches!(t.format, TimeFormat::Clock | TimeFormat::Date)) {
                     return Err(Invalid::BadValue(at.clone()));
                 }
             }

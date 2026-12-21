@@ -53,8 +53,8 @@ fn set_nonblocking(w: &ChildStdin) -> std::io::Result<()> {
 }
 
 impl Child for StdChild {
-    fn pid(&self) -> u32 {
-        self.child.id()
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.id())
     }
 
     fn send(&mut self, line: &str) -> std::io::Result<()> {

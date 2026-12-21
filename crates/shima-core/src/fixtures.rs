@@ -7,7 +7,7 @@ use crate::alerts::{AlertQueue, Presence};
 use crate::layout::{self, BannerState, Body, Ctx, Frame, TextMeasure};
 use crate::pill::PillBoard;
 use crate::theme::Theme;
-use crate::time::{Clock, Lang, parse_iso};
+use crate::time::{Clock, Lang, LocalFormat, parse_iso};
 use crate::validate::{parse_alert, parse_view};
 use crate::view::View;
 use serde::Deserialize;
@@ -32,7 +32,7 @@ const FILES: &[(&str, &str)] = &[
     ("surface-banner-crit-expanded", include_str!("../fixtures/surface-banner-crit-expanded.json")),
     ("surface-banner-warn", include_str!("../fixtures/surface-banner-warn.json")),
     ("surface-page-stopped", include_str!("../fixtures/surface-page-stopped.json")),
-    ("surface-pill-clock", include_str!("../fixtures/surface-pill-clock.json")),
+    ("surface-pill-empty", include_str!("../fixtures/surface-pill-empty.json")),
     ("surface-pill-minimal", include_str!("../fixtures/surface-pill-minimal.json")),
     ("surface-pill-music", include_str!("../fixtures/surface-pill-music.json")),
 ];
@@ -133,11 +133,11 @@ impl Fixture {
     }
 }
 
-/// Lay out the fixture's surface.
-pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure) -> Result<Frame, String> {
+/// Lay out the fixture's surface; `local` formats its `clock` / `date` time nodes.
+pub fn compose(fx: &Fixture, theme: &Theme, measure: &dyn TextMeasure, local: &dyn LocalFormat) -> Result<Frame, String> {
     let now = parse_iso(&fx.now).ok_or("bad `now`")?;
     let clock = Clock { now_ms: now, utc_offset_min: fx.utc_offset_min };
-    let ctx = Ctx { theme, measure, clock, received_ms: now, lang: Lang::Es, hover: None, anim: None };
+    let ctx = Ctx { theme, measure, clock, local, received_ms: now, lang: Lang::Es, hover: None, anim: None };
     let views = fx.views()?;
     match fx.surface {
         Surface::Pill => {
@@ -216,7 +216,7 @@ mod tests {
     fn every_fixture_fits_its_slots_with_readable_text() {
         let theme = Theme::dark();
         for (name, fx) in all().unwrap() {
-            let f = compose(&fx, &theme, &FakeMeasure).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let f = compose(&fx, &theme, &FakeMeasure, &crate::time::Plain).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!f.overflow, "{name}: overflow");
             let shape = Rect::new(0.0, 0.0, f.w, f.h);
             assert!(f.slots.iter().all(|s| shape.contains(s, 0.0)), "{name}: slot outside the shape");

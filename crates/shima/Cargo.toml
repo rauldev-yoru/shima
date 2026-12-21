@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 shima-core = { path = "../shima-core", features = ["fixtures"] }
 shima-store = { path = "../shima-store" }
+# The built-in plugins are SDK plugins served in-process.
+shima-plugin = { path = "../shima-plugin" }
 serde_json.workspace = true
 
 # The std::process stand-in backend: non-blocking plugin stdin (fcntl/poll).
@@ -38,6 +40,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

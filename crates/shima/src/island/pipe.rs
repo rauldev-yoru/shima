@@ -1,8 +1,8 @@
 //! The island's control pipe `\\.\pipe\shima-control`: answers `state` (JSON snapshot), `plugins`
 //! (JSON array of plugin states) and `job-check <pid>` itself, and hands every other allowlisted
 //! command (`expand`, `collapse`, `quit`, `boxes`, `view <id>`, shima-settings' `reload <id>`,
-//! `settings-changed <id>`, `island-settings`, and with `SHIMA_DEV=1` `invoke <box id>`,
-//! `tap <x> <y>`, `hover on|off`, `raise <severity> <key>`) to the UI thread, waiting for its
+//! `settings-changed <id>`, `island-settings`, `rescan`, and with `SHIMA_DEV=1` `invoke <box id>`,
+//! `tap <x> <y>`, `hover on|off`, `raise <severity> <key>`, `sim <timechange|resume|intl>`) to the UI thread, waiting for its
 //! answer. Agents
 //! drive the island with it without synthetic input; `view <id>` and `boxes` are debugging
 //! commands (they expose no more than `plugins` already does to the user's own processes). One line in, one line out, per connection;
@@ -96,7 +96,7 @@ pub fn serve(pipe: isize, hwnd: isize, snap: Arc<Mutex<Snapshot>>, plugins: Arc<
                     Some(Command::JobCheck(pid)) => json!({"ok": true, "cmd": "job-check", "plugin": crate::host::spawn_win::in_plugin_job(pid)}).to_string(),
                     Some(c) => ask_ui(hwnd, &inbox, c),
                     None => error_json(
-                        "unknown command (state|plugins|boxes|view <id>|expand|collapse|quit|ping|reload <id>|settings-changed <id>|island-settings|job-check <pid>; dev: invoke <box id>|tap <x> <y>|hover on|off|raise <severity> <key>)",
+                        "unknown command (state|plugins|boxes|view <id>|expand|collapse|quit|ping|reload <id>|settings-changed <id>|island-settings|rescan|job-check <pid>; dev: invoke <box id>|tap <x> <y>|hover on|off|raise <severity> <key>|sim timechange|resume|intl)",
                     ),
                 };
                 answer(h, ev, IO_TIMEOUT_MS, &reply);

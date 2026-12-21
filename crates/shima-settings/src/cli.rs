@@ -12,6 +12,8 @@
 //! shima-settings [--data-dir <dir>] --set-secret <id> <key>       a secret, read from the first line
 //!                                                       of stdin (never from the command line,
 //!                                                       which every process can read)
+//! shima-settings [--data-dir <dir>] --move <id> up|down           "Subir" / "Bajar"
+//! shima-settings [--data-dir <dir>] --enable|--disable <id>       "Activar" / "Desactivar"
 //! ```
 //!
 //! The dev/test commands run the same [`crate::model`] calls as the window (and tell the island
@@ -30,6 +32,8 @@ pub enum Cmd {
     Approve { id: String, hash: Option<String> },
     Set { id: String, key: String, value: String },
     SetSecret { id: String, key: String },
+    Move { id: String, up: bool },
+    Enable { id: String, on: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +42,7 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const USAGE: &str = "usage: shima-settings [--data-dir <dir>] [--open <id> | --approve <id> [--hash <h>] | --set <id> <key> <value> | --set-secret <id> <key>]";
+const USAGE: &str = "usage: shima-settings [--data-dir <dir>] [--open <id> | --approve <id> [--hash <h>] | --set <id> <key> <value> | --set-secret <id> <key> | --move <id> up|down | --enable <id> | --disable <id>]";
 
 /// `data_dir_env`: `SHIMA_DATA_DIR` is set (the test commands need it or `--data-dir`).
 pub fn parse(args: &[String], data_dir_env: bool) -> Result<Args, String> {
@@ -56,11 +60,25 @@ pub fn parse(args: &[String], data_dir_env: bool) -> Result<Args, String> {
             },
             "--set" => cmd = Cmd::Set { id: next()?, key: next()?, value: next()? },
             "--set-secret" => cmd = Cmd::SetSecret { id: next()?, key: next()? },
+            "--move" => {
+                let id = next()?;
+                let up = match next()?.as_str() {
+                    "up" => true,
+                    "down" => false,
+                    _ => return Err(USAGE.into()),
+                };
+                cmd = Cmd::Move { id, up };
+            }
+            "--enable" => cmd = Cmd::Enable { id: next()?, on: true },
+            "--disable" => cmd = Cmd::Enable { id: next()?, on: false },
             _ => return Err(USAGE.into()),
         }
     }
     if !matches!(cmd, Cmd::Window { .. }) && data_dir.is_none() && !data_dir_env {
-        return Err(format!("--approve, --set and --set-secret are test commands: they need --data-dir <dir> or {}", shima_store::DATA_DIR_ENV));
+        return Err(format!(
+            "--approve, --set, --set-secret, --move, --enable and --disable are test commands: they need --data-dir <dir> or {}",
+            shima_store::DATA_DIR_ENV
+        ));
     }
     Ok(Args { data_dir, cmd })
 }
@@ -90,6 +108,8 @@ pub fn run(a: &Args, env: &dyn Env, stdin: impl BufRead) -> (i32, String) {
             let value = line.trim_end_matches('\r');
             (format!("set-secret {id} {key}"), manifest(id).and_then(|m| model::save_secret(&store, env, &m, key, Some(value))))
         }
+        Cmd::Move { id, up } => (format!("move {id} {}", if *up { "up" } else { "down" }), model::move_plugin(&store, env, id, *up)),
+        Cmd::Enable { id, on } => (format!("{} {id}", if *on { "enable" } else { "disable" }), model::set_enabled(&store, env, id, *on)),
     };
     match r {
         Ok(o) => {

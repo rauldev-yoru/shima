@@ -2,9 +2,10 @@
 
 Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR Apache-2.0.
 
-> **Status: early (F2d).** The island paints the views of the installed plugins the user approved
-> in `shima-settings.exe` (pill owner, one tab per plugin, alert banner, clicks on their actions);
-> no built-in features (clock source, music) yet.
+> **Status: early (F3a).** The island paints the views of the installed plugins the user approved
+> in `shima-settings.exe` (pill owner, one tab per plugin, alert banner, clicks on their actions)
+> and runs Shima's own built-in plugins on the same API: the clock (Windows' short time in the
+> pill, the long date on its page). Music comes next.
 > Design and progress live outside this repo for now.
 
 ## Workspace
@@ -13,9 +14,9 @@ Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR 
 |---|---|
 | `crates/shima-core` | Portable core, no Windows code: view schema `view/1` (13 components + 4 layout primitives), strict validation with caps, layout in DIPs behind a `TextMeasure` trait, diff by node id, rate limits, alert queue, pill arbitration, host-advanced time. Selftest fixtures (`fixtures/*.json`). All unit-tested on Linux. |
 | `crates/shima-store` | On-disk state shared by both exes: data folders (`SHIMA_DATA_DIR` override), plugin discovery, consent / settings files, DPAPI secrets, the island pipe client. |
-| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host, pipe, `--selftest`, `--identity-check`. Does not link egui. |
-| `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe, Spanish, every widget with an accessible name): plugins with their state, consent dialog, settings form from the manifest schema, secrets, alert mutes, quiet hours. kittest tests + PNG snapshots. |
-| `crates/shima-plugin` | Rust SDK for plugins: stdio loop of protocol v1 (handshake, ping, cancel, shutdown, `settings/changed`), `secrets/get|set` helpers, typed views/alerts from `shima-core`, no async runtime. |
+| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host (processes and, in-process, the built-in plugins), pipe, `--selftest`, `--identity-check`, `--clock-check`. Does not link egui. |
+| `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe, Spanish, every widget with an accessible name): built-in and installed plugins in the user's order ("Subir" / "Bajar", "Buscar plugins", read again when the window gets the focus back), consent dialog, settings form from the manifest schema, secrets, alert mutes, quiet hours. kittest tests + PNG snapshots. |
+| `crates/shima-plugin` | Rust SDK for plugins: the loop of protocol v1 (handshake, ping, cancel, shutdown, `settings/changed`) over stdio (`run`) or an in-process link (`serve`, what built-ins use), a `Waker` for the plugin's own threads, `secrets/get|set` helpers, typed views/alerts from `shima-core`, no async runtime. |
 | `examples/hello`, `examples/hello-py` | Example plugins with one setting (`greeting`, applied live) and one secret (`token`: the view only says whether it is set): Rust on the SDK and about 110 lines of stdlib Python without SDK (both take `--crash-after` / `--hang-after`; hello-py also `--flood` and `--spam`). |
 
 Plugins: spec in [`docs/plugin-protocol.md`](docs/plugin-protocol.md) (JSON-RPC 2.0 over stdio, one
@@ -25,30 +26,37 @@ message per line), JSON Schemas in `schemas/`.
 
 | Command | What |
 |---|---|
-| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>] [--dev-dry-effects]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing) that hosts the installed plugins the user approved as supervised processes and paints their views: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § Install and consent, § What the host does, § What the island shows. Development only, refused unless `SHIMA_DEV=1`: `--plugin <dir>` loads a folder **without consent**; `--dev-dry-effects` reports `open_url` / `open_uri` / `copy` clicks instead of performing them (test runs on a used PC). |
+| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>] [--dev-dry-effects] [--dev-presence free\|quiet\|busy]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing; the clock draws once a minute, on the minute, while it owns the pill) that hosts the built-in plugins (on threads, see § Built-in plugins of the protocol doc) and the installed plugins the user approved as supervised processes and paints their views: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § Install and consent, § What the host does, § What the island shows. Development only, refused unless `SHIMA_DEV=1`: `--plugin <dir>` loads a folder **without consent**; `--dev-dry-effects` reports `open_url` / `open_uri` / `copy` clicks instead of performing them; `--dev-presence` pins Windows' notification state instead of reading it (test runs on a used PC). |
 | `shima.exe --plugin-check <dir>` | Protocol conformance run of one plugin (handshake, view, alert, ping, cancel, unknown method, shutdown, version mismatch): `PASS/FAIL` lines + `RESULT`. Any OS. |
-| `shima.exe --selftest <dir>` | Offscreen PNGs via a WIC bitmap (no window): the live island's surfaces composed like the window does (pill with owner / `+N` / dot, tabs with each plugin state, hover, stale, banners incl. crit, a host alert and the mute menu, the scheme question; dark and high contrast) plus every `shima-core` fixture (one per component and per surface) at 96 and 144 DPI. `selftest.json` records per case: painted pixels outside the shape, content outside its layout slots (unclipped second pass), texts that overflow the height the layout gave them, minimum text contrast (>= 4.5:1) and characters no installed UI font has; once: the SVG renderer draws, the crit glyph covers >= 60 % of warn's. Exit 0 = PASS. |
+| `shima.exe --selftest <dir>` | Offscreen PNGs via a WIC bitmap (no window): the live island's surfaces composed like the window does (pill with owner / `+N` / dot, tabs with each plugin state, hover, stale, banners incl. crit, a host alert and the mute menu, the scheme question; the built-in clock's pill and page in a 12 h (en-US) and a 24 h (de-DE) locale through Windows' own formatting, checked to read `2:40 PM` / `14:40`; the empty pill; dark and high contrast) plus every `shima-core` fixture (one per component and per surface) at 96 and 144 DPI. `selftest.json` records per case: painted pixels outside the shape, content outside its layout slots (unclipped second pass), texts that overflow the height the layout gave them, minimum text contrast (>= 4.5:1) and characters no installed UI font has; once: the SVG renderer draws, the crit glyph covers >= 60 % of warn's. Exit 0 = PASS. |
 | `shima.exe --identity-check <out.json>` | Package identity, notification access and toast count (no notification text). |
+| `shima.exe --clock-check` | One JSON line: the clock's text now in the user's Windows formats (`short_time`, `long_date`, `short_time_picture`, `minute`). Reads only. |
 | `shima.exe --settings` | Starts `shima-settings.exe` from the same folder. |
-| `shima-settings.exe [--data-dir <dir>] [--open <id>]` | The settings window, one per data folder: a second start hands its `--open` plugin to the window already open (the island's "Falta configurar" alert does this). Dev/test CLI with the same model calls: `--approve <id> [--hash <h>]` (approves only the manifest with that consent hash; default the current one), `--set <id> <key> <value>`, `--set-secret <id> <key>` (value from stdin); only on a test data folder (`--data-dir` or `SHIMA_DATA_DIR`), refused otherwise. |
+| `shima-settings.exe [--data-dir <dir>] [--open <id>]` | The settings window, one per data folder: a second start hands its `--open` plugin to the window already open (the island's "Falta configurar" alert does this). Dev/test CLI with the same model calls: `--approve <id> [--hash <h>]` (approves only the manifest with that consent hash; default the current one), `--set <id> <key> <value>`, `--set-secret <id> <key>` (value from stdin), `--move <id> up\|down`, `--enable <id>` / `--disable <id>`; only on a test data folder (`--data-dir` or `SHIMA_DATA_DIR`), refused otherwise. |
 
 Control pipe `\\.\pipe\shima-control` (DACL: current user only, remote clients rejected, clients
 inside a plugin's Job answered `denied`, first
 instance = single-instance guard, 2 s I/O timeout per client; a fixed allowlist of commands). One
-line per connection: `plugins` → JSON array (`id`, `consent`, `state`
-Pending/Disabled/Starting/Running/Restarting/Stopping/Stopped/NeedsSettings/Failed, `pid`,
-`restarts`, `last_backoff_ms`, `last_error`, `view_rev`, `hot_reload`, `visible`, `alerts`); `view <id>` →
+line per connection: `plugins` → JSON array (`id`, `consent` (`builtin` for an enabled
+built-in), `builtin`, `rank` (place in the user's order, 1 = first), `state`
+Pending/Disabled/Starting/Running/Restarting/Stopping/Stopped/NeedsSettings/Failed, `pid` (`null`
+for a built-in: it runs in the island), `restarts`, `last_backoff_ms`, `last_error`, `view_rev`,
+`hot_reload`, `visible`, `alerts`); `view <id>` →
 the plugin's last view (a debugging command: it shows no more than `plugins` already does to the
 user's own processes); `boxes` → the surface on screen and its boxes (`id`, `label`, `clickable`,
-`rect`); from shima-settings `reload <id>` / `settings-changed <id>` / `island-settings` → ack
-after the island applied it; `state` → JSON (`mode` = `pill|page|banner|confirm`, `animating`,
+`rect`; a `time` node's label is the text it shows, the empty pill is `pill/empty`); from
+shima-settings `reload <id>` / `settings-changed <id>` / `island-settings` / `rescan` → ack after
+the island applied it; `state` → JSON (`mode` = `pill|page|banner|confirm`, `animating`,
 `hovering`, `window_rect`, `shape_rect`, `dpi`, `frames_rendered_total`, `frames_since_idle`,
-`timer_frames`, `animations_started`, `last_anim_ms`, `last_anim_frames`, `pid`, `renderer` =
-`d2d-dcomp-warp|hw`, `owner`, `tab`, `banner`, `high_contrast`, `reduced_motion`); `expand` /
+`timer_frames`, `timer_due_ms` (when the one-shot timer fires, Unix ms), `last_frame_ms`,
+`system_events` (time set / zone / resume / format messages handled), `animations_started`,
+`last_anim_ms`, `last_anim_frames`, `pid`, `renderer` = `d2d-dcomp-warp|hw`, `owner`, `tab`,
+`banner`, `high_contrast`, `reduced_motion`, `presence` = `free|quiet|busy`); `expand` /
 `collapse` / `quit` / `ping` → ack. Dev only (`SHIMA_DEV=1`, what tests use instead of the user's
 mouse): `invoke <box id>` (a click; answers the effect), `hover on|off` (the mouse arriving /
 leaving, through the same hover intent), `raise <info|warn|crit> <key> [<plugin>]` (a test alert,
-from `@dev` or on behalf of a loaded plugin).
+from `@dev` or on behalf of a loaded plugin, with that plugin's rank), `sim timechange|resume|intl`
+(posts that system message to the island's own window).
 
 Core rules worth knowing before F2b/F2d consume them:
 
@@ -67,7 +75,12 @@ Core rules worth knowing before F2b/F2d consume them:
   higher severity) skips both the cooldown and the per-plugin rate bucket. With
   `crit_bypasses_quiet = false`, crit also waits out Windows' Focus / quiet time (intentional).
 - `ViewSlot::reset()` on every plugin (re)start: a restarted plugin counts `rev` from 1 again.
-- `clock` nodes with an explicit instant use today's UTC offset (no DST in Lima).
+- `clock` / `date` time nodes read through a `time::LocalFormat` (Windows' short time without
+  seconds and long date in the island, `HH:MM` / `YYYY-MM-DD` elsewhere); with an explicit
+  instant they use today's UTC offset (no DST in Lima).
+- Pill relevance 0 is a fallback claim (the built-in clock); a plugin that wants no pill omits
+  `pill`. Ties go to the user's plugin order
+  (`IslandSettings::order`: saved order, then installed plugins, then built-ins).
 
 ```
 crates/shima-core/src/view.rs       view/1 + alert/1 types (serde), unknown types -> fallback or dropped
@@ -79,7 +92,8 @@ crates/shima-core/src/protocol.rs   protocol v1: NDJSON framing (256 KiB cap), J
 crates/shima-core/src/session.rs    host side of one connection: handshake, ping after silence, timeouts, cancel, shutdown (injected clock)
 crates/shima-core/src/manifest.rs   shima-plugin.json parse + validation (entry, interpreters, permissions, schemes, limits, settings) + consent hash
 crates/shima-core/src/consent.rs    consent records: pending / changed / disabled / approved
-crates/shima-core/src/settings.rs   settings schema subset + validator, settings.json (values + muted), island settings (quiet hours)
+crates/shima-core/src/settings.rs   settings schema subset + validator, settings.json (values + muted), island settings (quiet hours, plugin order, built-ins turned off)
+crates/shima-core/src/builtin.rs    the built-in plugins' embedded manifests (`builtins/*.json`, entry "builtin"), shared by both exes
 crates/shima-store/src/{lib,program,secrets,island}.rs  data folders + discovery + files, program resolution, DPAPI secrets, pipe client
 crates/shima-core/src/supervise.rs  restart backoff 1 s -> 60 s, Failed after 5 crashes in 180 s
 crates/shima-core/src/{pill,rate,time,theme,icons,fixtures}.rs
@@ -92,11 +106,14 @@ crates/shima/src/island/effects.rs  what clicks do outside the island (ShellExec
 crates/shima/src/island/render.rs   D3D11 (WARP default, hw on request) + D2D device context + composition swap chain
 crates/shima/src/island/paint.rs    component painter (Direct2D/DirectWrite, Segoe Fluent Icons, plugin SVG icons, WIC images) + DirectWrite TextMeasure
 crates/shima/src/island/selftest.rs --selftest (live surfaces + fixture matrix, checks, PNG)
+crates/shima/src/island/locale.rs   the user's short time / long date (GetTimeFormatEx, GetDateFormatEx), --clock-check
 crates/shima/src/island/pipe.rs     control pipe (allowlisted commands)
 crates/shima/src/host/mod.rs        plugin host: slots, spawner thread, session events -> views/alerts, supervision, host alerts, faces/pill owner for the island, `plugins` JSON
 crates/shima/src/host/spawn_win.rs  CreateProcessW + STARTUPINFOEX (JOB_LIST, HANDLE_LIST), Job limits, one IOCP thread
 crates/shima/src/host/spawn_std.rs  std::process stand-in (Linux tests with real child processes)
 crates/shima/src/host/log.rs        rotating plugin log (1 MiB x 3, known secrets redacted)
+crates/shima/src/host/inproc.rs     built-ins' transport: a thread per built-in, in-process link through the same gate, panic = crash
+crates/shima/src/builtin/{mod,clock}.rs  the built-in plugins (SDK plugins): the clock
 crates/shima/src/check.rs           --plugin-check conformance runner
 crates/shima-plugin/src/lib.rs      Rust SDK
 crates/shima-settings/src/{lib,model,strings,cli}.rs  settings window, its model (shared with the CLI), Spanish strings, CLI
@@ -104,6 +121,7 @@ tools/pc_island.ps1                 PC check of the live island through the pipe
 tools/mask_capture.py               masks the corners of pc-island's screen captures (server side)
 tools/pc_plugins.ps1                PC check of the host (run by ./dev.sh pc-plugins)
 tools/pc_consent.ps1                PC check of consent, settings and secrets (run by ./dev.sh pc-consent)
+tools/pc_clock.ps1                  PC check of the built-in clock, the plugin order and the empty pill (run by ./dev.sh pc-clock)
 tools/measure_island.ps1            PC measurement: idle and animation RAM/CPU, WARP (default) vs hardware
 tools/test_pc.py                    path guard tests of tools/pc.py (run by ./dev.sh test)
 ```
@@ -121,7 +139,9 @@ without flags to prove the default; the island is always closed afterwards, kill
 fails), `./dev.sh pc-island` (the live island driven only through the pipe: plugin views, clicks,
 hover intent, host alerts, settings hand-off, idle frames, focus; captures with the corners
 masked in `.pc-captures/`, also copied to `SHIMA_CAPTURE_COPY_DIR` when set in the environment or
-`.pc.env`), `./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
+`.pc.env`), `./dev.sh pc-clock` (the built-in clock against Windows' own short time, one frame
+per minute on the minute, time/resume/format messages, hello over the clock, the plugin order
+ranking alerts through the settings CLI, the empty pill; ~2.5 min on screen), `./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
 in a throwaway `SHIMA_DATA_DIR`) and `./dev.sh pc-show-settings` (captures of the settings window,
 never focused, on a throwaway data folder). Every command ends with `RESULT PASS|FAIL`.
 
@@ -148,7 +168,7 @@ crates/shima-settings/src/cli.rs      command line (window flags + dev/test comm
 crates/shima-settings/src/main.rs     eframe::run_native (760x560 logical, same as the test harness), with_active(!no_activate())
 crates/shima-settings/src/launch.rs   start-up: one window per data folder (later --open handed over), no-activate when started with SW_SHOWNOACTIVATE or WNL_NO_ACTIVATE=1
 crates/shima-settings/tests/ui.rs     egui_kittest tests: find by accessible label, click/type, assert on disk + island notices, PNG snapshots
-crates/shima-settings/tests/snapshots/ reviewed snapshots: consent_dialog, settings_form_error, mute_rules, island_quiet_hours, orphans
+crates/shima-settings/tests/snapshots/ reviewed snapshots: consent_dialog, settings_form_error, mute_rules, island_quiet_hours, orphans, builtin_order, rescan
 dev.sh            the agent loop (below)
 ```
 

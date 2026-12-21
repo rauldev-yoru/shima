@@ -16,6 +16,8 @@ pub enum ProgramError {
     /// The exe resolves (through a junction or symlink) to this path outside the plugin folder.
     Outside(PathBuf),
     Io(String),
+    /// A built-in has no program: it runs inside Shima.
+    Builtin,
 }
 
 impl fmt::Display for ProgramError {
@@ -25,6 +27,7 @@ impl fmt::Display for ProgramError {
             ProgramError::Missing(p) => write!(f, "{} not found", p.display()),
             ProgramError::Outside(real) => write!(f, "the exe resolves outside the plugin folder ({})", real.display()),
             ProgramError::Io(e) => f.write_str(e),
+            ProgramError::Builtin => f.write_str("a built-in runs inside Shima"),
         }
     }
 }
@@ -59,6 +62,7 @@ fn which(i: Interpreter) -> Option<PathBuf> {
 pub fn resolve_program(m: &Manifest, dir: &Path) -> Result<PathBuf, ProgramError> {
     match &m.entry.program {
         Program::Interpreter(i) => which(*i).ok_or(ProgramError::NotOnPath(*i)),
+        Program::Builtin => Err(ProgramError::Builtin),
         Program::Exe(rel) => {
             let rel = if cfg!(windows) { rel.as_str() } else { &rel[..rel.len() - 4] };
             let exe = rel.split(['/', '\\']).fold(dir.to_path_buf(), |p, s| p.join(s));

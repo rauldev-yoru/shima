@@ -56,11 +56,12 @@ fn gpu_setup() -> egui_wgpu::WgpuSetup {
 const HELLO_EXE: &str = r"C:\Users\me\AppData\Local\Shima\plugins\hello\hello.exe";
 
 /// The island, as far as the window can tell: records what it is told. `no_program`: the
-/// plugin's program doesn't resolve.
+/// plugin's program doesn't resolve. `answer`: what the island replies (default: applied).
 #[derive(Clone, Default)]
 struct Fake {
     told: Arc<Mutex<Vec<Notice>>>,
     no_program: bool,
+    answer: Option<Outcome>,
 }
 
 impl Env for Fake {
@@ -70,7 +71,7 @@ impl Env for Fake {
 
     fn notify(&self, n: &Notice) -> Outcome {
         self.told.lock().unwrap().push(n.clone());
-        Outcome::Applied
+        self.answer.clone().unwrap_or(Outcome::Applied)
     }
 
     fn runtime(&self) -> HashMap<String, Runtime> {
@@ -154,7 +155,7 @@ fn click(h: &mut Harness<'_, SettingsApp>, label: &str) {
 fn a_pending_plugin_runs_only_after_the_consent_dialog_is_approved() {
     let (f, env) = (Fixture::new("consent", false), Fake::default());
     let mut h = f.harness(&env, None);
-    click(&mut h, &s::list_item("Hello", s::STATE_PENDING));
+    click(&mut h, &s::list_item(Some(1), "Hello", s::STATE_PENDING, false));
     click(&mut h, s::REVIEW);
     h.get_by_label(&s::consent_title("Hello"));
     h.get_by_label(HELLO_EXE);
@@ -168,7 +169,7 @@ fn a_pending_plugin_runs_only_after_the_consent_dialog_is_approved() {
     click(&mut h, s::REVIEW);
     click(&mut h, s::APPROVE);
     assert_eq!((f.consent(), env.told()), (Consent::Approved, vec![Notice::Reload("hello".into())]));
-    h.get_by_label(&s::list_item("Hello", s::STATE_APPROVED));
+    h.get_by_label(&s::list_item(Some(1), "Hello", s::STATE_APPROVED, false));
     click(&mut h, s::DISABLE);
     assert_eq!(f.consent(), Consent::Disabled);
 }
@@ -205,10 +206,10 @@ fn the_consent_dialog_warns_when_the_program_does_not_resolve() {
 fn a_missing_required_secret_shows_falta_configurar_until_it_is_saved() {
     let (f, env) = (Fixture::with("needs", true, |m| m["settings"]["required"] = serde_json::json!(["token"])), Fake::default());
     let mut h = f.harness(&env, Some("hello"));
-    h.get_by_label(&s::list_item("Hello", s::STATE_NEEDS_SETTINGS));
+    h.get_by_label(&s::list_item(Some(1), "Hello", s::STATE_NEEDS_SETTINGS, false));
     set_text(&mut h, "Token de ejemplo", "tok-123456");
     click(&mut h, &s::save_secret("Token de ejemplo"));
-    h.get_by_label(&s::list_item("Hello", s::STATE_APPROVED));
+    h.get_by_label(&s::list_item(Some(1), "Hello", s::STATE_APPROVED, false));
 }
 
 #[test]
@@ -356,4 +357,87 @@ fn a_revoke_whose_secrets_cannot_be_deleted_still_revokes_and_tells_the_island_f
     std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(r, Err(shima_settings::model::Refused::SecretsLeft { .. })), "{r:?}");
     assert_eq!((f.consent(), env.told()), (Consent::Pending, vec![Notice::Reload("hello".into())]));
+}
+
+#[test]
+fn the_built_in_clock_is_listed_integrado_and_the_order_rescan_and_focus_reach_disk_and_island() {
+    let (f, env) = (Fixture::new("order", true), Fake::default());
+    let mut h = f.harness(&env, Some("clock"));
+    h.get_by_label(s::BUILTIN);
+    h.get_by_label(s::BUILTIN_HINT);
+    assert!(h.query_by_label(s::REVOKE).is_none() && h.query_by_label(s::OPEN_FOLDER).is_none(), "a built-in is only turned off");
+    // Installed plugins come before built-ins until the user moves them.
+    click(&mut h, &s::move_up("Reloj"));
+    assert_eq!(f.store().island_settings().plugin_order, ["clock", "hello"]);
+    h.get_by_label(&s::list_item(Some(1), "Reloj", s::STATE_ENABLED, true));
+    h.snapshot("builtin_order");
+    click(&mut h, s::DISABLE);
+    assert_eq!(f.store().island_settings().disabled_builtins, ["clock"]);
+    // A plugin copied in while the window is open: listed on "Buscar plugins", which also tells
+    // the island; another one: listed when the window gets the focus back.
+    let copy = |id: &str| {
+        let dir = f.store().plugins_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(f.store().plugins_dir().join("hello/shima-plugin.json")).unwrap()).unwrap();
+        m["id"] = id.into();
+        m["name"] = id.into();
+        std::fs::write(dir.join("shima-plugin.json"), m.to_string()).unwrap();
+    };
+    copy("nuevo");
+    click(&mut h, s::RESCAN);
+    h.get_by_label(&s::list_item(Some(3), "nuevo", s::STATE_PENDING, false));
+    h.get_by_label(s::RESCAN_DONE);
+    h.snapshot("rescan");
+    copy("otro");
+    h.event(egui::Event::WindowFocused(true));
+    h.run();
+    h.get_by_label(&s::list_item(Some(4), "otro", s::STATE_PENDING, false));
+    assert_eq!(env.told(), vec![Notice::IslandSettings, Notice::Reload("clock".into()), Notice::Rescan]);
+}
+
+#[test]
+fn a_focus_refresh_never_changes_what_the_consent_dialog_approves() {
+    let (f, env) = (Fixture::new("toctou-focus", false), Fake::default());
+    let mut h = f.harness(&env, Some("hello"));
+    h.get_by_label(&s::consent_title("Hello"));
+    // Rewritten while the window had no focus; the click that focuses it lands on "Aprobar".
+    f.edit(|m| m["permissions"].as_array_mut().unwrap().push("media".into()));
+    h.event(egui::Event::WindowFocused(true));
+    h.run();
+    assert!(h.query_by_label(&s::permission("media")).is_none(), "the dialog still shows what it opened with");
+    click(&mut h, s::APPROVE);
+    assert_eq!((f.consent(), env.told()), (Consent::Pending, vec![]), "the new manifest is never approved unseen");
+    h.get_by_label(&s::permission("media"));
+}
+
+#[test]
+fn rescan_reports_a_busy_or_failing_island_as_such() {
+    let f = Fixture::new("rescan-outcomes", true);
+    for (answer, text, detail) in [(Outcome::IslandBusy, s::RESCAN_BUSY, None), (Outcome::IslandError("a: bad".into()), s::RESCAN_ERROR, Some("a: bad"))] {
+        let env = Fake { answer: Some(answer), ..Fake::default() };
+        let mut h = f.harness(&env, None);
+        click(&mut h, s::RESCAN);
+        h.get_by_label(text);
+        if let Some(d) = detail {
+            h.get_by_label(&s::detail(d));
+        }
+        assert!(h.query_by_label(s::RESCAN_DONE).is_none());
+    }
+}
+
+#[test]
+fn only_plugins_the_island_loads_are_numbered_and_a_folder_named_like_a_built_in_shows_why() {
+    let (f, env) = (Fixture::new("numbering", true), Fake::default());
+    let dir = f.store().plugins_dir().join("clock");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(f.store().plugins_dir().join("hello/shima-plugin.json")).unwrap()).unwrap();
+    m["id"] = "clock".into();
+    std::fs::write(dir.join("shima-plugin.json"), m.to_string()).unwrap();
+    let mut h = f.harness(&env, Some("clock"));
+    h.get_by_label(&s::list_item(Some(1), "Hello", s::STATE_APPROVED, false));
+    h.get_by_label(&s::list_item(Some(2), "Reloj", s::STATE_ENABLED, true));
+    assert!(h.get_by_label(&s::move_down("Reloj")).accesskit_node().is_disabled(), "last of the ranked ones");
+    click(&mut h, &s::list_item(None, "clock", s::STATE_INVALID, false));
+    let why = shima_settings::model::entries(f.store(), &env).into_iter().find(|e| e.id == "clock" && !e.builtin).unwrap().manifest.unwrap_err();
+    h.get_by_label(&s::invalid_manifest(&why));
 }

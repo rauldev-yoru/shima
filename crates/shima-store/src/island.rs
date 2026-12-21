@@ -20,13 +20,16 @@ pub enum Notice {
     Reload(String),
     /// Its settings, mutes or secrets changed: `settings/changed`, or a restart.
     SettingsChanged(String),
-    /// Global island settings (quiet hours) changed.
+    /// Global island settings (quiet hours, plugin order) changed.
     IslandSettings,
+    /// "Buscar plugins": load plugin folders added since start, stop the ones removed.
+    Rescan,
 }
 
 pub const RELOAD: &str = "reload";
 pub const SETTINGS_CHANGED: &str = "settings-changed";
 pub const ISLAND_SETTINGS: &str = "island-settings";
+pub const RESCAN: &str = "rescan";
 
 impl Notice {
     /// The island's side: `None` unless the line is exactly a known verb and, where it takes one,
@@ -37,6 +40,7 @@ impl Notice {
             Some((RELOAD, id)) if id_ok(id) => Some(Notice::Reload(id.into())),
             Some((SETTINGS_CHANGED, id)) if id_ok(id) => Some(Notice::SettingsChanged(id.into())),
             None if line.trim() == ISLAND_SETTINGS => Some(Notice::IslandSettings),
+            None if line.trim() == RESCAN => Some(Notice::Rescan),
             _ => None,
         }
     }
@@ -46,6 +50,7 @@ impl Notice {
             Notice::Reload(id) => format!("{RELOAD} {id}"),
             Notice::SettingsChanged(id) => format!("{SETTINGS_CHANGED} {id}"),
             Notice::IslandSettings => ISLAND_SETTINGS.into(),
+            Notice::Rescan => RESCAN.into(),
         }
     }
 }
@@ -111,7 +116,7 @@ mod tests {
 
     #[test]
     fn notices_round_trip_and_anything_else_is_refused() {
-        for n in [Notice::Reload("hello".into()), Notice::SettingsChanged("a.b-2".into()), Notice::IslandSettings] {
+        for n in [Notice::Reload("hello".into()), Notice::SettingsChanged("a.b-2".into()), Notice::IslandSettings, Notice::Rescan] {
             assert_eq!(Notice::parse(&format!("{}\r\n", n.line())), Some(n));
         }
         for bad in ["reload", "reload ../x", "reload Hello", "reload a b", "settings-changed", "island-settings now", "quit"] {

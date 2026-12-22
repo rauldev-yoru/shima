@@ -18,7 +18,6 @@ use windows::Win32::Foundation::{
     CloseHandle, E_ACCESSDENIED, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     WIN32_ERROR,
 };
-use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND,
@@ -167,9 +166,7 @@ fn output_pipe() -> windows::core::Result<(Owned, Owned)> {
 /// then checked, not assumed. (A process of the same user can reach the pipe anyway, through
 /// shima.exe's handles: that is not a boundary.)
 fn stdin_pipe(sd: &UserOnly) -> windows::core::Result<(Owned, Owned)> {
-    let mut nonce = [0u8; 16];
-    unsafe { BCryptGenRandom(None, &mut nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
-    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = shima_store::winio::random_hex(16)?;
     let name = wide(OsStr::new(&format!(r"\\.\pipe\shima-plugin-{hex}")));
     let ours = unsafe {
         CreateNamedPipeW(

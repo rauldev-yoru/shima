@@ -18,7 +18,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::Threading::{CREATE_SUSPENDED, CreateProcessW, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, ShellExecuteW};
+use windows::Win32::UI::Shell::{QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, SHQueryUserNotificationState, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, HWND_MESSAGE, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
@@ -222,11 +222,14 @@ pub fn hover_time_ms() -> u32 {
     ms
 }
 
-/// Windows' notification state, for the banner (Focus / quiet time, full screen, presentation).
+/// Windows' notification state, for the banner: Focus / quiet time, presentation mode, nobody
+/// there (locked, screen saver). Its "busy" and "Direct3D full screen" are session-wide (a video
+/// full screen on the other monitor would silence the island): full screen is judged per
+/// monitor instead (`super::fullscreen`), and the island is hidden then.
 pub fn presence() -> Presence {
     match unsafe { SHQueryUserNotificationState() } {
         Ok(QUNS_QUIET_TIME) => Presence::QuietTime,
-        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) => Presence::Busy,
+        Ok(QUNS_PRESENTATION_MODE | QUNS_NOT_PRESENT) => Presence::Busy,
         _ => Presence::Free,
     }
 }

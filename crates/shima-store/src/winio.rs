@@ -1,6 +1,7 @@
 //! Win32 helpers shared by the island's pipes (control, plugin stdin) and the settings window's
 //! hand-off pipe: overlapped I/O with a deadline, a security descriptor that admits only the
-//! current user, and the full image path of a process (who is at the other end of a pipe).
+//! current user, the full image path of a process (who is at the other end of a pipe), known
+//! folders, random names and whether this process is elevated.
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -87,7 +88,8 @@ pub unsafe fn answer(h: HANDLE, ev: HANDLE, timeout_ms: u32, reply: &str) {
     }
 }
 
-fn current_user_sid() -> Result<String> {
+/// The current user's SID as text (`S-1-5-21-…`).
+pub fn current_user_sid() -> Result<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
@@ -145,5 +147,41 @@ pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
         let _ = CloseHandle(p);
         r.ok()?;
         Some(std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+    }
+}
+
+/// A known folder's path (`FOLDERID_*`), whether or not it exists yet.
+pub fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(std::path::PathBuf::from)
+    }
+}
+
+/// `n` random bytes from the system RNG, as lowercase hex.
+pub fn random_hex(n: usize) -> Result<String> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    let mut v = vec![0u8; n];
+    unsafe { BCryptGenRandom(None, &mut v, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+    Ok(v.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// This process runs with an elevated (administrator) token. `false` when it can't be read.
+pub fn elevated() -> bool {
+    use windows::Win32::Security::{TOKEN_ELEVATION, TokenElevation};
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenElevation, Some((&raw mut e).cast()), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(tok);
+        ok && e.TokenIsElevated != 0
     }
 }

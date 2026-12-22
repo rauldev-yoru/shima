@@ -22,6 +22,9 @@ param(
   [int]$MaxSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'pc_daily.ps1')
+# The user's daily Shima holds the pipe's name: paused for this run, resumed in the finally.
+$daily = Suspend-DailyShima
 $script = [Diagnostics.Stopwatch]::StartNew()
 $root = Split-Path $Exe
 $names = @('hello', 'hello-crashy', 'hello-hang', 'hello-py', 'hello-flood', 'hello-spam')
@@ -40,7 +43,7 @@ public static class ShimaFg {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $ShimaPipeName, [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }
@@ -116,4 +119,5 @@ try {
     if (Ours $id) { "KILLED plugin pid=$id"; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   }
   Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
+  Resume-DailyShima $daily
 }

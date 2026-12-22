@@ -8,6 +8,7 @@
 //! | `open_uri` schemes confirmed in the island (written by the island only) | `%LOCALAPPDATA%\Shima\schemes.json` |
 //! | Secrets (DPAPI, per user) | `%LOCALAPPDATA%\Shima\secrets\<id>\` |
 //! | Plugin logs | `%LOCALAPPDATA%\Shima\logs\plugins\` |
+//! | The island's own log (`island.log`, rotated at 1 MiB, 3 files) | `%LOCALAPPDATA%\Shima\logs\` |
 //! | Island settings (quiet hours) | `%APPDATA%\Shima\settings.json` |
 //! | Plugin settings (+ its `muted` list), plugin data | `%APPDATA%\Shima\plugins\<id>\{settings.json,data\}` |
 //!
@@ -17,6 +18,7 @@
 //! (ignored) until the user clears them ([`Store::orphans`], [`Store::forget`]).
 
 pub mod island;
+pub mod paths;
 pub mod program;
 pub mod secrets;
 #[cfg(any(test, feature = "test-util"))]
@@ -176,7 +178,11 @@ impl Store {
     }
 
     pub fn logs_dir(&self) -> PathBuf {
-        self.local.join("logs").join("plugins")
+        self.island_logs_dir().join("plugins")
+    }
+
+    pub fn island_logs_dir(&self) -> PathBuf {
+        self.local.join("logs")
     }
 
     fn consent_file(&self) -> PathBuf {

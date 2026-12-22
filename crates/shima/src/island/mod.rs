@@ -20,6 +20,14 @@
 //!   timer. A time set, a zone or regional-format change and a resume from sleep lay out again
 //!   and re-arm it (timers don't run while asleep). With animations off (Settings >
 //!   Accessibility) the shape jumps to its target in one frame.
+//! * Hides (`SW_HIDE`) while a full-screen app holds its monitor (`fullscreen`): no frame, no
+//!   host timer, alerts wait (busy), plugins keep running; comes back without activating, topmost
+//!   again, at its current shape. Locked or with the display off it draws nothing either. The
+//!   control pipe's `suspend` hides it and frees the pipe for a dev build (PC test harness), and
+//!   the tray menu's "Ocultar isla" hides it until "Mostrar isla" (or the next start).
+//! * A tray icon (`tray`): settings, hide/show, start with Windows, quit; a red dot while a
+//!   critical alert waits for a hidden island. A second start of shima.exe asks this one to open
+//!   the settings (a start by Windows' `Run` just ends).
 //! * Hosts the installed plugins the user approved (and `--plugin` folders with `SHIMA_DEV=1`);
 //!   shima-settings tells it what changed through the control pipe (`reload`,
 //!   `settings-changed`, `island-settings`). The plugins' threads fill the host's [`Inbox`]
@@ -27,17 +35,22 @@
 //!   low-priority timer continues a backlog, so input, paint and timers keep their turn.
 
 pub mod effects;
+pub mod fullscreen;
 pub mod locale;
 pub mod paint;
 pub mod pipe;
 pub mod render;
 pub mod selftest;
+pub mod tray;
 
+use crate::fullscreen::Why;
 use crate::host::spawn_win::WinBackend;
 use crate::host::{Clock, Host, Inbox, Options};
+use crate::install::Roots;
 use crate::model::{
     Command, D3dDriver, IslandArgs, Morph, PILL, Shape, Snapshot, SystemEvent, TOP_MARGIN, ack_json, canvas_dips, canvas_px, error_json, shape_rect_dips, window_origin,
 };
+use crate::tray::TrayCmd;
 use crate::ui::{DEV_SOURCE, Effect, Intent, IntentStep, LEAVE_GRACE_MS, NodeClock, Scene, Surface, Ui, banner_id};
 use paint::{Body, Painter};
 use render::GpuTarget;
@@ -54,12 +67,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
@@ -70,6 +87,32 @@ const PLUGIN_DRAIN_TIMER: usize = 3;
 /// The pipe's `hover on` waits the hover time on this timer (no real mouse to rest).
 const HOVER_TIMER: usize = 4;
 const GRACE_TIMER: usize = 5;
+/// A full-screen trigger waits this long for the burst it belongs to (a window going full screen
+/// moves and resizes several times), then the verdict is checked once more after
+/// [`FS_RECHECK_MS`] (a browser finishes going full screen late).
+const FS_TIMER: usize = 6;
+const FS_DEBOUNCE_MS: u32 = 150;
+const FS_RECHECK_TIMER: usize = 7;
+const FS_RECHECK_MS: u32 = 500;
+/// Hidden while Windows reports no foreground window even at the recheck: one more look after
+/// this long, when a lasting "none" (the game closed) shows the island again.
+const FS_SETTLE_TIMER: usize = 9;
+const FS_SETTLE_MS: u32 = 1_000;
+/// Session notifications refused early in a sign-in (Remote Desktop Services not started yet,
+/// `RPC_S_INVALID_BINDING`) are retried on this timer, [`WTS_RETRIES`] times.
+const WTS_TIMER: usize = 8;
+const WTS_RETRY_MS: u32 = 2_000;
+const WTS_RETRIES: u32 = 5;
+const RPC_S_INVALID_BINDING: u32 = 1702;
+
+/// Which look at the foreground window a full-screen timer asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FsPass {
+    First,
+    Recheck,
+    /// No foreground window for a second now: it isn't a switch under way.
+    Settle,
+}
 const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_PLUGIN: u32 = WM_APP + 2;
@@ -77,6 +120,9 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 /// `sim intl`: Windows refuses to post WM_SETTINGCHANGE (sync-only), so the pipe posts this one,
 /// routed to the same handler.
 const WM_APP_SIM_SETTINGCHANGE: u32 = WM_APP + 4;
+/// `sim display-off|on`: the real notice carries a pointer (sync-only), so this one, `wParam` =
+/// 1 for off, goes to the same handler.
+const WM_APP_SIM_DISPLAY: u32 = WM_APP + 7;
 /// While an alert waits out Windows' busy state (full screen, presentation): nothing tells us
 /// when it ends.
 const PRESENCE_RECHECK_MS: i64 = 60_000;
@@ -156,20 +202,53 @@ struct App {
     /// Failed opens and copies coming back from their threads.
     report: effects::Report,
     quitting: bool,
+    /// Full-screen hooks; `None` once the window closes.
+    fs: Option<fullscreen::Watch>,
+    /// Dev `sim foreground <hwnd>`: judged instead of the foreground window.
+    fs_target: Option<HWND>,
+    fs_hidden: bool,
+    fs_events: u64,
+    fs_evals: u64,
+    fs_reason: Why,
+    /// `suspend`: hidden, the pipe's name given up until the harness resumes it.
+    suspended: bool,
+    locked: bool,
+    display_off: bool,
+    /// The next frame shows the target shape at once (no spring) after a pause.
+    jump: bool,
+    power: Option<HPOWERNOTIFY>,
+    /// Session-notification registrations still to try ([`WTS_TIMER`]); 0 once done or given up.
+    wts_left: u32,
+    /// The notification-area icon; `None` if it could not be created, and once the window closes.
+    tray: Option<tray::Tray>,
+    /// The tray menu's "Ocultar isla": hidden until "Mostrar isla"; a restart shows it again.
+    user_hidden: bool,
+    /// Where this island's `Run` value lives (the tray menu's "Iniciar con Windows").
+    install: std::result::Result<Roots, String>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-fn primary_monitor() -> (RECT, u32) {
+/// The monitor the island lives on: where `layout` puts it and what the full-screen rule and
+/// its hooks compare against.
+struct IslandMonitor {
+    handle: HMONITOR,
+    /// The whole monitor (`rcMonitor`), not its work area.
+    rect: RECT,
+    dpi: u32,
+}
+
+/// The primary monitor, for now (choosing one is a later setting: only this changes then).
+fn island_monitor() -> IslandMonitor {
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let handle = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(hmon, &mut mi);
+        let _ = GetMonitorInfoW(handle, &mut mi);
         let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (mi.rcMonitor, dx.max(96))
+        let _ = GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        IslandMonitor { handle, rect: mi.rcMonitor, dpi: dx.max(96) }
     }
 }
 
@@ -322,12 +401,181 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        !self.morph.settled() || self.frame.animating
+        !self.paused() && (!self.morph.settled() || self.frame.animating)
+    }
+
+    /// Why the window is hidden, if it is.
+    fn hidden(&self) -> Option<&'static str> {
+        if self.suspended {
+            Some("suspended")
+        } else if self.fs_hidden {
+            Some("fullscreen")
+        } else if self.user_hidden {
+            Some("user")
+        } else {
+            None
+        }
+    }
+
+    /// Nothing to draw: hidden, the session locked or the display off. Host-advanced timers stop;
+    /// plugins keep running and the next refresh after it catches up.
+    fn paused(&self) -> bool {
+        self.hidden().is_some() || self.locked || self.display_off
+    }
+
+    /// Apply a change of what hides the island or stops its drawing (`was`: paused before it).
+    fn reconsider(&mut self, was: bool) {
+        let hide = self.hidden().is_some();
+        unsafe {
+            let shown = IsWindowVisible(self.hwnd).as_bool();
+            if hide && shown {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            } else if !hide && !shown {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.topmost();
+            }
+        }
+        match (was, self.paused()) {
+            (false, true) => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
+                }
+                self.timer_due = None;
+                // A page's plugin stops working for a page nobody sees.
+                if self.visible.take().is_some() {
+                    self.host.set_visible(None, self.ticks.now());
+                }
+                if hide {
+                    self.presence = Presence::Busy;
+                }
+            }
+            (true, false) => {
+                // Back where it should be at once, drawn again whatever the last frame was.
+                self.jump = true;
+                self.frame = Frame::default();
+                self.refresh();
+            }
+            _ => {}
+        }
+        self.publish();
+    }
+
+    fn topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// A full-screen trigger: judge again once the burst settles.
+    fn fs_trigger(&mut self, foreground_changed: bool) {
+        self.fs_events += 1;
+        if foreground_changed && let Some(fs) = self.fs.as_mut() {
+            fs.rehook();
+        }
+        self.fs_schedule();
+    }
+
+    fn fs_schedule(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), FS_TIMER, FS_DEBOUNCE_MS, None);
+        }
+    }
+
+    /// Read the foreground window and hide or show; a first look after a trigger arms a recheck,
+    /// and a recheck that still finds no foreground window while hidden arms one last look.
+    fn fs_evaluate(&mut self, pass: FsPass) {
+        // Monitors or the foreground window's monitor may change without a foreground event (a
+        // display unplugged, the PC woke up): the location hook follows what is judged now.
+        if self.fs_target.is_none()
+            && let Some(fs) = self.fs.as_mut()
+        {
+            fs.rehook();
+        }
+        let v = fullscreen::read(self.fs_target, self.fs_hidden, pass == FsPass::Settle);
+        (self.fs_evals, self.fs_reason) = (self.fs_evals + 1, v.why);
+        if v.hide != self.fs_hidden {
+            let was = self.paused();
+            self.fs_hidden = v.hide;
+            log(&format!("full screen: {} ({})", if v.hide { "hidden" } else { "shown" }, v.why.as_str()));
+            self.reconsider(was);
+        }
+        let next = match pass {
+            FsPass::First => Some((FS_RECHECK_TIMER, FS_RECHECK_MS)),
+            FsPass::Recheck if v.why == Why::NoForeground && self.fs_hidden => Some((FS_SETTLE_TIMER, FS_SETTLE_MS)),
+            _ => None,
+        };
+        if let Some((id, ms)) = next {
+            unsafe {
+                SetTimer(Some(self.hwnd), id, ms, None);
+            }
+        }
+        self.publish();
+    }
+
+    /// The pipe's `suspend` (`on`), or its end: the pipe thread's resume, or the tray's "Mostrar
+    /// isla" (which wakes the pipe thread too). The pipe thread reports again once it has its
+    /// name back, so an end may come twice.
+    fn suspend(&mut self, on: bool) {
+        if on == self.suspended {
+            return;
+        }
+        let was = self.paused();
+        self.suspended = on;
+        log(if on { "suspended by the control pipe" } else { "resumed" });
+        self.reconsider(was);
+        if !on {
+            self.fs_schedule();
+        }
+    }
+
+    /// The user signs out or Windows shuts down: Windows ends the process right after this
+    /// returns, so plugins are stopped now, not after their shutdown grace.
+    fn end_session(&mut self) {
+        let t = Instant::now();
+        self.quitting = true;
+        self.host.stop_now(self.ticks.now());
+        log(&format!("session ending: plugins stopped in {} ms", t.elapsed().as_millis()));
+        self.close();
+    }
+
+    /// One more try at the session notifications ([`WTS_TIMER`]).
+    fn wts_retry(&mut self) {
+        self.wts_left = self.wts_left.saturating_sub(1);
+        let r = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) };
+        let tries = WTS_RETRIES - self.wts_left;
+        match &r {
+            Ok(()) => log(&format!("session notifications registered at retry {tries}")),
+            Err(e) if self.wts_left == 0 => log(&format!("session notifications unavailable after {tries} retries: {e}")),
+            Err(_) => return,
+        }
+        self.wts_left = 0;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), WTS_TIMER);
+        }
+    }
+
+    /// Unregister what names the window, then destroy it (the message loop ends).
+    fn close(&mut self) {
+        self.fs = None;
+        // No ghost icon left in the notification area.
+        self.tray = None;
+        unsafe {
+            if let Some(p) = self.power.take() {
+                let _ = UnregisterPowerSettingNotification(p);
+            }
+            let _ = WTSUnRegisterSessionNotification(self.hwnd);
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
 
     /// Lay out what is on screen again and draw it if it changed (springing to a new shape when
     /// its size did). Returns whether a frame was drawn.
     fn refresh(&mut self) -> bool {
+        if self.paused() {
+            // Nothing is shown or advanced: the refresh when the pause ends catches up.
+            self.publish();
+            return false;
+        }
         self.presence = match self.args.presence {
             Some(p) => p,
             None if self.host.alerts.live().is_empty() => Presence::Free,
@@ -366,7 +614,7 @@ impl App {
             self.visible = c.visible;
         }
         let was_animating = self.animating();
-        if target != self.morph.target() && self.reduced_motion {
+        if std::mem::take(&mut self.jump) || (target != self.morph.target() && self.reduced_motion) {
             // No spring: the next frame shows the new shape whole.
             (self.morph, self.from) = (Morph::new(target), target);
         } else if target != self.morph.target() {
@@ -459,6 +707,10 @@ impl App {
     fn publish(&self) {
         let (l, t, r, b) = self.shape_px();
         let (ox, oy) = self.origin;
+        let crit_waiting = self.hidden().is_some() && self.host.alerts.waiting_crit();
+        if let Some(tray) = &self.tray {
+            tray.set_look(crit_waiting, self.user_hidden);
+        }
         if let Ok(mut s) = self.snap.lock() {
             *s = Snapshot {
                 mode: self.surface.as_str(),
@@ -493,15 +745,43 @@ impl App {
                     Presence::Busy => "busy",
                 },
                 lyrics_requests: crate::builtin::music::lyrics_requests(),
+                hidden: self.hidden(),
+                locked: self.locked,
+                display_off: self.display_off,
+                fs_events: self.fs_events,
+                fs_evals: self.fs_evals,
+                fs_hook_calls: fullscreen::HOOK_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+                fs_location_hook: self.fs.as_ref().is_some_and(fullscreen::Watch::location_hooked),
+                fs_reason: self.fs_reason.as_str(),
+                crit_waiting,
+                window_visible: unsafe { IsWindowVisible(self.hwnd) }.as_bool(),
+                topmost: unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0,
+                tray: match &self.tray {
+                    Some(t) if t.added() => "added",
+                    Some(_) => "failed",
+                    None => "none",
+                },
+                tray_adds: self.tray.as_ref().map_or(0, tray::Tray::adds),
+                tray_dot: self.tray.as_ref().is_some_and(tray::Tray::dot),
+                tray_guid: self.tray.as_ref().map(tray::Tray::guid).unwrap_or_default(),
             };
         }
     }
 
+    /// Place the window on the primary monitor at its DPI. Display, DPI and work-area changes
+    /// all land here, often several for one change (a new primary sends each): only a real move
+    /// or resize does anything.
     fn layout(&mut self) {
-        let (mon, dpi) = primary_monitor();
-        self.dpi = dpi;
-        self.canvas = canvas_px(dpi);
-        self.origin = window_origin(mon.left, mon.top, mon.right, self.canvas.0);
+        let IslandMonitor { rect: mon, dpi, .. } = island_monitor();
+        let canvas = canvas_px(dpi);
+        let origin = window_origin(mon.left, mon.top, mon.right, canvas.0);
+        if (dpi, canvas, origin) == (self.dpi, self.canvas, self.origin) {
+            return;
+        }
+        (self.dpi, self.canvas, self.origin) = (dpi, canvas, origin);
+        if let Some(t) = self.tray.as_mut() {
+            t.reload_icons();
+        }
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), self.origin.0, self.origin.1, self.canvas.0, self.canvas.1, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
@@ -513,7 +793,9 @@ impl App {
             self.gpu_error(format!("resize failed, recreating: {e}"));
         }
         self.region = None;
-        self.render();
+        if !self.paused() {
+            self.render();
+        }
         self.publish();
     }
 
@@ -530,16 +812,106 @@ impl App {
     }
 
     /// The time, its zone or format changed, or the PC woke up: lay out again (the clock reads
-    /// Windows each time) and re-arm the one-shot timer on the next minute.
+    /// Windows each time) and re-arm the one-shot timer on the next minute. Waking up, a new work
+    /// area (taskbar, primary monitor) or an unlock may also have changed what is full screen.
     fn system_event(&mut self, e: SystemEvent) {
         self.system_events += 1;
+        let was = self.paused();
         match e {
             SystemEvent::Intl => self.restyle(),
-            SystemEvent::TimeChange | SystemEvent::Resume => {
+            SystemEvent::TimeChange => {
                 self.refresh();
+            }
+            SystemEvent::Resume => {
+                // Another app may have taken the topmost band while the PC slept.
+                if self.hidden().is_none() {
+                    self.topmost();
+                }
+                self.refresh();
+                self.fs_schedule();
+            }
+            SystemEvent::WorkArea => {
+                self.layout();
+                self.fs_schedule();
+            }
+            SystemEvent::Lock(on) => {
+                self.locked = on;
+                self.reconsider(was);
+                self.fs_schedule();
+            }
+            SystemEvent::DisplayOff(on) => {
+                self.display_off = on;
+                self.reconsider(was);
+            }
+            SystemEvent::EndSession => {
+                self.end_session();
+                return;
+            }
+            SystemEvent::TaskbarCreated => {
+                if let Some(t) = self.tray.as_mut() {
+                    let ok = t.add();
+                    log(&format!("taskbar created: tray icon added again: {ok}"));
+                }
             }
         }
         self.publish();
+    }
+
+    /// The tray menu as it would open now.
+    fn tray_menu(&self) -> Vec<Option<crate::tray::Item>> {
+        let autostart = self.install.as_ref().is_ok_and(crate::install::win::autostart);
+        crate::tray::menu(crate::strings::lang(), self.user_hidden || self.suspended, autostart, self.installed().is_some())
+    }
+
+    /// The installed `shima.exe`, if there is one ("Iniciar con Windows" always starts that one).
+    fn installed(&self) -> Option<std::path::PathBuf> {
+        self.install.as_ref().ok().map(Roots::exe).filter(|p| p.is_file())
+    }
+
+    /// A tray menu entry (a click, or the dev pipe's `tray <name>`); returns what it did.
+    fn tray_command(&mut self, c: TrayCmd) -> String {
+        match c {
+            TrayCmd::Settings => {
+                effects::launch_settings(None);
+                "settings".into()
+            }
+            TrayCmd::Hide | TrayCmd::Show => {
+                if c == TrayCmd::Show && self.suspended {
+                    pipe::end_suspend();
+                    self.suspend(false);
+                }
+                let was = self.paused();
+                self.user_hidden = c == TrayCmd::Hide;
+                log(if self.user_hidden { "hidden from the tray menu" } else { "shown from the tray menu" });
+                self.reconsider(was);
+                c.name().into()
+            }
+            TrayCmd::Autostart => match self.toggle_autostart() {
+                Ok(on) => format!("autostart {}", if on { "on" } else { "off" }),
+                Err(e) => format!("denied: {e}"),
+            },
+            TrayCmd::Quit => {
+                log("quit from the tray menu");
+                self.quit();
+                "quit".into()
+            }
+        }
+    }
+
+    /// "Iniciar con Windows": the `Run` value for the INSTALLED exe (whichever copy runs: a loose
+    /// copy in `Run` would outlive it and `--uninstall` would not remove it), written or removed.
+    /// A dev island only touches a test install's key: a test run must never change the user's
+    /// startup.
+    fn toggle_autostart(&self) -> std::result::Result<bool, String> {
+        let roots = self.install.as_ref().map_err(Clone::clone)?;
+        if self.args.dev && roots.is_real() {
+            return Err(format!("dev island: set {} and {} to try it", crate::install::ROOT_ENV, crate::install::REG_ENV));
+        }
+        let exe = self.installed().ok_or_else(|| crate::strings::tray_no_install(crate::strings::lang()))?;
+        let on = !crate::install::win::autostart(roots);
+        crate::install::win::set_autostart(roots, on.then_some(exe.as_path()))?;
+        log(&format!("start with Windows: {}", if on { "on" } else { "off" }));
+        Ok(on)
     }
 
     /// After plugin work: re-arm the one-shot timer for the next protocol deadline, refresh the
@@ -575,10 +947,8 @@ impl App {
         if touched && !self.quitting {
             self.refresh();
         }
-        if self.quitting && self.host.all_stopped() {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
+        if self.quitting && self.host.all_stopped() && self.fs.is_some() {
+            self.close();
         }
     }
 
@@ -878,14 +1248,55 @@ impl App {
                 ack_json(c)
             }
             Command::Notice(Notice::Rescan) => done(self.host.rescan(now)),
+            Command::Suspend(_) => {
+                self.suspend(true);
+                return ack_json(c);
+            }
+            Command::OpenSettings => {
+                effects::launch_settings(None);
+                return ack_json(c);
+            }
+            Command::Tray(t) => {
+                let effect = self.tray_command(*t);
+                format!(r#"{{"ok":true,"cmd":"tray","effect":{}}}"#, json_str(&effect))
+            }
+            Command::TrayMenu => {
+                let items: Vec<String> = self
+                    .tray_menu()
+                    .into_iter()
+                    .map(|i| {
+                        i.map_or_else(
+                            || r#"{"separator":true}"#.to_owned(),
+                            |i| format!(r#"{{"cmd":"{}","label":{},"checked":{},"enabled":{}}}"#, i.cmd.name(), json_str(&i.label), i.checked, i.enabled),
+                        )
+                    })
+                    .collect();
+                return format!(r#"{{"ok":true,"cmd":"tray","items":[{}]}}"#, items.join(","));
+            }
+            Command::FsTarget(t) => {
+                self.fs_target = t.map(|h| HWND(h as usize as *mut _));
+                self.fs_schedule();
+                return ack_json(c);
+            }
             Command::Sim(e) => {
                 // The real message, through the window procedure, like the system sends it.
-                let (msg, wp) = match e {
+                let (msg, wp) = match *e {
                     SystemEvent::TimeChange => (WM_TIMECHANGE, 0),
                     SystemEvent::Resume => (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
                     SystemEvent::Intl => (WM_APP_SIM_SETTINGCHANGE, 0),
+                    SystemEvent::WorkArea => (WM_APP_SIM_SETTINGCHANGE, SPI_SETWORKAREA.0 as usize),
+                    SystemEvent::Lock(on) => (WM_WTSSESSION_CHANGE, if on { WTS_SESSION_LOCK } else { WTS_SESSION_UNLOCK } as usize),
+                    SystemEvent::DisplayOff(off) => (WM_APP_SIM_DISPLAY, off as usize),
+                    SystemEvent::EndSession => (WM_ENDSESSION, 1),
+                    SystemEvent::TaskbarCreated => (tray::taskbar_created(), 0),
                 };
-                let posted = unsafe { PostMessageW(Some(self.hwnd), msg, WPARAM(wp), LPARAM(0)) };
+                // Explorer announces a new taskbar to the tray icon's owner window.
+                let to = match (*e, &self.tray) {
+                    (SystemEvent::TaskbarCreated, Some(t)) => t.owner(),
+                    (SystemEvent::TaskbarCreated, None) => return error_json("no tray icon"),
+                    _ => self.hwnd,
+                };
+                let posted = unsafe { PostMessageW(Some(to), msg, WPARAM(wp), LPARAM(0)) };
                 return posted.map_or_else(|e| error_json(&e.to_string()), |()| ack_json(c));
             }
             // Answered by the pipe thread itself.
@@ -896,14 +1307,18 @@ impl App {
     }
 }
 
+/// One line of the island's log: `%LOCALAPPDATA%\Shima\logs\island.log` (never next to the exe,
+/// which may sit in a read-only or shared folder), rotated like the plugin logs, so a run of days
+/// can't fill the disk. Each line is written through at once: nothing to flush on the way out.
 pub(crate) fn log(msg: &str) {
-    use std::io::Write;
-    let path = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("shima-island.log")));
-    if let Some(p) = path
-        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p)
-    {
-        let _ = writeln!(f, "{msg}");
-    }
+    static LOG: std::sync::OnceLock<crate::host::log::SharedLog> = std::sync::OnceLock::new();
+    let l = LOG.get_or_init(|| crate::host::log::RotatingLog::open(&shima_store::Store::from_env().island_logs_dir(), "island"));
+    crate::host::log::write(l, "island", msg);
+}
+
+/// `s` as a JSON string literal (fixed replies built with `format!`: `json!` costs size per site).
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default()
 }
 
 /// Run `f` on the app unless it is already borrowed (re-entrant message) or missing.
@@ -1009,7 +1424,76 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_APP_SIM_SETTINGCHANGE => {
-            with_app(|a| a.system_event(SystemEvent::Intl));
+            let e = if wp.0 == SPI_SETWORKAREA.0 as usize { SystemEvent::WorkArea } else { SystemEvent::Intl };
+            with_app(|a| a.system_event(e));
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE if wp.0 == WTS_SESSION_LOCK as usize || wp.0 == WTS_SESSION_UNLOCK as usize => {
+            with_app(|a| a.system_event(SystemEvent::Lock(wp.0 == WTS_SESSION_LOCK as usize)));
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_POWERSETTINGCHANGE as usize => {
+            // SAFETY: for PBT_POWERSETTINGCHANGE lParam points to the setting, valid for this call.
+            let s = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
+            if s.PowerSetting == GUID_SESSION_DISPLAY_STATUS && s.DataLength >= 1 {
+                // 0 off, 1 on, 2 dimmed (still visible).
+                let off = s.Data[0] == 0;
+                with_app(|a| a.system_event(SystemEvent::DisplayOff(off)));
+            }
+            LRESULT(1)
+        }
+        WM_APP_SIM_DISPLAY => {
+            with_app(|a| a.system_event(SystemEvent::DisplayOff(wp.0 != 0)));
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                with_app(|a| a.system_event(SystemEvent::EndSession));
+            }
+            LRESULT(0)
+        }
+        fullscreen::WM_APP_FS => {
+            with_app(|a| a.fs_trigger(wp.0 == 1));
+            LRESULT(0)
+        }
+        fullscreen::WM_APP_APPBAR => {
+            if wp.0 == ABN_FULLSCREENAPP as usize {
+                with_app(|a| a.fs_trigger(false));
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == FS_TIMER || wp.0 == FS_RECHECK_TIMER || wp.0 == FS_SETTLE_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            let pass = match wp.0 {
+                FS_TIMER => FsPass::First,
+                FS_RECHECK_TIMER => FsPass::Recheck,
+                _ => FsPass::Settle,
+            };
+            with_app(|a| a.fs_evaluate(pass));
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == WTS_TIMER => {
+            with_app(|a| a.wts_retry());
+            LRESULT(0)
+        }
+        pipe::WM_APP_RESUMED if wp.0 == pipe::RESUMED_BY_OTHER => {
+            with_app(|a| {
+                log("suspend over: another Shima of this install took the control pipe meanwhile; quitting instead of showing a second island");
+                a.quit()
+            });
+            LRESULT(0)
+        }
+        pipe::WM_APP_RESUMED => {
+            with_app(|a| {
+                // Already shown (without its pipe, or by the tray): only the pipe is news.
+                if wp.0 == 0 && !a.suspended {
+                    log("control pipe back after a suspend");
+                }
+                a.suspend(false)
+            });
             LRESULT(0)
         }
         WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
@@ -1025,7 +1509,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(1)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
-            with_app(|a| a.layout());
+            // Monitors changed: what can cover the island's monitor (and where it is) too.
+            with_app(|a| {
+                a.layout();
+                a.fs_schedule();
+            });
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1052,6 +1540,10 @@ pub fn run(driver: D3dDriver, args: &IslandArgs) -> i32 {
 }
 
 fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
+    if shima_store::winio::elevated() {
+        // Every plugin it starts would run as administrator too.
+        return Err(windows::core::Error::new(E_ACCESSDENIED, "started as administrator: not running; start Shima without elevation"));
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Images and plugin SVGs are decoded with WIC (COM), made on first use.
@@ -1060,11 +1552,24 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     // Single instance + control channel: the first pipe instance belongs to us.
     let pipe_handle = match pipe::create() {
         Ok(h) => h,
-        Err(e) => {
-            log(&format!("control pipe unavailable (another shima running?): {e}"));
-            return Err(e);
+        Err(e) if pipe::name_taken(&e) => {
+            second_start(args.autostart, &e);
+            return Ok(());
         }
+        Err(e) => return Err(e),
     };
+    if args.autostart {
+        log("started with Windows");
+    }
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).map(|p| crate::install::plain(&p));
+    // What an update left behind (a moved-aside exe), in this exe's own folder only.
+    if let Some(dir) = exe.as_ref().ok().and_then(|p| p.parent()) {
+        crate::install::win::remove_leftovers(dir);
+    }
+    let install = crate::install::win::roots();
+    if let Ok(r) = &install {
+        crate::install::win::remove_stale_uninstall_copies(&r.temp);
+    }
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     let class = w!("Shima.Island");
     let wc = WNDCLASSEXW {
@@ -1078,7 +1583,7 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     if unsafe { RegisterClassExW(&wc) } == 0 {
         return Err(windows::core::Error::from_thread());
     }
-    let (mon, dpi) = primary_monitor();
+    let IslandMonitor { rect: mon, dpi, .. } = island_monitor();
     let canvas = canvas_px(dpi);
     let origin = window_origin(mon.left, mon.top, mon.right, canvas.0);
     let hwnd = unsafe {
@@ -1098,6 +1603,30 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         )?
     };
     let gpu = GpuTarget::new(hwnd, canvas.0, canvas.1, driver)?;
+    let tray = exe
+        .as_ref()
+        .map_err(|e| e.to_string())
+        .and_then(|p| tray::Tray::new(hinst, p).map_err(|e| e.to_string()))
+        .inspect_err(|e| log(&format!("no tray icon: {e}")))
+        .ok();
+    let fs = fullscreen::Watch::start(hwnd);
+    if !fs.complete() {
+        log("full screen: some hooks could not be set; hiding over full screen may react late");
+    }
+    // Lock / unlock and display off / on (the current display state arrives at once).
+    let wts_pending = match unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
+        Err(e) if e.code() == windows::core::HRESULT::from_win32(RPC_S_INVALID_BINDING) => true,
+        Err(e) => {
+            log(&format!("session notifications unavailable: {e}"));
+            false
+        }
+        Ok(()) => false,
+    };
+    let power = unsafe {
+        RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE)
+            .inspect_err(|e| log(&format!("display notifications unavailable: {e}")))
+            .ok()
+    };
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let hw = hwnd.0 as isize;
     let (inbox, sink) = Inbox::new(move || unsafe {
@@ -1174,13 +1703,39 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         cmds: cmds.clone(),
         report: effects::Report::new(hwnd),
         quitting: false,
+        fs: Some(fs),
+        fs_target: None,
+        fs_hidden: false,
+        fs_events: 0,
+        fs_evals: 0,
+        fs_reason: Why::NoForeground,
+        suspended: false,
+        locked: false,
+        display_off: false,
+        jump: false,
+        power,
+        wts_left: if wts_pending { WTS_RETRIES } else { 0 },
+        tray,
+        user_hidden: false,
+        install,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
+    if wts_pending {
+        unsafe {
+            SetTimer(Some(hwnd), WTS_TIMER, WTS_RETRY_MS, None);
+        }
+    }
     with_app(|a| {
         a.refresh();
         a.render();
         // The first frame is start-up, not idle work.
         a.frames_since_idle = 0;
+        if let Some(t) = a.tray.as_mut()
+            && !t.add()
+        {
+            // No taskbar yet (an early autostart): Explorer's TaskbarCreated adds it.
+            log("tray icon not added yet: waiting for the taskbar");
+        }
         a.publish();
         a.after_plugins();
     });
@@ -1188,6 +1743,8 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    // Started over a game (autostart while one runs): hidden from the first look.
+    with_app(|a| a.fs_evaluate(FsPass::Recheck));
     let (ph, hw) = (pipe_handle.0 as isize, hwnd.0 as isize);
     std::thread::Builder::new()
         .name("shima-control-pipe".into())
@@ -1199,6 +1756,43 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     // ExitProcess (driver teardown under the loader lock).
     APP.with(|a| drop(a.borrow_mut().take()));
     Ok(())
+}
+
+/// Another island owns the control pipe. Started by Windows' `Run` (a duplicate entry, a second
+/// sign-in path): nothing to do. Started by the user (Start menu, Explorer): the running island
+/// opens the settings, with the foreground right this start was given passed on to it.
+fn second_start(autostart: bool, why: &windows::core::Error) {
+    if autostart {
+        log(&format!("started with Windows while another Shima runs ({why}): nothing to do"));
+        return;
+    }
+    // Only this program, or the installed one, gets the right to take the foreground: the pipe's
+    // server is whoever Windows says it is, its exe compared as a whole path.
+    let asked = shima_store::island::request_checked("open-settings", |pid| {
+        let ok = shima_store::winio::image_path(pid).is_some_and(|img| our_program(&img));
+        if ok {
+            unsafe {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
+        ok
+    });
+    let answer = match asked {
+        Ok(Some((_, Some(reply)))) => reply,
+        Ok(Some((pid, None))) => format!("the pipe's server (pid {pid}) is not this Shima: nothing asked"),
+        Ok(None) => "it ended meanwhile".into(),
+        Err(e) => e.to_string(),
+    };
+    log(&format!("already running ({why}): asked it to open the settings: {answer}"));
+}
+
+/// `img` is this program or the installed one (links and junctions resolved on both sides).
+pub(crate) fn our_program(img: &std::path::Path) -> bool {
+    use crate::install::{canon, same_path};
+    let me = std::env::current_exe().map(|p| canon(&p)).ok();
+    let installed = crate::install::win::roots().ok().map(|r| canon(&r.exe()));
+    let img = canon(img);
+    me.iter().chain(&installed).any(|p| same_path(&img, p))
 }
 
 fn message_loop() {

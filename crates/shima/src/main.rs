@@ -14,6 +14,14 @@
 //!                                   booleans and numbers (JSON lines; never titles or art)
 //! `shima.exe --plugin-check <dir>`  protocol conformance run of one plugin (any OS)
 //! `shima.exe --settings`            start `shima-settings.exe` (egui, separate process)
+//! `shima.exe --install [--yes]`     install or update this folder's build for the current user
+//!                                   (`%LOCALAPPDATA%\Programs\Shima`, start with Windows, Start
+//!                                   menu, Installed apps), then start it without focus; refused
+//!                                   as administrator (the island and its plugins would be too)
+//! `shima.exe --uninstall [--yes]`   remove the program and its registrations; never user data
+//! `shima.exe --autostart`           the island, started by Windows (the `Run` value)
+//!
+//! The island itself logs and exits when started as administrator, for the same reason.
 
 use shima::model::{D3dDriver, IslandArgs};
 
@@ -40,8 +48,34 @@ fn island(driver: D3dDriver, args: IslandArgs) -> i32 {
     2
 }
 
+#[cfg(windows)]
+fn install(cli: shima::install::Cli) -> i32 {
+    shima::install::win::run(cli)
+}
+
+#[cfg(windows)]
+fn install_usage(e: &str) -> i32 {
+    shima::install::win::usage_error(e)
+}
+
+#[cfg(not(windows))]
+fn install(cli: shima::install::Cli) -> i32 {
+    eprintln!("{cli:?}: installing is Windows-only");
+    2
+}
+
+#[cfg(not(windows))]
+fn install_usage(e: &str) -> i32 {
+    eprintln!("{e}");
+    2
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cli) = shima::install::Cli::parse(&args) {
+        let code = cli.map_or_else(|e| install_usage(&e), install);
+        std::process::exit(code);
+    }
     let code = match args.first().map(String::as_str) {
         Some("--settings") => settings(),
         #[cfg(windows)]

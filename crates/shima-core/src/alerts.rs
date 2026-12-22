@@ -352,6 +352,12 @@ impl AlertQueue {
     pub fn listed(&self) -> usize {
         self.live.iter().filter(|l| l.state == State::Listed).count()
     }
+
+    /// A critical alert waits for the banner (held back while the island hides over full screen):
+    /// the tray icon marks it.
+    pub fn waiting_crit(&self) -> bool {
+        self.live.iter().any(|l| l.spec.severity == Severity::Crit && matches!(l.state, State::Pending | State::Showing { .. }))
+    }
 }
 
 #[cfg(test)]
@@ -519,6 +525,9 @@ mod tests {
         q.raise("p", 0, spec("c", "crit"), &[], 0);
         assert_eq!(q.banner(0, 2 * 60, Presence::Free).map(|(l, n)| (l.spec.key.clone(), n)), Some(("c".into(), 0)));
         assert!(q.banner(0, NOON, Presence::Busy).is_none());
+        assert!(q.waiting_crit(), "the crit Busy held back still waits");
+        q.dismiss("p", "c", 0);
+        assert!(!q.waiting_crit());
         q.config.crit_bypasses_quiet = false;
         assert!(q.banner(0, NOON, Presence::QuietTime).is_none());
     }

@@ -29,6 +29,9 @@ param(
   [int]$HoldMs = 6000
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'pc_daily.ps1')
+# The user's daily Shima holds the pipe's name: paused for this run, resumed in the finally.
+$daily = Suspend-DailyShima
 $script = [Diagnostics.Stopwatch]::StartNew()
 $root = Split-Path $Exe
 $data = Join-Path $root 'music-run'
@@ -74,7 +77,7 @@ public static class ShimaMus {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $ShimaPipeName, [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }
@@ -298,4 +301,5 @@ try {
   foreach ($c in $leftover) { "KILLED child pid=$($c.ProcessId)"; Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
   Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
   "CLEANUP data_removed=$(-not (Test-Path $data))"
+  Resume-DailyShima $daily
 }

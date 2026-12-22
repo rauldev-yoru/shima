@@ -43,6 +43,9 @@ param(
   [int]$StepMs = 20000
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'pc_daily.ps1')
+# The user's daily Shima holds the pipe's name: paused for this run, resumed in the finally.
+$daily = Suspend-DailyShima
 $root = Split-Path $Exe
 $settingsExe = Join-Path $root 'shima-settings.exe'
 $data = Join-Path $root 'consent-run'
@@ -64,7 +67,7 @@ public static class ShimaFg {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $ShimaPipeName, [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p, $utf8); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p, $utf8); $x = $r.ReadLine(); $p.Dispose(); $x
 }
@@ -244,4 +247,5 @@ try {
   Start-Sleep -Milliseconds 300
   Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
   "CLEANUP data_removed=$(-not (Test-Path $data))"
+  Resume-DailyShima $daily
 }

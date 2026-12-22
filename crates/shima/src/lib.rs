@@ -9,6 +9,10 @@
 //! * [`builtin`]: the plugins compiled into Shima (the clock, music), on the same SDK as any plugin.
 //! * [`ui`]: what the island shows (pill, tabs, banner, scheme question), what clicks do and the
 //!   mouse's hover intent, portable and tested on Linux; [`strings`]: the island's own words.
+//! * [`fullscreen`]: when a full-screen app on the island's monitor hides the island (portable
+//!   rule; the Windows hooks live in `island`).
+//! * [`tray`]: the notification-area icon's menu, tooltip and GUID (portable; drawn by `island`).
+//! * [`install`]: `--install` / `--uninstall` (layout and rules portable, the work on Windows).
 //! * [`check`]: `--plugin-check`, the protocol conformance runner (any OS).
 //! * `imaging` (Windows only): picture decoding shared by the painter and the music art.
 //! * `island` (Windows only): the DirectComposition + Direct2D window, the component painter
@@ -17,13 +21,16 @@
 
 pub mod builtin;
 pub mod check;
+pub mod fullscreen;
 pub mod host;
 #[cfg(windows)]
 pub mod identity;
 #[cfg(windows)]
 pub mod imaging;
+pub mod install;
 #[cfg(windows)]
 pub mod island;
 pub mod model;
 pub mod strings;
+pub mod tray;
 pub mod ui;

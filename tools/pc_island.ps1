@@ -28,6 +28,9 @@ param(
   [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe')
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'pc_daily.ps1')
+# The user's daily Shima holds the pipe's name: paused for this run, resumed in the finally.
+$daily = Suspend-DailyShima
 $script = [Diagnostics.Stopwatch]::StartNew()
 $root = Split-Path $Exe
 $data = Join-Path $root 'island-run'
@@ -46,7 +49,7 @@ public static class ShimaIsl {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $ShimaPipeName, [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }
@@ -295,4 +298,5 @@ try {
   $leftover = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -like "$root\*" -and $_.ProcessId -ne $PID -and $_.CreationDate -ge $started })
   foreach ($c in $leftover) { "KILLED child pid=$($c.ProcessId)"; Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
   Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
+  Resume-DailyShima $daily
 }

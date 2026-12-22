@@ -122,7 +122,59 @@
 #                               the left) -> PNG -> stop, remove the data dir (~3 s on screen per
 #                               capture). Always on that throwaway folder (--data-dir), never on
 #                               the user's real data. PNGs in .pc-captures/
+#   ./dev.sh pc-fullscreen      build-win + the dev-only shima-fs-fixture -> push them, hello and
+#                               tools/pc_fullscreen.ps1 -> in a throwaway SHIMA_DATA_DIR (music
+#                               off, the clock on the pill): real minimise/restore events of the
+#                               fixture reach the island's hooks; the fixture's own windows (alpha 1,
+#                               click-through, at the bottom, never activated) judged through the dev
+#                               `sim foreground <hwnd>`: borderless over the primary monitor hides it
+#                               (latency), 10 s hidden = 0 frames and ~0 CPU, a crit waits
+#                               (crit_waiting) and pops when a maximized window brings it back
+#                               (latency, topmost); maximized over an auto-hidden taskbar, cloaked and
+#                               (with a second monitor, else SKIP) another monitor keep it shown; ONE
+#                               bounded real-foreground try (Windows decides; given back < 5 s, else
+#                               SKIP); `sim lock|display-off` = 0 frames, no timer, both back;
+#                               `sim workarea` moves nothing; `sim resume` = topmost + re-judged; 20 s
+#                               idle = 0 frames, ~0 CPU; `sim endsession` stops hello at once, logs to
+#                               the data folder and exits. Island on screen < 2 min, never focused
+#   ./dev.sh pc-tray            build-win -> push both exes and tools/pc_tray.ps1 -> the island (SHIMA_DEV=1,
+#                               throwaway SHIMA_DATA_DIR, a TEST install: HKCU\Software\Shima-Test\tray)
+#                               with its tray icon, driven only through the dev pipe's `tray <entry>`
+#                               (the menu's own function; the menu is never opened, nothing is
+#                               clicked): added (Windows finds the icon by its GUID), the menu's
+#                               entries, "Ocultar isla" = hidden by the user, 0 frames; a crit while
+#                               hidden = the dot; "Mostrar isla" = back with the banner; "Iniciar con
+#                               Windows" on/off writes only the test key (the user's Run value read
+#                               before/after); `sim taskbar-created` adds it again; "Abrir ajustes"
+#                               starts shima-settings; 10 s idle 0 frames; "Salir" ends it and Windows
+#                               no longer has the icon; no focus taken (< 1 min on screen)
+#   ./dev.sh pc-install         build-win -> push both exes and tools/pc_install.ps1 -> --install /
+#                               update / --uninstall into a THROWAWAY profile (SHIMA_INSTALL_ROOT,
+#                               HKCU\Software\Shima-Test\install, LOCALAPPDATA/APPDATA pointed into it):
+#                               files, Run value, shortcut and Installed-apps entry, relaunched without
+#                               focus; a second start opens the settings (with --autostart: nothing);
+#                               an update with new bytes over the running island while its settings
+#                               exe is busy (moved aside to .old, removed by the next start; the user's
+#                               autostart off kept); an update that can't swap a file in fails with the
+#                               files unchanged and restarts the island it closed; a wrong command line
+#                               is reported; the uninstall copy refuses another folder and a missing
+#                               token; the installed exe's --uninstall removes everything but the user
+#                               data; the user's real Run value, Uninstall entry and shortcut only read
+#                               (< 2 min)
+#   ./dev.sh pc-daily [check|start|stop]
+#                               the harness vs the user's daily Shima, with the same build copied to
+#                               <PC_ROOT>\shima-daily (outside the dev folder) as a fake daily one:
+#                               check = it pauses (hidden, pipe free, process alive) while the dev
+#                               island runs and comes back after; paused and never resumed it comes
+#                               back when its suspend time runs out; resumed while a dev island holds
+#                               the pipe it waits; a dev-folder Shima is never paused (< 1 min on
+#                               screen). start / stop = leave the fake daily copy running (its own
+#                               throwaway data) across other pc-* commands, then quit it
 #   ./dev.sh pc-stop            close shima.exe and shima-settings.exe on the PC (exact image paths)
+#
+# Every pc-* script pauses a daily Shima running from outside the dev folder (`suspend` on its
+# control pipe, tools/pc_daily.ps1) and resumes it in its finally; dev.sh resumes a pause the
+# script left behind and prints `pc-daily-restored` (FAIL when it isn't back) or `pc-daily-none`.
 #
 # Every step prints one parseable line: `PASS|FAIL <step> <key=value>... <secs>s`; every
 # command ends with `RESULT PASS|FAIL` (exit code non-zero on FAIL).
@@ -258,13 +310,25 @@ cmd_pc_stop() { # both exes are locked while they run
   return $rc
 }
 
-pc_push() { # $@ = local files -> <PC_ROOT>\shima
+pc_push() { # $@ = local files -> <PC_ROOT>\shima (+ the daily-island pause helper every script uses)
   local t0 out; t0=$(now)
-  if out=$($PC push "$@" --to "$PC_SUBDIR" 2>&1); then
+  if out=$($PC push "$@" tools/pc_daily.ps1 --to "$PC_SUBDIR" 2>&1); then
     line PASS pc-push "$(grep -o '[0-9.]* MB' <<<"$out" | tail -1 | tr -d ' ')" "$t0"
   else
     echo "$out"; line FAIL pc-push "" "$t0"; return 1
   fi
+}
+
+# The user's daily Shima, paused by the script (tools/pc_daily.ps1) so the dev island can start,
+# must be back. A run that never reached its finally (timeout, early exit) is resumed here from
+# the pause it recorded on the PC. $1 = the script's output; sets rc=1 when it isn't back.
+daily_after() {
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}" res
+  res=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\pc_daily.ps1\" -DailyAction resume" 2>&1 | tr -d '\r' | grep '^DAILY')
+  local all; all=$(printf '%s\n%s' "$(grep '^DAILY' <<<"$1")" "$res" | sed '/^$/d')
+  if ! grep -q '^DAILY paused' <<<"$all"; then line PASS pc-daily-none "$(grep -m1 '^DAILY' <<<"$all" | sed 's/^DAILY //')" "$(now)"
+  elif grep -q '^DAILY resumed .*back=True' <<<"$all"; then line PASS pc-daily-restored "$(grep '^DAILY resumed' <<<"$all" | tail -1 | sed 's/^DAILY //')" "$(now)"
+  else echo "$all"; line FAIL pc-daily-restored "the daily Shima is not back" "$(now)"; rc=1; fi
 }
 
 cmd_pc_selftest() {
@@ -320,6 +384,7 @@ cmd_pc_measure() {
   local t0; t0=$(now)
   out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\measure_island.ps1\" -Driver $drv -Plugins measure-plugins\\hello" --timeout 600 2>&1) || rc=1
   echo "$out" > "$LOG_DIR/pc-measure.log"
+  daily_after "$out"
   local results; results=$(grep '^RESULT {' <<<"$out" | sed 's/^RESULT /MEASURE /')
   [ -n "$results" ] && echo "$results"
   sed -n '/^REFRESH_HZ/,/^\[pc\]/p' <<<"$out" | grep -v '^\[pc\]' | sed '/^\s*$/d'
@@ -406,8 +471,10 @@ cmd_pc_plugins() {
     # shima.exe closes its Job handles, which kills every plugin (KILL_ON_JOB_CLOSE).
     $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
     $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    daily_after "$out"
     line FAIL pc-plugins-run "exec timed out; script and island stopped log=$LOG_DIR/pc-plugins.log" "$t0"; return 1
   fi
+  daily_after "$out"
   local polls; polls=$(grep '^POLL ' <<<"$out")
   if [ -z "$polls" ]; then echo "$out" | tail -20; line FAIL pc-plugins-run "no POLL lines log=$LOG_DIR/pc-plugins.log" "$t0"; return 1; fi
   line PASS pc-plugins-run "$(grep -o '^STARTED.*' <<<"$out") polls=$(wc -l <<<"$polls")" "$t0"
@@ -484,8 +551,10 @@ cmd_pc_consent() {
     $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
     $PC stop "$PC_EXE" --force 2>&1 | tail -1
     $PC fetch "$PC_SUBDIR\\consent-run" --out "$LOG_DIR/consent-run-leftover" --remove 2>&1 | tail -1
+    daily_after "$out"
     line FAIL pc-consent-run "exec timed out; script, island and data removed log=$LOG_DIR/pc-consent.log" "$t0"; return 1
   fi
+  daily_after "$out"
   grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-consent-run "no STARTED log=$LOG_DIR/pc-consent.log" "$t0"; return 1; }
   line PASS pc-consent-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
   check pc-consent-orphan ORPHAN 'first_approve=True record_kept=True state=Pending consent=pending'
@@ -547,8 +616,10 @@ cmd_pc_island() {
     $PC stop "$PC_EXE" --force 2>&1 | tail -1
     $PC stop "$PC_SETTINGS_EXE" --force 2>&1 | tail -1
     $PC fetch "$PC_SUBDIR\\island-run" --out "$LOG_DIR/island-run-leftover" --remove 2>&1 | tail -1
+    daily_after "$out"
     line FAIL pc-island-run "exec timed out; script, island and data removed log=$log" "$t0"; return 1
   fi
+  daily_after "$out"
   grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-island-run "no STARTED log=$log" "$t0"; return 1; }
   line PASS pc-island-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
   check pc-island-spawn SPAWN 'fresh_state=Running spawn_ms=[0-9]+ ui_pipe_max_ms=([0-9]{1,2}|[1-9][0-9]{2}) '
@@ -615,8 +686,10 @@ cmd_pc_clock() {
     $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
     $PC stop "$PC_EXE" --force 2>&1 | tail -1
     $PC fetch "$PC_SUBDIR\\clock-run" --out "$LOG_DIR/clock-run-leftover" --remove 2>&1 | tail -1
+    daily_after "$out"
     line FAIL pc-clock-run "exec timed out; script, island and data removed log=$log" "$t0"; return 1
   fi
+  daily_after "$out"
   grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-clock-run "no STARTED log=$log" "$t0"; return 1; }
   line PASS pc-clock-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
   check pc-clock-prepare CHECK 'approve=True clock_check_picture=.+'
@@ -673,8 +746,10 @@ cmd_pc_music() {
     $PC stop "$PC_SUBDIR\\shima-smtc-fixture.exe" --force 2>&1 | tail -1
     $PC stop "$PC_EXE" --force 2>&1 | tail -1
     $PC fetch "$PC_SUBDIR\\music-run" --out "$LOG_DIR/music-run-leftover" --remove 2>&1 | tail -1
+    daily_after "$out"
     line FAIL pc-music-run "exec timed out; script, fixture, island and data removed log=$log" "$t0"; return 1
   fi
+  daily_after "$out"
   grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-music-run "no STARTED log=$log" "$t0"; return 1; }
   line PASS pc-music-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
   check pc-music-fixture FIXTURE 'ready=\[READY pid=[0-9]+ aumid=Shima.SmtcFixture\] setup=\[OK track 1;OK art on;OK buttons 1 1;OK timeline 10 180;OK play\]'
@@ -748,8 +823,10 @@ cmd_pc_lyrics() {
     $PC stop "$PC_SUBDIR\\shima-smtc-fixture.exe" --force 2>&1 | tail -1
     $PC stop "$PC_EXE" --force 2>&1 | tail -1
     $PC fetch "$PC_SUBDIR\\lyrics-run" --out "$LOG_DIR/lyrics-run-leftover" --remove 2>&1 | tail -1
+    daily_after "$out"
     line FAIL pc-lyrics-run "exec timed out; script, fixture, island and data removed log=$log" "$t0"; return 1
   fi
+  daily_after "$out"
   grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-lyrics-run "no STARTED log=$log" "$t0"; return 1; }
   line PASS pc-lyrics-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
   check pc-lyrics-fixture FIXTURE 'setup=\[OK track 1;OK art on;OK buttons 1 1;OK timeline 10 180;OK play\]'
@@ -793,6 +870,194 @@ cmd_pc_lyrics() {
   return $rc
 }
 
+build_fs_fixture() {
+  local t0; t0=$(now)
+  if cargo xwin build --profile $PROFILE --target $TARGET -p shima-fs-fixture --color never >"$LOG_DIR/xwin-fs-fixture.log" 2>&1; then
+    line PASS pc-build-fs-fixture "shima-fs-fixture.exe=$(stat -c %s "$TARGET_DIR/$TARGET/$PROFILE/shima-fs-fixture.exe")" "$t0"
+  else grep -E '^error' -A8 "$LOG_DIR/xwin-fs-fixture.log" | head -40; line FAIL pc-build-fs-fixture "log=$LOG_DIR/xwin-fs-fixture.log" "$t0"; return 1; fi
+}
+
+cmd_pc_fullscreen() {
+  local T0 t0 out rc=0; T0=$(now)
+  build_win pc-build || return 1
+  build_fs_fixture || return 1
+  cmd_pc_stop || return 1
+  $PC stop "$PC_SUBDIR\\shima-fs-fixture.exe" >/dev/null 2>&1
+  $PC stop "$PC_SUBDIR\\plugins\\hello\\hello.exe" >/dev/null 2>&1
+  local src="$LOG_DIR/fs-plugins"
+  rm -rf "$src"; mkdir -p "$src/hello"
+  cp "$WIN_HELLO_EXE" examples/hello/shima-plugin.json examples/hello/icon.svg "$src/hello/"
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" "$TARGET_DIR/$TARGET/$PROFILE/shima-fs-fixture.exe" tools/pc_fullscreen.ps1 || return 1
+  t0=$(now)
+  if out=$($PC push "$src"/* --to "$PC_SUBDIR\\plugins" 2>&1); then line PASS pc-push-plugins "hello" "$t0"
+  else echo "$out"; line FAIL pc-push-plugins "" "$t0"; return 1; fi
+  t0=$(now)
+  local log="$LOG_DIR/pc-fullscreen.log"
+  if ! pc_script pc_fullscreen.ps1 240 fs-run; then
+    $PC stop "$PC_SUBDIR\\shima-fs-fixture.exe" --force 2>&1 | tail -1
+    echo "$out" >"$log"; daily_after "$out"
+    line FAIL pc-fullscreen-run "exec timed out; script, fixture, island and data removed log=$log" "$t0"; return 1
+  fi
+  echo "$out" >"$log"
+  daily_after "$out"
+  grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-fullscreen-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-fullscreen-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-fs-base BASE 'hidden= visible=True topmost=True evals=[1-9][0-9]* reason=[a-z-]+ fixture=\[READY pid=[0-9]+ monitors=[1-9]\]'
+  # Real minimise/restore events of another process reach the hooks and a verdict follows.
+  check pc-fs-hooks HOOKS 'seen=True events=\+[1-9][0-9]* evals=\+[1-9][0-9]*'
+  # Hide latency = the 150 ms debounce + one read.
+  check pc-fs-cover COVER 'hidden=fullscreen reason=covers visible=False presence=busy timer_due= hide_ms=([1-4][0-9]{2}) ok=True'
+  check pc-fs-hidden-idle HIDDEN_IDLE 'secs=10 frames=0 cpu_ms=([0-9]|[1-4][0-9])(\.[0-9])? fs_events=\+[0-9]+ hook_calls=\+[0-9]+$'
+  check pc-fs-crit CRIT 'banner= crit_waiting=True presence=busy frames=0'
+  check pc-fs-dismiss DISMISS 'effect=\[dismiss @dev/fsdemo\] banner= mode=pill'
+  check pc-fs-show SHOW 'hidden= reason=(not-covering|maximized) visible=True topmost=True show_ms=([1-4][0-9]{2}) ok=True banner=@dev/fsdemo crit_waiting=False'
+  check pc-fs-maximized MAXIMIZED 'hidden= reason=maximized'
+  check pc-fs-cloaked CLOAKED 'hidden= reason=cloaked'
+  if grep -q '^OTHER skipped' <<<"$out"; then line SKIP pc-fs-other-monitor "$(grep -o '^OTHER.*' <<<"$out" | sed 's/^OTHER //')" "$(now)"
+  else check pc-fs-other-monitor OTHER 'hidden= reason=other-monitor'; fi
+  if grep -q '^REAL skipped' <<<"$out"; then line SKIP pc-fs-real-foreground "$(grep -o '^REAL.*' <<<"$out" | sed 's/^REAL //')" "$(now)"
+  else check pc-fs-real-foreground REAL 'got=True hidden=True hide_ms=[0-9]+ restored=\[OK restore back=True\] shown=True show_ms=[0-9]+ fg_back=True total_ms=([0-9]{1,3}|[1-4][0-9]{3})$'; fi
+  check pc-fs-lock LOCK 'on=True timer_due= frames_3s=0 off=True timer_back=True'
+  check pc-fs-display DISPLAY 'on=True timer_due= frames_3s=0 off=True timer_back=True'
+  check pc-fs-workarea WORKAREA 'events=\+1 frames=0 mode=pill window_same=True'
+  check pc-fs-resume RESUME 'topmost=True evals=\+[1-9][0-9]* hidden='
+  # The clock owns the pill: one timer frame if a minute boundary falls in the 20 s, nothing else.
+  check pc-fs-idle IDLE 'secs=20 frames=([01]) timer_frames=\1 animations=0 cpu_ms=([0-9]|[1-4][0-9])(\.[0-9])? fs_events=\+[0-9]+ hook_calls=\+[0-9]+ mode=pill'
+  check pc-fs-endsession ENDSESSION 'hello_pid=[0-9]+ exited=True exit_ms=([0-9]{1,3}|1[0-9]{3}) plugin_gone=True log_in_data=True log_by_exe=False'
+  check pc-fs-focus FOREGROUND 'taken=False'
+  check pc-fs-cleanup CLEANUP 'data_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-fs-killed "" "$(now)"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-fullscreen "log=$log" "$T0"; else line FAIL pc-fullscreen "log=$log" "$T0"; fi
+  return $rc
+}
+
+# Run tools/<script> on the PC; on an exec timeout stop the orphaned script and every shima*.exe
+# it left (the island, its settings) and remove its data folder. $1 = script, $2 = timeout, $3 =
+# data folder under the dev folder. Sets $out; returns 1 on a timeout.
+pc_script() {
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\$1"
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout "$2" 2>&1 | tr -d '\r')
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC exec "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like \"$root\\$PC_SUBDIR\\$3\\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC stop "$PC_SETTINGS_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\$3" --out "$LOG_DIR/$3-leftover" --remove 2>&1 | tail -1
+    return 1
+  fi
+}
+
+cmd_pc_tray() {
+  local T0 t0 out rc=0; T0=$(now)
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/pc_tray.ps1 || return 1
+  t0=$(now)
+  local log="$LOG_DIR/pc-tray.log"
+  if ! pc_script pc_tray.ps1 180 tray-run; then
+    echo "$out" >"$log"; daily_after "$out"
+    line FAIL pc-tray-run "exec timed out; script, island and data removed (the test key is removed by the next run) log=$log" "$t0"; return 1
+  fi
+  echo "$out" >"$log"
+  daily_after "$out"
+  grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-tray-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-tray-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  # Windows' own lookup of the icon by GUID: S_OK while it is there, a failure after quit.
+  check pc-tray-added ADDED 'tray=added adds=1 dot=False guid_set=True windows=0x00000000'
+  check pc-tray-menu MENU 'items=\[Abrir ajustes\|Ocultar isla\|Iniciar con Windows:off\|-\|Salir\]'
+  check pc-tray-hide HIDE 'effect=hide hidden=user visible=False frames_3s=0 timer_due= menu=\[Abrir ajustes\|Mostrar isla\|'
+  check pc-tray-crit-dot CRIT_DOT 'dot=True crit_waiting=True banner= windows=0x00000000'
+  check pc-tray-show SHOW 'effect=show hidden= visible=True topmost=True banner=@dev/traydemo dot=False'
+  # Always the installed exe: refused (greyed) without an install.
+  check pc-tray-autostart AUTOSTART 'before=False no_install=\[denied\] no_value=True enabled_installed=True on=\[autostart on\] value_installed=True checked=True off=\[autostart off\] gone=True real_untouched=True'
+  check pc-tray-taskbar TASKBAR 'adds=1->2 tray=added same_guid=True windows=0x00000000'
+  check pc-tray-settings SETTINGS 'effect=settings started=True'
+  check pc-tray-idle IDLE 'secs=10 frames=0 cpu_ms=([0-9]|[1-4][0-9])(\.[0-9])? mode=pill'
+  check pc-tray-quit QUIT 'effect=quit exited=True windows_after=0x[89A-F][0-9A-F]{7}'
+  check pc-tray-focus FOREGROUND 'taken=False'
+  check pc-tray-cleanup CLEANUP 'data_removed=True test_key_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-tray-killed "" "$(now)"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-tray "log=$log" "$T0"; else line FAIL pc-tray "log=$log" "$T0"; fi
+  return $rc
+}
+
+cmd_pc_install() {
+  local T0 t0 out rc=0; T0=$(now)
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/pc_install.ps1 || return 1
+  t0=$(now)
+  local log="$LOG_DIR/pc-install.log"
+  if ! pc_script pc_install.ps1 300 install-run; then
+    echo "$out" >"$log"; daily_after "$out"
+    line FAIL pc-install-run "exec timed out; script, islands and the throwaway profile removed (the test key is removed by the next run) log=$log" "$t0"; return 1
+  fi
+  echo "$out" >"$log"
+  daily_after "$out"
+  grep -q '^INSTALL' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-install-run "no INSTALL log=$log" "$t0"; return 1; }
+  line PASS pc-install-run "" "$t0"
+  # Hidden is right while the user's own full-screen app holds the island's monitor.
+  check pc-install-first INSTALL 'exit=0 files=True run_ok=True entry_ok=True lnk_ok=True island=True ready_ms=[0-9]+ visible=(True hidden= |False hidden=fullscreen fs_reason=(covers|d3d|over-full-screen) )'
+  check pc-install-second-start SECOND 'settings_opened=True second_exited=True autostart_exited=True autostart_settings=0 same_island=True'
+  check pc-install-update UPDATE 'exit=0 old_quit=True new_island=True ready_ms=[0-9]+ new_bytes=True holder_alive=True holder_exited_after=False aside=(True|False) aside_file=(True|False) files=\[[^]]*\] run_kept_off=True'
+  check pc-install-old-cleanup OLD_CLEANUP 'holder_exited=True island=True old_gone=True'
+  check pc-install-rollback ROLLBACK 'exit=1 reopened=True island=True settings_unchanged=True no_new_left=True'
+  check pc-install-usage USAGE 'exit=2 said=True'
+  check pc-install-finish-guard FINISH_GUARD 'exit=1 decoy_kept=True'
+  check pc-install-finish-token FINISH_TOKEN 'exit=1 two_args_exit=2 files_kept=True entry_kept=True'
+  check pc-install-uninstall UNINSTALL 'exit=0 island_quit=True files_gone=True left=\[\] run_gone=True entry_gone=True lnk_gone=True data_kept=True temp_copy=1'
+  check pc-install-temp-cleanup TEMP_CLEANUP 'stale=1 island=True stale_gone=True live_kept=True other_kept=True exited=True'
+  check pc-install-real-untouched REAL 'untouched=True'
+  check pc-install-focus FOREGROUND 'taken=False'
+  check pc-install-cleanup CLEANUP 'data_removed=True test_key_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-install-killed "" "$(now)"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-install "log=$log" "$T0"; else line FAIL pc-install "log=$log" "$T0"; fi
+  return $rc
+}
+
+cmd_pc_daily() { # $1 = check (default) | start | stop
+  local mode=${1:-check} T0 t0 out rc=0; T0=$(now)
+  case "$mode" in check|start|stop) ;; *) echo "usage: ./dev.sh pc-daily [check|start|stop]"; return 2 ;; esac
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_daily_check.ps1"
+  if [ "$mode" = stop ]; then
+    out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\" -Mode stop" --timeout 60 2>&1 | tr -d '\r')
+    check pc-daily-stop DAILY_STOP 'gone=True data_removed=True'; return $rc
+  fi
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  # The "daily" copy: the same build from another folder (outside the dev folder).
+  $PC stop "shima-daily\\shima.exe" >/dev/null 2>&1
+  t0=$(now)
+  if out=$($PC push "$WIN_EXE" --to shima-daily 2>&1); then line PASS pc-push-daily "shima-daily" "$t0"
+  else echo "$out"; line FAIL pc-push-daily "" "$t0"; return 1; fi
+  pc_push "$WIN_EXE" tools/pc_daily_check.ps1 || return 1
+  t0=$(now)
+  if [ "$mode" = start ]; then
+    out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\" -Mode start" --timeout 60 2>&1 | tr -d '\r')
+    check pc-daily-start DAILY_START 'up=True pid=[0-9]+'; return $rc
+  fi
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 240 2>&1 | tr -d '\r')
+  local log="$LOG_DIR/pc-daily.log"
+  echo "$out" >"$log"
+  grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-daily-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-daily-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-daily-pause PAUSE 'paused=True daily_alive=True daily_visible=False dev_owns_pipe=True dev_visible=True'
+  check pc-daily-dev-untouched DEV 'paused=False dev_still_owns=True dev_visible=True'
+  check pc-daily-resume RESUME 'daily_owns_pipe=True daily_visible=True marker_left=False'
+  check pc-daily-deadline DEADLINE 'hidden_meanwhile=True back=True after_ms=([5-9][0-9]{3}|1[0-4][0-9]{3})'
+  check pc-daily-contended CONTENDED 'waited_hidden=True back=True after_dev_quit_ms=[0-9]+'
+  # Shown at the pause's 5 s + 60 s (+ the 1 s retry), logged once, pipe back once free.
+  check pc-daily-stuck STUCK 'shown_anyway=True shown_ms=6[5-9][0-9]{3} dev_held=True reclaimed=True reclaim_ms=[0-9]+ logged=1'
+  check pc-daily-quit QUIT 'daily_exited=True'
+  check pc-daily-cleanup CLEANUP 'data_removed=True'
+  grep '^DAILY' <<<"$out"
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-daily-killed "" "$(now)"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-daily "log=$log" "$T0"; else line FAIL pc-daily "log=$log" "$T0"; fi
+  return $rc
+}
+
 cmd_pc_show_settings() {
   local T0 t0 out rc=0 pid png; T0=$(now)
   build_win pc-build || return 1
@@ -808,6 +1073,9 @@ cmd_pc_show_settings() {
   printf '{"plugins": {"old-plugin": {"hash": "%064d", "folder": "0-0", "enabled": true, "approvedAt": 0}}}' 0 >"$demo/Local/consent.json"
   pc_push "$WIN_SETTINGS_EXE" || return 1
   $PC push "$demo" --to "$PC_SUBDIR" >/dev/null 2>&1 || { line FAIL pc-push-demo "" "$T0"; return 1; }
+  # The settings CLI below tells a running island what it changed: never the user's daily one.
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}" paused
+  paused=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\pc_daily.ps1\" -DailyAction suspend" 2>&1 | tr -d '\r')
   mkdir -p "$CAPTURES"
   shot() { # $1 = name: launch on hello (no focus), capture, stop
     t0=$(now); png="$CAPTURES/settings-$1-$(date +%Y%m%d-%H%M%S).png"
@@ -827,6 +1095,7 @@ cmd_pc_show_settings() {
   $PC run --timeout 30 "$PC_SETTINGS_EXE" --data-dir settings-demo --set hello greeting Buenas >/dev/null 2>&1 || rc=1
   shot settings
   $PC fetch "$PC_SUBDIR\\settings-demo" --out "$LOG_DIR/settings-demo-back" --remove >/dev/null 2>&1 || rc=1
+  daily_after "$paused"
   if [ $rc -eq 0 ]; then line PASS pc-show-settings "captures=$CAPTURES" "$T0"; else line FAIL pc-show-settings "" "$T0"; fi
   return $rc
 }
@@ -847,6 +1116,10 @@ case "${1:-}" in
   pc-lyrics) cmd_pc_lyrics ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
+  pc-fullscreen) cmd_pc_fullscreen ;;
+  pc-tray) cmd_pc_tray ;;
+  pc-install) cmd_pc_install ;;
+  pc-daily) shift; cmd_pc_daily "$@" ;;
   pc-measure) shift; cmd_pc_measure "$@" ;;
   pc-stop) cmd_pc_stop ;;
   *) sed -n '2,/^[^#]/{/^#/p}' "$0"; exit 2 ;;

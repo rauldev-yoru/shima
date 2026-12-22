@@ -1,5 +1,6 @@
-//! Client side of the island's control pipe (`\\.\pipe\shima-control`: current-user-only DACL,
-//! local clients only), used by the settings app to tell a running island what changed. One
+//! Client side of the island's control pipe (`\\.\pipe\shima-control-<user>`, see [`pipe_name`]:
+//! current-user-only DACL, local clients only), used by the settings app to tell a running island
+//! what changed and by a second `shima.exe` start to ask the running one for its settings. One
 //! command line in, one JSON line out. The answer is read on a helper thread and waited for at
 //! most [`REPLY_TIMEOUT`] (and [`MAX_REPLY`] bytes): whatever holds the pipe's name, the
 //! settings window never hangs on it.
@@ -7,7 +8,8 @@
 use std::io;
 use std::time::Duration;
 
-pub const PIPE_NAME: &str = r"\\.\pipe\shima-control";
+/// What every control-pipe name starts with (the probe plugin looks for it).
+pub const PIPE_PREFIX: &str = "shima-control-";
 /// The island answers within its own 2 s I/O timeout; past this the window stops waiting.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Its longest answer (`plugins`) is a few KiB per plugin.
@@ -55,6 +57,22 @@ impl Notice {
     }
 }
 
+/// The control pipe of the user whose SID is `sid`: pipe names are one namespace for the whole
+/// machine, so a fixed name would let only one signed-in user run Shima at a time (fast user
+/// switching). A hash keeps the SID itself out of the name.
+pub fn pipe_name_for(sid: &str) -> String {
+    let hash = shima_core::manifest::sha256_hex(sid.as_bytes());
+    format!(r"\\.\pipe\{PIPE_PREFIX}{}", &hash[..16])
+}
+
+/// This user's control pipe ([`pipe_name_for`] of the process token's SID): the island creates
+/// it and every client opens it from here.
+#[cfg(windows)]
+pub fn pipe_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| pipe_name_for(&crate::winio::current_user_sid().unwrap_or_default()))
+}
+
 /// Send `n` to the running island and return its answer. `Ok(None)` when none runs (it reads
 /// everything at start).
 pub fn notify(n: &Notice) -> io::Result<Option<String>> {
@@ -66,18 +84,34 @@ pub fn notify(n: &Notice) -> io::Result<Option<String>> {
 /// `ErrorKind::TimedOut`: it was sent and no answer came within [`REPLY_TIMEOUT`].
 #[cfg(windows)]
 pub fn request(line: &str) -> io::Result<Option<String>> {
+    Ok(request_checked(line, |_| true)?.and_then(|(_, reply)| reply))
+}
+
+/// [`request`] to a server `trust` accepts by its process id, which Windows reports for the open
+/// pipe (`GetNamedPipeServerProcessId`): whatever holds the name can't pass for another process
+/// the way a pid in its own answer could. `Ok(Some((pid, None)))`: refused, nothing was sent.
+#[cfg(windows)]
+pub fn request_checked(line: &str, trust: impl FnOnce(u32) -> bool) -> io::Result<Option<(u32, Option<String>)>> {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     const ERROR_PIPE_BUSY: i32 = 231;
     for _ in 0..40 {
         // Anonymous: if the island isn't running and another process took the name, it can't
         // impersonate us.
-        let open = std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0).open(PIPE_NAME);
+        let open = std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0).open(pipe_name());
         match open {
             Ok(mut f) => {
+                let mut pid = 0u32;
+                unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut pid) }.map_err(io::Error::other)?;
+                if !trust(pid) {
+                    return Ok(Some((pid, None)));
+                }
                 writeln!(f, "{line}")?;
-                return read_reply(f, REPLY_TIMEOUT).map(Some);
+                return read_reply(f, REPLY_TIMEOUT).map(|r| Some((pid, Some(r))));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             // The island serves one client at a time.
@@ -113,6 +147,13 @@ pub fn request(_line: &str) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pipe_name_is_per_user_and_matches_the_scripts() {
+        // tools/pc_daily.ps1 derives the same name: SHA-256 of the SID text, 16 hex digits.
+        assert_eq!(pipe_name_for("S-1-5-21-1000"), r"\\.\pipe\shima-control-f051b5cbf3c10c7c");
+        assert_ne!(pipe_name_for("S-1-5-21-1000"), pipe_name_for("S-1-5-21-1001"));
+    }
 
     #[test]
     fn notices_round_trip_and_anything_else_is_refused() {

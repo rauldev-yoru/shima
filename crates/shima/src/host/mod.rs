@@ -1300,6 +1300,17 @@ impl<B: Backend> Host<B> {
         }
     }
 
+    /// The session ends (WM_ENDSESSION): Windows ends the island right after, so every plugin is
+    /// stopped now (its Job killed) instead of after the shutdown request's grace.
+    pub fn stop_now(&mut self, now: Now) {
+        self.shutdown(now);
+        for i in 0..self.slots.len() {
+            if self.slots[i].child.is_some() {
+                self.stopped(i, 0, now);
+            }
+        }
+    }
+
     /// Begin stopping one plugin (see [`Self::shutdown`]); `false` when no process runs (a
     /// pending restart is cancelled).
     fn stop(&mut self, i: usize, now: Now) -> bool {

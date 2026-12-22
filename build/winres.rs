@@ -4,13 +4,17 @@
 // Windows, so Linux builds and tests never need a resource compiler. Under `cargo xwin` on Linux,
 // winresource runs the system `llvm-rc` (override with `RC_PATH`).
 
-/// `extra` is inserted inside `<assembly>` (e.g. the `<msix>` identity element).
-fn embed_windows_resources(extra: &str) {
+/// `extra` is inserted inside `<assembly>` (e.g. the `<msix>` identity element); `icons` are
+/// (resource id, .ico path relative to the crate), the lowest id first (Explorer's exe icon).
+fn embed_windows_resources(extra: &str, icons: &[(&str, &str)]) {
     use std::env;
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=../../build/winres.rs");
     println!("cargo:rerun-if-env-changed=RC_PATH");
+    for (_, path) in icons {
+        println!("cargo:rerun-if-changed={path}");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -38,6 +42,10 @@ fn embed_windows_resources(extra: &str) {
         .set("InternalName", &name)
         .set("OriginalFilename", &exe)
         .set_manifest(&manifest);
+    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    for (id, path) in icons {
+        res.set_icon_with_id(&format!("{dir}/{path}"), id);
+    }
     if !authors.is_empty() {
         res.set("CompanyName", &authors);
         let copyright = if license.is_empty() {

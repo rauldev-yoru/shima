@@ -82,13 +82,16 @@ pub fn single_instance(_pipe: &str, _open: Option<&str>) -> Option<Requests> {
 
 /// The running window's hand-off pipe: user-only DACL, local clients only, its first instance
 /// is the single-instance guard. One line in (`open <id>` or `show`), one line out (`ok` or
-/// `denied`). A process inside a plugin's Job is denied (asked of the island, which owns the
-/// Jobs; no island running means no plugin running), and a client only talks to a server whose
+/// `denied`). Only Shima's own programs (this folder's or the installed ones) are served, and of
+/// those a process inside a plugin's Job is denied (asked of the island, which owns the Jobs; no
+/// island answering means none runs — a paused island has no pipe, but then only Shima's own
+/// programs get this far), and a client only talks to a server whose
 /// program is this very exe: whoever squats the name gets nothing, and the launch opens its own
 /// window instead.
 #[cfg(windows)]
 mod handoff {
     use super::Requests;
+    use shima_store::paths::{canon, program_in};
     use shima_store::winio::{UserOnly, accept, answer, image_path, read_line, wait_io};
     use std::sync::Arc;
     use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
@@ -105,6 +108,11 @@ mod handoff {
         EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow,
     };
     use windows::core::{BOOL, PCWSTR};
+
+    /// Shima's programs (the island and this window), trusted on the hand-off pipe only from
+    /// this folder or the install folder.
+    const ISLAND_EXE: &str = "shima.exe";
+    const SETTINGS_EXE: &str = "shima-settings.exe";
 
     /// A client that connects and sends nothing is dropped after this.
     const IO_TIMEOUT_MS: u32 = 2_000;
@@ -201,13 +209,25 @@ mod handoff {
         }
     }
 
-    /// Is process `pid` inside a plugin's Job? Asked of the island; fails closed when it can't
-    /// answer.
+    /// Is process `pid` inside a plugin's Job, or possibly so? Only Shima's own programs (this
+    /// folder's or the installed ones) can pass: while the island is paused (`suspend`) it has no
+    /// pipe to ask, yet its plugins still run. Those are then asked of the island, which must be
+    /// one of Shima's own programs too; anything else fails closed.
     fn from_plugin(pid: u32) -> bool {
-        match shima_store::island::request(&format!("job-check {pid}")) {
+        let dirs: Vec<std::path::PathBuf> = std::env::current_exe()
+            .ok()
+            .and_then(|p| canon(&p).parent().map(std::path::Path::to_path_buf))
+            .into_iter()
+            .chain(shima_store::paths::installed_dir().map(|d| canon(&d)))
+            .collect();
+        let ours = |pid: u32, names: &[&str]| image_path(pid).is_some_and(|img| program_in(&canon(&img), names, &dirs));
+        if !ours(pid, &[ISLAND_EXE, SETTINGS_EXE]) {
+            return true;
+        }
+        match shima_store::island::request_checked(&format!("job-check {pid}"), |server| ours(server, &[ISLAND_EXE])) {
             Ok(None) => false,
-            Ok(Some(reply)) => serde_json::from_str::<serde_json::Value>(&reply).ok().and_then(|v| v["plugin"].as_bool()) != Some(false),
-            Err(_) => true,
+            Ok(Some((_, Some(reply)))) => serde_json::from_str::<serde_json::Value>(&reply).ok().and_then(|v| v["plugin"].as_bool()) != Some(false),
+            Ok(Some((_, None))) | Err(_) => true,
         }
     }
 

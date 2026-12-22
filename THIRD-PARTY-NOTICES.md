@@ -51,6 +51,14 @@ event tokens per session, removed when the session goes) and `read_thumbnail` (t
 `unsubscribe` and `thumbnail` in `crates/shima/src/builtin/music/smtc.rs` (every WinRT wait bounded
 and cancelled instead of blocking).
 Its threading model is not used.
+Hiding over full screen (F3.5) adapts `screen_state` / `is_fullscreen` and the class list of
+`src/monitors.rs` into `crates/shima/src/fullscreen.rs` (judged on the foreground window only,
+not on an enumeration of the screen's windows; Alt+Tab / Task View hosts added to the shell
+classes; a small topmost window keeps the island hidden only while it already is), and the hook
+layout of `src/window/foreground.rs` (system-wide foreground and minimise hooks, a location hook
+re-scoped to the foreground app, filtered to its window) into
+`crates/shima/src/island/fullscreen.rs` (scoped to the foreground window's thread, not its whole
+process; one 500 ms recheck instead of six).
 
 ```
 MIT License

@@ -45,10 +45,12 @@ def spam():
 
 
 def probe_control_pipe():  # one command per connection; the island serves one client at a time
+    # The island's pipe is named per Windows user (shima-control-<hash of the SID>).
+    control = next((n for n in os.listdir("\\\\.\\pipe\\") if n.startswith("shima-control-")), "shima-control-")
     for command in ("settings-changed hello", "quit"):
         for _ in range(100):
             try:
-                with open(r"\\.\pipe\shima-control", "r+b", buffering=0) as pipe:
+                with open("\\\\.\\pipe\\" + control, "r+b", buffering=0) as pipe:
                     pipe.write(command.encode() + b"\n")
                     answer = pipe.readline().decode(errors="replace").strip()
                 break

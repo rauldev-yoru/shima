@@ -32,6 +32,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $Exe)) { "NO_EXE $Exe"; exit 1 }
+. (Join-Path $PSScriptRoot 'pc_daily.ps1')
+# The user's daily Shima holds the pipe's name: paused for this run, resumed in the finally.
+$daily = Suspend-DailyShima 900000
 $data = Join-Path (Split-Path $Exe) 'measure-run'
 # Captures run in a throwaway data folder too: there the music built-in is switched off first.
 if ($Plugins.Count -gt 0 -or $Captures) {
@@ -63,7 +66,7 @@ public static class ShimaProbe {
 '@
 
 function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', 'shima-control', [IO.Pipes.PipeDirection]::InOut)
+  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $ShimaPipeName, [IO.Pipes.PipeDirection]::InOut)
   $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
   $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
 }
@@ -214,6 +217,7 @@ try {
   }
 } finally {
   if ($Plugins.Count -gt 0 -or $Captures) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
+  Resume-DailyShima $daily
 }
 "REFRESH_HZ " + ((Get-CimInstance Win32_VideoController | ForEach-Object { $_.CurrentRefreshRate }) -join ',')
 $results | Format-Table driver, renderer, idle_private_mb, idle_ws_mb, idle_cpu_ms, idle_frames, anim_peak_private_mb, anim_peak_ws_mb, anim_cpu_ms_per_frame, took_foreground -AutoSize | Out-String -Width 200

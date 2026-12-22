@@ -160,9 +160,14 @@ impl Manifest {
     }
 }
 
+/// SHA-256 of `bytes` (the tray icon's GUID is cut from it).
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// Lowercase hex SHA-256 (consent hashes, names derived from a path).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

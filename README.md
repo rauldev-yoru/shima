@@ -2,14 +2,18 @@
 
 Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR Apache-2.0.
 
-> **Status: early (F3c).** The island paints the views of the installed plugins the user approved
+> **Status: early (F3.5, daily use, in progress).** The island paints the views of the installed plugins the user approved
 > in `shima-settings.exe` (pill owner, one tab per plugin, alert banner, clicks on their actions)
 > and runs Shima's own built-in plugins on the same API: the clock (Windows' short time in the
 > pill, the long date on its page) and music (the session Windows' media controls report: art and
 > title on the pill, progress and controls on its page) with synced lyrics from a folder of
 > `.lrc` files or, only once the user turns it on, from [LRCLIB](https://lrclib.net) (the line
-> being sung on the pill, the lines around it on the page).
-> Design and progress live outside this repo for now.
+> being sung on the pill, the lines around it on the page). It hides while a full-screen app
+> (a game, a video, a slide show) holds its monitor, and draws nothing while the session is
+> locked or the display is off. A tray icon opens the settings, hides / shows the island, turns
+> "start with Windows" on and off and quits; `shima.exe --install` installs it per user (no admin)
+> and `--uninstall` removes it without touching user data. Design and progress live outside
+> this repo for now.
 
 ## Workspace
 
@@ -17,9 +21,10 @@ Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR 
 |---|---|
 | `crates/shima-core` | Portable core, no Windows code: view schema `view/1` (13 components + 4 layout primitives), strict validation with caps, layout in DIPs behind a `TextMeasure` trait, diff by node id, rate limits, alert queue, pill arbitration, host-advanced time. Selftest fixtures (`fixtures/*.json`). All unit-tested on Linux. |
 | `crates/shima-store` | On-disk state shared by both exes: data folders (`SHIMA_DATA_DIR` override), plugin discovery, consent / settings files, DPAPI secrets, the island pipe client. |
-| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host (processes and, in-process, the built-in plugins), pipe, `--selftest`, `--identity-check`, `--clock-check`, `--media-check`. Does not link egui. |
+| `crates/shima` | `shima.exe`, the resident island: DirectComposition + Direct2D/DirectWrite, plugin host (processes and, in-process, the built-in plugins), pipe, tray icon, `--install` / `--uninstall`, `--selftest`, `--identity-check`, `--clock-check`, `--media-check`. Does not link egui. |
 | `crates/shima-settings` | `shima-settings.exe`, the on-demand settings window (egui/eframe, Spanish, every widget with an accessible name): built-in and installed plugins in the user's order ("Subir" / "Bajar", "Buscar plugins", read again when the window gets the focus back), consent dialog, settings form from the manifest schema, secrets, alert mutes, quiet hours. kittest tests + PNG snapshots. |
 | `crates/shima-plugin` | Rust SDK for plugins: the loop of protocol v1 (handshake, ping, cancel, shutdown, `settings/changed`) over stdio (`run`) or an in-process link (`serve`, what built-ins use), a `Waker` for the plugin's own threads, `secrets/get|set` helpers, typed views/alerts from `shima-core`, no async runtime. |
+| `crates/shima-fs-fixture` | Dev only, never shipped: `shima-fs-fixture.exe`, test windows for the full-screen checks (borderless over a monitor, maximized, maximized over an auto-hidden taskbar, cloaked), nearly invisible, click-through, at the bottom of the z-order and never activated; scripted on stdin (`./dev.sh pc-fullscreen`). |
 | `crates/shima-smtc-fixture` | Dev only, never shipped: `shima-smtc-fixture.exe`, a SILENT media session (hidden window + `ISystemMediaTransportControlsInterop::GetForWindow`) with fake metadata, a generated thumbnail and a timeline, scripted on stdin; logs the transport buttons it receives (`./dev.sh pc-music`). |
 | `examples/hello`, `examples/hello-py` | Example plugins with one setting (`greeting`, applied live) and one secret (`token`: the view only says whether it is set): Rust on the SDK and about 110 lines of stdlib Python without SDK (both take `--crash-after` / `--hang-after`; hello-py also `--flood` and `--spam`). |
 
@@ -30,16 +35,20 @@ message per line), JSON Schemas in `schemas/`.
 
 | Command | What |
 |---|---|
-| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>] [--dev-dry-effects] [--dev-presence free\|quiet\|busy]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing; the clock draws once a minute, on the minute, while it owns the pill) that hosts the built-in plugins (on threads, see § Built-in plugins of the protocol doc) and the installed plugins the user approved as supervised processes and paints their views: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § Install and consent, § What the host does, § What the island shows. Development only, refused unless `SHIMA_DEV=1`: `--plugin <dir>` loads a folder **without consent**; `--dev-dry-effects` reports `open_url` / `open_uri` / `copy` clicks instead of performing them; `--dev-presence` pins Windows' notification state instead of reading it (test runs on a used PC). |
+| `shima.exe [--d3d warp\|hw] [--plugin <dir>]... [--dev-ping-idle-ms <ms>] [--dev-dry-effects] [--dev-presence free\|quiet\|busy]` | Resident island (topmost no-activate popup, Direct2D into DirectComposition on a WARP D3D11 device unless `--d3d hw` / `SHIMA_D3D=hw`, idle draws nothing; the clock draws once a minute, on the minute, while it owns the pill; hidden over a full-screen app on its monitor, see below) that hosts the built-in plugins (on threads, see § Built-in plugins of the protocol doc) and the installed plugins the user approved as supervised processes and paints their views: see [`docs/plugin-protocol.md`](docs/plugin-protocol.md) § Install and consent, § What the host does, § What the island shows. Development only, refused unless `SHIMA_DEV=1`: `--plugin <dir>` loads a folder **without consent**; `--dev-dry-effects` reports `open_url` / `open_uri` / `copy` clicks instead of performing them; `--dev-presence` pins Windows' notification state instead of reading it (test runs on a used PC). |
 | `shima.exe --plugin-check <dir>` | Protocol conformance run of one plugin (handshake, view, alert, ping, cancel, unknown method, shutdown, version mismatch): `PASS/FAIL` lines + `RESULT`. Any OS. |
 | `shima.exe --selftest <dir>` | Offscreen PNGs via a WIC bitmap (no window): the live island's surfaces composed like the window does (pill with owner / `+N` / dot, tabs with each plugin state, hover, stale, banners incl. crit, a host alert and the mute menu, the scheme question; the built-in clock's pill and page in a 12 h (en-US) and a 24 h (de-DE) locale through Windows' own formatting, checked to read `2:40 PM` / `14:40`; the empty pill; dark and high contrast) plus every `shima-core` fixture (one per component and per surface) at 96 and 144 DPI. `selftest.json` records per case: painted pixels outside the shape, content outside its layout slots (unclipped second pass), texts that overflow the height the layout gave them, minimum text contrast (>= 4.5:1) and characters no installed UI font has; once: the SVG renderer draws, the crit glyph covers >= 60 % of warn's. Exit 0 = PASS. |
 | `shima.exe --identity-check <out.json>` | Package identity, notification access and toast count (no notification text). |
 | `shima.exe --clock-check` | One JSON line: the clock's text now in the user's Windows formats (`short_time`, `long_date`, `short_time_picture`, `minute`). Reads only. |
 | `shima.exe --media-check` | JSON lines about the media sessions Windows reports, read the way the music built-in reads them: app ids (AUMIDs) and the friendly name the island shows for each (with the lookup's ms), states, rate, enabled controls, timeline numbers sampled twice 2 s apart, whether title / artist / album are set (booleans), the thumbnail's bytes and size and whether the art pipeline decodes it, and timings. Never a title, an artist or the art itself; sends nothing to the sessions. |
 | `shima.exe --settings` | Starts `shima-settings.exe` from the same folder. |
+| `shima.exe --install [--yes]` | Installs (or updates) the build of its own folder for the current user, no admin (refused when run as administrator: the island and its plugins would run elevated; the island itself also exits when started elevated): quits a running Shima of that install or folder through its pipe (checking the exe of the process Windows reports as the pipe's server; after 10 s it asks before terminating it, `--yes` answers), copies both exes as `*.new` and swaps them in (retrying 3 s while the antivirus scans the copy; an exe still in use is moved aside to `*.old`, removed by the next start; a swap that fails leaves the previous exe in place), writes `HKCU\…\Run\Shima` = `"<path>\shima.exe" --autostart` on a first install (an update keeps the user's choice), a Start-menu shortcut (no AppUserModelID) and an Installed-apps entry (per user: name, version, publisher, uninstall and quiet-uninstall commands, size, icon, no modify / repair), then starts it without focus (without `SHIMA_DEV`, `SHIMA_DATA_DIR`, `SHIMA_INSTALL_*` in its environment) and waits up to 15 s for it to answer (the antivirus holds new bytes). If a step fails after the running Shima was quit, that Shima is started again. Never touches `StartupApproved` (a Startup-page disable stays) or the package identity (F4). Text (usage errors included) goes to stdout when there is one, else to message boxes. |
+| `shima.exe --uninstall [--yes]` | Quits the installed island, removes the program files, then the `Run` value (only when it starts this install), the shortcut and the Installed-apps entry (a file still open keeps the entry, to try again). Run from the install folder, as Installed apps does, a copy in `%TEMP%` finishes once it ended, only on the install folder and only with the random token this uninstall left in the entry (`Uninstalling`); `--install` and every island start delete such copies whose process ended. Never `%LOCALAPPDATA%\Shima` or `%APPDATA%\Shima`, and says where they stay. Tests: `SHIMA_INSTALL_ROOT=<dir>` + `SHIMA_INSTALL_REG=Software\Shima-Test[\…]` install into a throwaway profile and registry key (both or neither). |
+| `shima.exe --autostart` | The island, started by Windows' `Run`: logged; when one already runs, this start just ends. Any other second start asks the running island to open the settings (it passes its foreground right on), only when the pipe's server (as Windows reports it) runs this exe or the installed one. Any other failure to create the pipe is logged and exits with 1. |
 | `shima-settings.exe [--data-dir <dir>] [--open <id>]` | The settings window, one per data folder: a second start hands its `--open` plugin to the window already open (the island's "Falta configurar" alert does this). Dev/test CLI with the same model calls: `--approve <id> [--hash <h>]` (approves only the manifest with that consent hash; default the current one), `--set <id> <key> <value>`, `--set-secret <id> <key>` (value from stdin), `--move <id> up\|down`, `--enable <id>` / `--disable <id>`; only on a test data folder (`--data-dir` or `SHIMA_DATA_DIR`), refused otherwise. |
 
-Control pipe `\\.\pipe\shima-control` (DACL: current user only, remote clients rejected, clients
+Control pipe `\\.\pipe\shima-control-<first 16 hex digits of SHA-256(the user's SID)>` (one per
+Windows user, so fast user switching works; DACL: current user only, remote clients rejected, clients
 inside a plugin's Job answered `denied`, first
 instance = single-instance guard, 2 s I/O timeout per client; a fixed allowlist of commands). One
 line per connection: `plugins` → JSON array (`id`, `consent` (`builtin` for an enabled
@@ -56,16 +65,82 @@ the island applied it; `state` → JSON (`mode` = `pill|page|banner|confirm`, `a
 `timer_frames`, `timer_due_ms` (when the one-shot timer fires, Unix ms), `last_frame_ms`,
 `system_events` (time set / zone / resume / format messages handled), `animations_started`,
 `last_anim_ms`, `last_anim_frames`, `pid`, `renderer` = `d2d-dcomp-warp|hw`, `owner`, `tab`,
-`banner`, `high_contrast`, `reduced_motion`, `presence` = `free|quiet|busy`); `expand` /
-`collapse` / `quit` / `ping` → ack. Dev only (`SHIMA_DEV=1`, what tests use instead of the user's
-mouse): `invoke <box id>` (a click; answers the effect), `hover on|off` (the mouse arriving /
-leaving, through the same hover intent), `raise <info|warn|crit> <key> [<plugin>]` (a test alert,
-from `@dev` or on behalf of a loaded plugin, with that plugin's rank), `sim timechange|resume|intl`
-(posts that system message to the island's own window). `state` also has `guard_until_ms` (until
-when clicks on a banner that just changed are ignored, Unix ms) so tests wait for it.
+`banner`, `high_contrast`, `reduced_motion`, `presence` = `free|quiet|busy`, `hidden` =
+`fullscreen|suspended|user|null`, `locked`, `display_off`, `fs_events` (full-screen triggers that passed
+their filters), `fs_evals` (verdicts), `fs_reason` (the last verdict's reason: `covers`, `d3d`,
+`over-full-screen`, `not-covering`, `maximized`, `other-monitor`, `shell`, `cloaked`, `ours`,
+`no-foreground`), `fs_hook_calls` (every hook callback, before the filters), `fs_location_hook`
+(the foreground window's move/resize hook is set: not while that window is on another monitor or
+is the shell's), `crit_waiting` (a
+critical alert held back while hidden), `window_visible`, `topmost`, `tray` = `added|failed|none`,
+`tray_adds` (Explorer restarts add one), `tray_dot` (the icon shows the waiting-crit dot),
+`tray_guid`); `expand` / `collapse` /
+`quit` / `ping` → ack; `open-settings` → starts shima-settings (a second `shima.exe` start asks
+this); `suspend <ms>` (at most 30 min) → `{"ok":true,"resume_event":"Local\\shima-resume-<pid>-<32 hex>"}`:
+the island hides and gives up the pipe's name (so a dev build can start) until that event is set
+or `ms` runs out, then takes the name back (waiting while another island holds it) and shows
+again; if the name is still taken `ms` + 60 s after the pause began, it shows without its pipe
+(logged once) and keeps retrying; the tray's "Mostrar isla" ends a pause at once. The PC test
+harness pauses the user's daily island with it (`tools/pc_daily.ps1`). Dev only
+(`SHIMA_DEV=1`, what tests use instead of the user's mouse): `invoke <box id>` (a click; answers
+the effect), `hover on|off` (the mouse arriving / leaving, through the same hover intent),
+`raise <info|warn|crit> <key> [<plugin>]` (a test alert, from `@dev` or on behalf of a loaded
+plugin, with that plugin's rank), `sim timechange|resume|intl|workarea|lock|unlock|display-off|display-on|endsession|taskbar-created`
+(posts that system message to the island's own window, `taskbar-created` to the tray icon's; the ones Windows won't let anyone post, as
+a private message to the same handler), `sim foreground <hwnd>|off` (judge full screen on that
+window as if it were the foreground one), `tray settings|hide|show|autostart|quit` (that tray-menu
+entry, through the menu's own function; `autostart` refuses Windows' real `Run` key in a dev
+island), `tray menu` (the entries as the menu would show them). `state` also has `guard_until_ms` (until when clicks on
+a banner that just changed are ignored, Unix ms) so tests wait for it.
 `SHIMA_DEV_MUSIC_HOLD_MS=<ms>` (only with `SHIMA_DEV=1`) shortens how long a paused track keeps the
 pill (5 min), so a test sees it run out. `state`'s `lyrics_requests` counts the requests the
 process sent to lrclib.net (a privacy check: 0 while online lyrics are off).
+
+Daily use:
+
+- **Full screen** (`crates/shima/src/fullscreen.rs`, rule adapted from PixelPerch, MIT): the
+  island hides (`SW_HIDE`) when the foreground window covers its whole monitor (`rcMonitor`, not
+  the work area) and is not the shell's (desktop, taskbar, Start, Alt+Tab / Task View), not
+  cloaked, not Shima's and not a framed maximized window; Windows' exclusive-mode Direct3D state
+  hides it too when the front window is on its monitor, and a small topmost window brought over a
+  full-screen app keeps it hidden. A full-screen app on another monitor leaves it alone. Event-driven
+  only: WinEvent hooks (foreground and minimise/restore system-wide, move/resize of the foreground
+  window's thread only) and the shell's full-screen notice trigger a 150 ms debounce and one more
+  look 500 ms later; nothing runs while the PC is quiet. Hidden, it draws nothing and runs no host
+  timer, plugins keep running, alerts wait (`presence` busy; a crit waits too, `crit_waiting`), and
+  it comes back without activating, topmost, at its current shape. Windows' session-wide busy
+  state no longer silences banners; presentation mode, quiet time and nobody there still do.
+- **Locked / display off** (`WTSRegisterSessionNotification`, `GUID_SESSION_DISPLAY_STATUS`):
+  nothing drawn, no host timer, caught up on unlock / display on. **Sleep**: on resume the island
+  is made topmost again and full screen judged again. **Primary monitor / taskbar**: a new work area
+  re-places the island (only when it really moved; DPI and display changes land in the same place).
+  **Sign-out / shutdown** (`WM_ENDSESSION`): plugins stopped at once, logged, window closed.
+- **Log**: `%LOCALAPPDATA%\Shima\logs\island.log` (under `SHIMA_DATA_DIR` when set), rotated at
+  1 MiB into `.1` and `.2`, like the plugin logs in `logs\plugins\`; never next to the exe.
+- **Tray icon** (`crates/shima/src/tray.rs`, `island/tray.rs`): `Shell_NotifyIconW` with
+  `NOTIFYICON_VERSION_4` set on every add, named by a GUID of the exe's path (RFC 9562 version 8
+  from the first 16 bytes of its SHA-256; an installed copy and a dev build never claim each
+  other's icon), owned by a hidden top-level window of its own
+  (the island stays NOACTIVATE; the menu's owner takes the foreground only while the menu is open
+  after the user's click, then `WM_NULL`; a dismissed menu gives the focus back with
+  `NIM_SETFOCUS`). Left click / Enter = settings; menu: Abrir ajustes · Ocultar isla / Mostrar isla
+  · Iniciar con Windows (checked while the `Run` value exists; it always starts the INSTALLED
+  exe, so it is greyed out while Shima is not installed; Windows' Startup page switch is never
+  read or written) · Salir. "Ocultar isla" hides the island until "Mostrar isla" or the next start
+  (not saved). A critical alert waiting while the island is hidden (full screen or by the user)
+  puts a red dot on the icon and says so in the tooltip; it pops when the island is shown again.
+  Added again when Explorer restarts (`TaskbarCreated`), its icons reloaded on DPI changes, removed
+  when the island ends. Colour icons with 16-64 px images (`crates/shima/assets/*.ico`, drawn by
+  `tools/make-icons.py`) loaded with `LoadIconMetric` (the manifest asks for Common Controls 6).
+  Nothing runs while idle.
+- **Install** (`crates/shima/src/install/`): `shima.exe --install` / `--uninstall` (see Modes):
+  per user, no admin, the same command updates; user data is never removed. Dev builds and the
+  PC tests use a throwaway profile and `HKCU\Software\Shima-Test\…` (`SHIMA_INSTALL_ROOT` +
+  `SHIMA_INSTALL_REG`); a dev island (`SHIMA_DEV=1`) refuses to toggle Windows' real `Run` key.
+- **Fast user switching**: the control pipe is named per Windows user (a hash of the SID; pipe
+  names are machine-wide), so each signed-in user runs their own Shima. Every client takes the
+  name from one place (`shima_store::island::pipe_name`; the PC scripts compute the same in
+  `tools/pc_daily.ps1`).
 
 LRCLIB client id: LRCLIB lets registered client apps send a public `Lrclib-App-Id` header for a
 higher rate limit. Shima sends it only when the build sets it (`SHIMA_LRCLIB_APP_ID=<id>
@@ -113,6 +188,7 @@ crates/shima-core/src/supervise.rs  restart backoff 1 s -> 60 s, Failed after 5 
 crates/shima-core/src/{pill,rate,time,theme,icons,fixtures}.rs
 crates/shima-core/fixtures/        one JSON per component/surface + scenes/ shared by scene-cases.json
 crates/shima/src/model.rs           shapes and their spring, pipe protocol + `state` snapshot, D3D driver choice, command line
+crates/shima/src/fullscreen.rs      portable full-screen rule: window facts in, hide/show + reason out (PixelPerch-derived)
 crates/shima/src/ui.rs              what the island shows (pill / page with tabs / banner / scheme question), clicks -> effects, hover intent (portable)
 crates/shima/src/strings.rs         the island's own words (host alerts, plugin states), per language
 crates/shima/src/island/mod.rs      window, message/frame loop, hit region, DPI, input, redraw decisions (cfg(windows))
@@ -121,7 +197,13 @@ crates/shima/src/island/render.rs   D3D11 (WARP default, hw on request) + D2D de
 crates/shima/src/island/paint.rs    component painter (Direct2D/DirectWrite, Segoe Fluent Icons, plugin SVG icons, WIC images) + DirectWrite TextMeasure
 crates/shima/src/island/selftest.rs --selftest (live surfaces + fixture matrix, checks, PNG)
 crates/shima/src/island/locale.rs   the user's short time / long date (GetTimeFormatEx, GetDateFormatEx), --clock-check
-crates/shima/src/island/pipe.rs     control pipe (allowlisted commands)
+crates/shima/src/island/pipe.rs     control pipe (allowlisted commands, `suspend`: pipe given up and taken back)
+crates/shima/src/island/fullscreen.rs  full-screen triggers (WinEvent hooks, appbar notice) and the read of the foreground window
+crates/shima/src/tray.rs            portable tray model: menu entries, tooltip, the icon's v8 GUID from the exe path
+crates/shima/src/island/tray.rs     tray icon: Shell_NotifyIconW v4, hidden owner window, popup menu, TaskbarCreated, crit dot
+crates/shima/src/install/mod.rs     portable install layout: folders, Run command, test roots, CLI, leftover names
+crates/shima/src/install/win.rs     --install / --uninstall: quit via the pipe, copy + swap, Run, shortcut, Installed apps, relaunch
+crates/shima/assets/*.ico           tray / app icons (16-64 px, drawn by tools/make-icons.py)
 crates/shima/src/host/mod.rs        plugin host: slots, spawner thread, session events -> views/alerts, supervision, host alerts, faces/pill owner for the island, `plugins` JSON
 crates/shima/src/host/spawn_win.rs  CreateProcessW + STARTUPINFOEX (JOB_LIST, HANDLE_LIST), Job limits, one IOCP thread
 crates/shima/src/host/spawn_std.rs  std::process stand-in (Linux tests with real child processes)
@@ -137,6 +219,7 @@ crates/shima/src/builtin/music/{lrc,matching,lrclib,cache}.rs  LRC parser, searc
 crates/shima/src/builtin/music/http.rs   WinHTTP client of the lookup (system TLS and proxy)
 crates/shima-core/src/lyrics.rs     the line being sung at a position and when it changes (host side)
 crates/shima-smtc-fixture/src/main.rs    dev-only silent SMTC session for PC tests
+crates/shima-fs-fixture/src/main.rs      dev-only full-screen / maximized / cloaked test windows for PC tests
 crates/shima/src/check.rs           --plugin-check conformance runner
 crates/shima-plugin/src/lib.rs      Rust SDK
 crates/shima-settings/src/{lib,model,strings,cli}.rs  settings window, its model (shared with the CLI), Spanish strings, CLI
@@ -149,6 +232,12 @@ tools/pc_music.ps1                  PC check of the music built-in with the sile
 tools/pc_lyrics.ps1                 PC check of synced lyrics with the fixture (run by ./dev.sh pc-lyrics)
 tools/fixture-lyrics.lrc            made-up timed lines for pc-lyrics
 tools/measure_island.ps1            PC measurement: idle and animation RAM/CPU, WARP (default) vs hardware
+tools/pc_fullscreen.ps1             PC check of hiding over full screen, lock / display / work area / resume / sign-out (./dev.sh pc-fullscreen)
+tools/pc_daily.ps1                  pause / resume of the user's daily Shima, dot-sourced by every PC script
+tools/pc_daily_check.ps1            PC check of that pause with a fake daily copy (./dev.sh pc-daily)
+tools/pc_tray.ps1                   PC check of the tray icon through the dev pipe (./dev.sh pc-tray)
+tools/pc_install.ps1                PC check of install / update / uninstall in a throwaway profile (./dev.sh pc-install)
+tools/make-icons.py                 draws crates/shima/assets/*.ico (stdlib only, deterministic)
 tools/test_pc.py                    path guard tests of tools/pc.py (run by ./dev.sh test)
 ```
 
@@ -182,7 +271,18 @@ the offer's button turns them on and ONE live LRCLIB lookup finds the lyrics of 
 music holds the island),
 `./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
 in a throwaway `SHIMA_DATA_DIR`) and `./dev.sh pc-show-settings` (captures of the settings window,
-never focused, on a throwaway data folder). Every command ends with `RESULT PASS|FAIL`.
+never focused, on a throwaway data folder), `./dev.sh pc-fullscreen` (hiding over full screen
+with the fixture's own windows, latency, 0 frames / ~0 CPU hidden, the crit held back, lock /
+display / work area / resume / sign-out through `sim`; one bounded real-foreground try, skipped
+unless Windows grants it), `./dev.sh pc-tray` (the tray icon through the dev pipe's `tray`:
+added, menu, hide / crit dot / show, "start with Windows" on a test key only, Explorer restart,
+settings, quit without a ghost icon), `./dev.sh pc-install` (install / update over the running
+island / uninstall into a throwaway profile and `HKCU\Software\Shima-Test`, user data kept, the
+real Run / Uninstall / Start menu only read) and `./dev.sh pc-daily [check|start|stop]` (the harness pausing a
+"daily" copy run from another folder, and leaving one running across other commands). Every PC
+script pauses a daily Shima (one running from outside the dev folder) with `suspend` and resumes
+it at the end; dev.sh checks it is back (`pc-daily-restored`). Every command ends with
+`RESULT PASS|FAIL`.
 
 Package identity (needed to read Windows notifications): `package/content/AppxManifest.xml` is
 packed on Linux by `tools/make-identity.py` (same zip layout as `makeappx`) and signed with

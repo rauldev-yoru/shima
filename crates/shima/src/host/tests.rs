@@ -137,6 +137,20 @@ fn an_on_demand_plugin_runs_once_demanded_applies_its_view_and_alert_then_shuts_
 }
 
 #[test]
+fn the_session_ending_stops_every_plugin_at_once() {
+    let mut r = rig("end", Options::default());
+    let dir = plugin_dir(&r.tmp, "end", &[], "onDemand");
+    r.host.add(&dir, r.clock.now()).unwrap();
+    r.host.demand(r.clock.now());
+    let pid = r.pump(Duration::from_secs(10), |s| s["state"] == "Running")["pid"].as_u64().unwrap();
+    r.host.stop_now(r.clock.now());
+    assert!(r.host.all_stopped(), "no process left without waiting for the shutdown grace");
+    assert_eq!(r.status()["state"], "Stopped");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!alive(pid));
+}
+
+#[test]
 fn a_spawn_held_by_the_antivirus_never_blocks_the_ui_thread() {
     let held = Duration::from_millis(1500);
     let mut r = rig_with("held", Options::default(), StdBackend { delay: held });

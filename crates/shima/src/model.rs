@@ -153,8 +153,8 @@ impl Morph {
 
 // ---------------------------------------------------------------- control pipe protocol
 
+use crate::tray::TrayCmd;
 use shima_store::island::Notice;
-pub use shima_store::island::PIPE_NAME;
 
 /// One request line of the island's pipe: a fixed allowlist, anything else is refused.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,14 +185,34 @@ pub enum Command {
     Hover(bool),
     Raise(Severity, String, Option<String>),
     Tap(f32, f32),
-    /// Dev only: `sim <timechange|resume|intl>` posts that system message to the island's own
-    /// window (time set or zone changed, back from sleep, regional format changed; the last one as
-    /// a private message to the same handler: Windows won't post WM_SETTINGCHANGE), so a test can
-    /// watch the clock re-arm without touching the user's settings.
+    /// Dev only: `sim <event>` posts that system message to the island's own window (see
+    /// [`SystemEvent`]; the ones Windows won't let anyone post, as a private message to the same
+    /// handler), so a test can watch the island react without touching the user's settings,
+    /// locking the session or turning the screen off.
     Sim(SystemEvent),
+    /// Dev only: `sim foreground <hwnd>|off`: judge full screen on that window as if it were the
+    /// foreground one (`off`: the real one again), through the same reading and debounce as a
+    /// hook event. A test window can't take the foreground from the user without input.
+    FsTarget(Option<u64>),
+    /// `suspend <ms>`: hide and give up the pipe's name (so a dev build can start) until the
+    /// resume event named in the answer is set, or `ms` ran out, whichever comes first. The PC test
+    /// harness pauses the user's daily island with it. Not dev only: the daily island runs
+    /// without `SHIMA_DEV`.
+    Suspend(u32),
+    /// `open-settings`: start shima-settings, as the tray icon's click does. A second start of
+    /// `shima.exe` asks the running island with it (after passing on its foreground right).
+    OpenSettings,
+    /// Dev only: `tray <settings|hide|show|autostart|quit>` runs that tray-menu entry through the
+    /// same function as the menu; `tray menu` answers the entries as the menu would show them.
+    Tray(TrayCmd),
+    TrayMenu,
 }
 
-/// System changes that move the clock: the island lays out again and re-arms its minute timer.
+/// The longest `suspend`: a harness that died without resuming leaves the island hidden no
+/// longer than this.
+pub const MAX_SUSPEND_MS: u32 = 30 * 60_000;
+
+/// System messages the island reacts to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemEvent {
     /// WM_TIMECHANGE (the time was set, or the time zone changed).
@@ -201,6 +221,16 @@ pub enum SystemEvent {
     Resume,
     /// WM_SETTINGCHANGE "intl" (Settings > Time & language: 12/24 h, the date format).
     Intl,
+    /// WM_SETTINGCHANGE / SPI_SETWORKAREA: the taskbar or the primary monitor moved.
+    WorkArea,
+    /// WM_WTSSESSION_CHANGE: the session was locked / unlocked.
+    Lock(bool),
+    /// PBT_POWERSETTINGCHANGE / GUID_SESSION_DISPLAY_STATUS: the display went off / on.
+    DisplayOff(bool),
+    /// WM_ENDSESSION: the user signs out or Windows shuts down.
+    EndSession,
+    /// The registered `TaskbarCreated` message: Explorer (re)started, the tray icon is added again.
+    TaskbarCreated,
 }
 
 /// A box id as `invoke` takes it: printable, no spaces.
@@ -227,6 +257,18 @@ impl Command {
             ("sim", Some("timechange")) => Some(Self::Sim(SystemEvent::TimeChange)),
             ("sim", Some("resume")) => Some(Self::Sim(SystemEvent::Resume)),
             ("sim", Some("intl")) => Some(Self::Sim(SystemEvent::Intl)),
+            ("sim", Some("workarea")) => Some(Self::Sim(SystemEvent::WorkArea)),
+            ("sim", Some("lock")) => Some(Self::Sim(SystemEvent::Lock(true))),
+            ("sim", Some("unlock")) => Some(Self::Sim(SystemEvent::Lock(false))),
+            ("sim", Some("display-off")) => Some(Self::Sim(SystemEvent::DisplayOff(true))),
+            ("sim", Some("display-on")) => Some(Self::Sim(SystemEvent::DisplayOff(false))),
+            ("sim", Some("endsession")) => Some(Self::Sim(SystemEvent::EndSession)),
+            ("sim", Some("taskbar-created")) => Some(Self::Sim(SystemEvent::TaskbarCreated)),
+            ("sim", Some("foreground off")) => Some(Self::FsTarget(None)),
+            ("sim", Some(a)) => a.strip_prefix("foreground ").and_then(|h| h.parse().ok()).filter(|&h| h != 0).map(|h| Self::FsTarget(Some(h))),
+            ("suspend", Some(ms)) => ms.parse().ok().filter(|ms| (1..=MAX_SUSPEND_MS).contains(ms)).map(Self::Suspend),
+            ("tray", Some("menu")) => Some(Self::TrayMenu),
+            ("tray", Some(c)) => TrayCmd::parse(c).map(Self::Tray),
             ("hover", Some("on")) => Some(Self::Hover(true)),
             ("hover", Some("off")) => Some(Self::Hover(false)),
             ("raise", Some(a)) => {
@@ -246,6 +288,7 @@ impl Command {
                 "ping" => Some(Self::Ping),
                 "plugins" => Some(Self::Plugins),
                 "boxes" => Some(Self::Boxes),
+                "open-settings" => Some(Self::OpenSettings),
                 _ => None,
             },
             _ => None,
@@ -266,7 +309,10 @@ impl Command {
             Self::Hover(_) => "hover",
             Self::Raise(..) => "raise",
             Self::Tap(..) => "tap",
-            Self::Sim(_) => "sim",
+            Self::Sim(_) | Self::FsTarget(_) => "sim",
+            Self::Suspend(_) => "suspend",
+            Self::OpenSettings => "open-settings",
+            Self::Tray(_) | Self::TrayMenu => "tray",
             Self::JobCheck(_) => "job-check",
             Self::Notice(Notice::Reload(_)) => shima_store::island::RELOAD,
             Self::Notice(Notice::SettingsChanged(_)) => shima_store::island::SETTINGS_CHANGED,
@@ -277,7 +323,7 @@ impl Command {
 
     /// Commands that act like the user's mouse: refused unless the island runs with `SHIMA_DEV=1`.
     pub fn dev_only(&self) -> bool {
-        matches!(self, Self::Invoke(_) | Self::Hover(_) | Self::Raise(..) | Self::Tap(..) | Self::Sim(_))
+        matches!(self, Self::Invoke(_) | Self::Hover(_) | Self::Raise(..) | Self::Tap(..) | Self::Sim(_) | Self::FsTarget(_) | Self::Tray(_) | Self::TrayMenu)
     }
 }
 
@@ -319,11 +365,40 @@ pub struct Snapshot {
     pub banner: Option<String>,
     pub high_contrast: bool,
     pub reduced_motion: bool,
-    /// Windows' notification state as the banner sees it: `free`, `quiet` (Focus: only crit
-    /// pops) or `busy` (full screen, presentation: nothing pops).
+    /// What the banner sees: `free`, `quiet` (Focus: only crit pops) or `busy` (a full-screen
+    /// app on the island's monitor, presentation, locked: nothing pops).
     pub presence: &'static str,
     /// Requests this process sent to lrclib.net (online lyrics): 0 while they are off.
     pub lyrics_requests: u64,
+    /// Why the window is hidden: `fullscreen`, `suspended` (the PC test harness), `user` (the tray
+    /// menu's "Ocultar isla"), or `None`.
+    pub hidden: Option<&'static str>,
+    /// The session is locked / the display is off: nothing is drawn and no timer runs.
+    pub locked: bool,
+    pub display_off: bool,
+    /// Full-screen triggers received (hook events that passed their filters, the shell's
+    /// full-screen notice; not the dev `sim foreground`) and verdicts reached; the last one's
+    /// reason ([`crate::fullscreen::Why`]).
+    pub fs_events: u64,
+    pub fs_evals: u64,
+    /// Every hook callback, before the filters (what watching costs).
+    pub fs_hook_calls: u64,
+    /// The foreground window's location hook is set (not while that window is on another
+    /// monitor or is the shell's).
+    pub fs_location_hook: bool,
+    pub fs_reason: &'static str,
+    /// A critical alert waits for the banner (held back over full screen).
+    pub crit_waiting: bool,
+    /// What Windows says of the window: shown, and topmost.
+    pub window_visible: bool,
+    pub topmost: bool,
+    /// The tray icon: `added`, `failed` (no taskbar yet: added when Explorer announces one) or
+    /// `none` (it could not be created); how many times it was added (Explorer restarts add one);
+    /// whether it shows the crit dot; its GUID (derived from the exe's path).
+    pub tray: &'static str,
+    pub tray_adds: u64,
+    pub tray_dot: bool,
+    pub tray_guid: String,
 }
 
 impl Snapshot {
@@ -355,6 +430,21 @@ impl Snapshot {
             "reduced_motion": self.reduced_motion,
             "presence": self.presence,
             "lyrics_requests": self.lyrics_requests,
+            "hidden": self.hidden,
+            "locked": self.locked,
+            "display_off": self.display_off,
+            "fs_events": self.fs_events,
+            "fs_evals": self.fs_evals,
+            "fs_hook_calls": self.fs_hook_calls,
+            "fs_location_hook": self.fs_location_hook,
+            "fs_reason": self.fs_reason,
+            "crit_waiting": self.crit_waiting,
+            "window_visible": self.window_visible,
+            "topmost": self.topmost,
+            "tray": self.tray,
+            "tray_adds": self.tray_adds,
+            "tray_dot": self.tray_dot,
+            "tray_guid": self.tray_guid,
         })
         .to_string()
     }
@@ -415,6 +505,9 @@ pub struct IslandArgs {
     /// Dev/test only: Windows' notification state as given, not read (a test on a PC whose user
     /// is in a full-screen app still sees banners pop).
     pub presence: Option<Presence>,
+    /// `--autostart`: Windows started it (the `Run` value). Logged; and when another island
+    /// already runs, this start ends quietly instead of opening the settings.
+    pub autostart: bool,
 }
 
 impl IslandArgs {
@@ -429,6 +522,7 @@ impl IslandArgs {
             let mut value = || it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
                 "--d3d" => out.d3d = Some(value()?),
+                "--autostart" => out.autostart = true,
                 "--plugin" if !dev => return Err(format!("--plugin loads a folder WITHOUT consent: development only, set {}=1", Self::DEV_ENV)),
                 "--plugin" => out.plugins.push(value()?.into()),
                 "--dev-ping-idle-ms" => out.ping_idle_ms = Some(value()?.parse().ok().filter(|&v: &i64| v > 0).ok_or("--dev-ping-idle-ms takes a positive number")?),
@@ -445,7 +539,7 @@ impl IslandArgs {
                 }
                 other => {
                     return Err(format!(
-                        "unknown argument {other}; use --d3d, --plugin <dir>, --selftest <dir>, --identity-check <out>, --clock-check, --plugin-check <dir> or --settings"
+                        "unknown argument {other}; use --d3d, --plugin <dir>, --autostart, --selftest <dir>, --identity-check <out>, --clock-check, --plugin-check <dir>, --install, --uninstall or --settings"
                     ));
                 }
             }
@@ -470,7 +564,8 @@ mod tests {
     #[test]
     fn island_args_take_repeated_plugins_and_dev_flags_only_in_dev_runs() {
         let a = |v: &[&str], dev| IslandArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), dev);
-        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000", "--dev-dry-effects", "--dev-presence", "free"], true).unwrap();
+        let got = a(&["--plugin", "a", "--d3d", "hw", "--plugin", "b", "--dev-ping-idle-ms", "1000", "--dev-dry-effects", "--dev-presence", "free", "--autostart"], true)
+            .unwrap();
         let want = IslandArgs {
             d3d: Some("hw".into()),
             plugins: vec!["a".into(), "b".into()],
@@ -478,8 +573,10 @@ mod tests {
             dry_effects: true,
             dev: true,
             presence: Some(Presence::Free),
+            autostart: true,
         };
         assert_eq!(got, want);
+        assert!(a(&["--autostart"], false).unwrap().autostart, "Windows starts the daily island with it");
         assert!(a(&["--plugin"], true).is_err());
         assert!(a(&["--dev-ping-idle-ms", "0"], true).is_err());
         assert!(a(&["--bogus"], true).is_err());
@@ -576,9 +673,21 @@ mod tests {
             "island-settings",
             "rescan",
             "sim resume",
+            "sim lock",
+            "sim display-off",
+            "sim endsession",
+            "sim taskbar-created",
+            "suspend 60000",
+            "open-settings",
+            "tray menu",
+            "tray hide",
         ] {
             assert_eq!(Command::parse(c).map(|c| c.name()), c.split(' ').next(), "{c}");
         }
+        assert_eq!(Command::parse("tray autostart"), Some(Command::Tray(TrayCmd::Autostart)));
+        assert!(Command::parse("tray quit").unwrap().dev_only() && Command::parse("tray menu").unwrap().dev_only());
+        // A second start of shima.exe (no SHIMA_DEV) asks the running island for its settings.
+        assert!(!Command::parse("open-settings").unwrap().dev_only());
         assert_eq!(Command::parse(" EXPAND\r\n"), Some(Command::Expand));
         assert_eq!(Command::parse("invoke tab:hello"), Some(Command::Invoke("tab:hello".into())));
         assert_eq!(Command::parse("raise crit disk"), Some(Command::Raise(Severity::Crit, "disk".into(), None)));
@@ -586,6 +695,13 @@ mod tests {
         assert!(Command::parse("invoke tab:hello").unwrap().dev_only());
         assert_eq!(Command::parse("tap 120 18.5"), Some(Command::Tap(120.0, 18.5)));
         assert_eq!(Command::parse("job-check 4242"), Some(Command::JobCheck(4242)));
+        assert_eq!(Command::parse("sim foreground 132456"), Some(Command::FsTarget(Some(132456))));
+        assert_eq!(Command::parse("sim foreground off"), Some(Command::FsTarget(None)));
+        assert!(Command::parse("sim foreground off").unwrap().dev_only());
+        assert_eq!(Command::parse("sim workarea"), Some(Command::Sim(SystemEvent::WorkArea)));
+        assert_eq!(Command::parse("sim display-on"), Some(Command::Sim(SystemEvent::DisplayOff(false))));
+        // The daily island runs without SHIMA_DEV: the harness must be able to pause it.
+        assert!(!Command::parse("suspend 1000").unwrap().dev_only());
         for bad in [
             "view ../x",
             "rm -rf",
@@ -600,6 +716,14 @@ mod tests {
             "tap 1",
             "tap NaN 2",
             "job-check -1",
+            "sim foreground 0",
+            "sim foreground me",
+            "suspend 0",
+            "suspend 1800001",
+            "suspend",
+            "tray",
+            "tray reboot",
+            "open-settings now",
         ] {
             assert_eq!(Command::parse(bad), None, "{bad}");
         }

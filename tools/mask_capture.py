@@ -27,8 +27,12 @@ for line in log.read_text(errors="replace").splitlines():
     img = Image.open(io.BytesIO(base64.b64decode(data))).convert("RGBA")
     r = img.height / 2 if mode == "pill" else RADIUS_DIP.get(mode, 0) * int(dpi) / 96
     mask = Image.new("L", img.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, img.height - 1), radius=r, fill=255)
-    img.putalpha(mask)
+    # A page's height is fractional in px (content-sized): its rect is rounded up, so the last row
+    # is mostly the desktop below it. It goes too.
+    bottom = img.height - (2 if mode == "page" else 1)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, bottom), radius=r, fill=255)
+    # Composited, not just given an alpha: a transparent pixel would still carry the desktop's colour.
+    img = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 0)), mask)
     path = out / f"{tag}.png"
     img.save(path)
     print(f"CAPTURE {path}")

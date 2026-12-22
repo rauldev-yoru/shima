@@ -268,7 +268,11 @@
               {
                 "type": "object",
                 "required": ["id", "text"],
-                "properties": {"id": {"type": "string", "pattern": "^[^/:]{1,128}$"}, "text": {"type": "string"}}
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[^/:]{1,128}$", "description": "names the button; for kind command also the command id when `command` is absent"},
+                  "text": {"type": "string"},
+                  "command": {"type": "string", "minLength": 1, "maxLength": 128, "description": "kind command: the opaque id sent back with action/invoke (any characters); default: the button's id"}
+                }
               }
             ]
           }

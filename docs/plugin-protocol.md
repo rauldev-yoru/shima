@@ -160,8 +160,9 @@ Any other method gets `-32601`. Reserved for later phases (also `-32601` today):
 | Payload | Rules (validated by the host; an invalid snapshot is dropped whole) |
 |---|---|
 | `ui/update` = `view/1` | `{"shima":"view/1", "rev", "pill"?, "pages"?}`. Every update is the **whole** view; `rev` must grow (it restarts at 1 after a restart). ≤ 32 KiB, 200 nodes, depth 4, 3 pages, 12 rows / 3 buttons per page. 13 components (`text icon badge dot progress ring time row kv button now_playing image empty`) + layout (`stack section spacer divider`); non-text elements need a `label`. ≤ 4 updates/s (burst 8): extra ones are coalesced, the newest wins |
-| `alert/raise` = `alert/1` | `{key, severity: info\|warn\|crit, title, body?, ttl_s?, sticky?, cooldown_s?, since?, icon?, label?, actions?}`; `key` without `/`; ≤ 4 KiB, ≤ 3 actions; ≤ 10 per minute (`-32003`), an escalation of a live key always passes |
+| `alert/raise` = `alert/1` | `{key, severity: info\|warn\|crit, title, body?, ttl_s?, sticky?, cooldown_s?, since?, icon?, label?, actions?}`; `key` without `/`; ≤ 4 KiB, ≤ 3 actions; ≤ 10 per minute (`-32003`), an escalation of a live key always passes. Each action is `{id, text, kind, …}` with the action's own fields beside `id` and `text`; for `kind: "command"` the opaque command id goes in `command` (any characters, 1–128 bytes) and defaults to the action's `id`: `{"id": "retry", "text": "Retry", "kind": "command"}` sends `action/invoke {"id": "retry"}` |
 | identity | the host keys views and alerts by the manifest `id` of the process that sent them; a `plugin` field in the payload is ignored |
+| image sources (`image.src`, `now_playing.art.src`) | PNG or JPEG, ≤ 256 KiB and ≤ 128 px a side, never a URL: `data:image/png\|jpeg;base64,…`, or `plugin://<path>`, a file of the plugin's own folder (relative, `/`-separated, no empty, `.` or `..` segments, no `\` or `:`; canonical path checked to stay inside the folder, so links and junctions can't lead out). The host reads each `plugin://` file once per run (again after a restart) on a loader thread, never on the UI thread, and then draws it like the `data:` bytes; until it is read, and when it can't be (missing, too big, not a PNG/JPEG, outside the folder; logged in the plugin's log; at most 32 distinct files per run), the image's place shows the generic glyph on a plate. Built-in plugins have no folder: their `plugin://` sources never load |
 
 ## What the island shows
 
@@ -184,7 +185,7 @@ Any other method gets `-32601`. Reserved for later phases (also `-32601` today):
 | `open_url` | checked again (https only, no `user@`, no quotes or spaces) and opened with the default browser (`ShellExecuteW`); a failure is logged with the host only and shown as a short host alert |
 | `open_uri` | checked again against the manifest's `uriSchemes` (at least 2 characters — one letter is a drive for the shell —, never `ms-*`, `microsoft-*`, `shell:`, `file:`, `its:`, `mk:`, `hcp:`, `res:`, `about:`, `jar:`, `ldap:`, `telnet:`, `rlogin:`, `tn3270:`…) and, at click time, against Windows: the scheme must be a registered URL protocol (`HKCR\<scheme>` with `URL Protocol`). The first time a plugin uses a scheme the island asks "¿Abrir <scheme>: de «name»?" (`<scheme>://` when the URI has `//`; Abrir / Cancelar); the yes is kept in the island's own `%LOCALAPPDATA%\Shima\schemes.json` (`{id: {hash, approvedAt, schemes}}`, written only by the island), valid while hash and approval time match the plugin's consent record: revoked or approved again, it is asked again |
 | `copy` | needs `clipboard.write`; at most 4 KiB, as text, from a helper thread (another app holding the clipboard can't freeze the island; 5 tries 20 ms apart, then a short host alert). `"sensitive": true` (a one-time code, a token) also sets `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0` and `CanUploadToCloudClipboard = 0`: kept out of Windows' clipboard history, cloud sync and clipboard monitors |
-| `command` | `action/invoke {id}` to the plugin |
+| `command` | `action/invoke {id}` to the plugin (in an alert: its `command`, else its `id`) |
 | `open_page` | shows that page of the plugin |
 | `host` (`dismiss` / `mute` / `snooze`) | the banner's controls |
 
@@ -262,19 +263,23 @@ shima --plugin-check <plugin folder>
 PASS manifest id=hello-py ...
 PASS handshake protocolVersion=Some(1) 20 ms
 PASS ui-update first rev=1 views=1
-PASS alert alert/raise valid
 PASS secrets secrets/get key=token answered (1 calls)
 PASS settings-changed plugin answers after settings/changed: true
 PASS host-visibility plugin answers after host/visibility: true
 PASS action-invoke error -32601
-PASS ping / cancel / unknown-method / shutdown / stdout-protocol-only / version-mismatch
+PASS ping / cancel / unknown-method
+PASS alert 1 alert/raise valid
+PASS shutdown / stdout-protocol-only / version-mismatch
 RESULT PASS
 ```
 
 Runs on Linux and Windows; on Linux `x.exe` entries run the native `x`. It hands over the
 schema's defaults as `settings`, answers `alert/raise` and `secrets/*` with the host's own code
 (same errors; secrets from an empty in-memory store), only without the per-minute rate limit, and
-sends `settings/changed` when the plugin declares `settingsHotReload`.
+sends `settings/changed` when the plugin declares `settingsHotReload`. With the `alerts`
+permission it waits up to 10 s for a first `alert/raise`; every one sent during the run must be
+valid (`FAIL` otherwise), and a plugin that raised none is a `SKIP alert`, not a failure (it may
+alert only on real conditions).
 
 ## Rust SDK
 
@@ -295,7 +300,9 @@ fn main() { std::process::exit(shima_plugin::run("counter", "0.1.0", Counter(0))
 ```
 
 `Host`: `update(View)`, `raise(&AlertSpec) -> Result<bool>`, `clear(key)`, `log(level, msg)`,
-`get_secret(key) -> Result<Option<String>>`, `set_secret(key, Option<&str>)`. `Plugin` may
+`get_secret(key) -> Result<Option<String>>`, `set_secret(key, Option<&str>)`,
+`tick_in(Option<Duration>)` (from any callback: the next `tick` runs that long from now, `None`
+= no tick; it overrides what the callback returns, e.g. an `action` that starts a timer). `Plugin` may
 override `hot_reload() -> bool` (declares `settingsHotReload`) and `settings_changed(host,
 &settings)`, `action(host, id) -> bool` (a clicked `command`; `false` = not ours) and
 `wants_visibility() -> bool` (declares `hostVisibility`) with `visibility(host, visible) ->

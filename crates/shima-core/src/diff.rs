@@ -150,6 +150,13 @@ impl ViewSlot {
         self.received_ms = now_ms;
         Ok(d)
     }
+
+    /// The host changed the applied snapshot itself (a `plugin://` image it loaded): same `rev`.
+    pub fn refresh(&mut self, new: View) -> Dirty {
+        let d = diff(self.view.as_ref(), &new);
+        self.view = Some(new);
+        d
+    }
 }
 
 #[cfg(test)]

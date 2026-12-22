@@ -240,23 +240,38 @@ fn action(at: &str, a: &Action, pages: Option<&[String]>, schemes: Schemes) -> R
     Ok(())
 }
 
+/// The path of a `plugin://<path>` source: relative, `/`-separated, without empty or `..`
+/// segments. The host reads it from the plugin's own folder.
+pub fn plugin_file(src: &str) -> Option<&str> {
+    let rest = src.strip_prefix("plugin://")?;
+    let ok = !rest.is_empty() && !rest.starts_with('/') && !rest.contains('\\') && rest.split('/').all(|p| p != ".." && !p.is_empty());
+    ok.then_some(rest)
+}
+
 /// Decoded bytes of an image `src` (`data:image/png|jpeg;base64,...`). `plugin://` files are
-/// resolved by the host against the plugin folder (F2b), so they yield `None` here.
+/// read by the host from the plugin folder, so they yield `None` here.
 pub fn decode_image_src(src: &str) -> Result<Option<Vec<u8>>, Invalid> {
     let bad = || Invalid::BadImage(src.chars().take(32).collect());
-    if let Some(rest) = src.strip_prefix("plugin://") {
-        let ok = !rest.is_empty() && !rest.starts_with('/') && !rest.contains('\\') && rest.split('/').all(|p| p != ".." && !p.is_empty());
-        return if ok { Ok(None) } else { Err(bad()) };
+    if src.starts_with("plugin://") {
+        return plugin_file(src).map(|_| None).ok_or_else(bad);
     }
     let data = ["data:image/png;base64,", "data:image/jpeg;base64,"].iter().find_map(|p| src.strip_prefix(p)).ok_or_else(bad)?;
     if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 4 {
         return Err(bad());
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| bad())?;
-    match image_dims(&bytes) {
-        Some((w, h)) if bytes.len() <= MAX_IMAGE_BYTES && w <= MAX_IMAGE_PX && h <= MAX_IMAGE_PX => Ok(Some(bytes)),
-        _ => Err(bad()),
-    }
+    image_ok(&bytes).then_some(Some(bytes)).ok_or_else(bad)
+}
+
+fn image_ok(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_IMAGE_BYTES && image_dims(bytes).is_some_and(|(w, h)| w <= MAX_IMAGE_PX && h <= MAX_IMAGE_PX)
+}
+
+/// A `plugin://` file's bytes as the `data:` source the painter draws, when they are a PNG or a
+/// JPEG within [`MAX_IMAGE_BYTES`] and [`MAX_IMAGE_PX`].
+pub fn image_data_src(bytes: &[u8]) -> Option<String> {
+    let mime = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpeg" };
+    image_ok(bytes).then(|| format!("data:image/{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 /// Width and height from a PNG IHDR or a JPEG SOF marker.
@@ -713,6 +728,9 @@ mod tests {
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         assert_eq!(decode_image_src(&format!("data:image/png;base64,{png}")).unwrap().map(|b| image_dims(&b)), Some(Some((1, 1))));
         assert_eq!(decode_image_src("plugin://art/cover.png"), Ok(None));
+        let one = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+        assert_eq!(image_data_src(&one), Some(format!("data:image/png;base64,{png}")));
+        assert_eq!(image_data_src(b"GIF89a"), None, "PNG and JPEG only");
         for bad in ["https://example.org/a.png", "plugin://../secret.png", "data:image/png;base64,!!"] {
             assert!(decode_image_src(bad).is_err(), "{bad}");
         }
@@ -753,5 +771,24 @@ mod tests {
         let act = ok["actions"][0].clone();
         dup["actions"] = json!([act.clone(), act]);
         assert_eq!(parse(&dup), Err(Invalid::DuplicateId("open".into())));
+    }
+
+    #[test]
+    fn alert_command_actions_parse_and_round_trip() {
+        let a = json!({"key": "job", "severity": "warn", "title": "Job failed", "actions": [
+            {"id": "retry", "text": "Retry", "kind": "command"},
+            {"id": "logs", "text": "Logs", "kind": "command", "command": "logs:job/42"},
+            {"id": "site", "text": "Site", "kind": "open_url", "url": "https://example.org/"}]});
+        let spec = parse_alert(&serde_json::to_vec(&a).unwrap(), None).unwrap();
+        let cmds: Vec<_> = spec.actions.iter().map(|x| (x.id.as_str(), &x.action)).collect();
+        assert_eq!(cmds[0], ("retry", &Action::Command { id: "retry".into() }), "without `command` the button's id is the command id");
+        assert_eq!(cmds[1], ("logs", &Action::Command { id: "logs:job/42".into() }));
+        let back = serde_json::to_value(&spec).unwrap();
+        assert_eq!(back["actions"][0], a["actions"][0]);
+        assert_eq!(back["actions"][1], a["actions"][1]);
+        assert_eq!(back["actions"][2], a["actions"][2]);
+        assert_eq!(parse_alert(&serde_json::to_vec(&back).unwrap(), None).unwrap(), spec);
+        let empty = json!({"key": "k", "severity": "warn", "title": "t", "actions": [{"id": "x", "text": "X", "kind": "command", "command": ""}]});
+        assert!(matches!(parse_alert(&serde_json::to_vec(&empty).unwrap(), None), Err(Invalid::BadAction(_))));
     }
 }

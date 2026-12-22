@@ -479,6 +479,44 @@ struct LiveCase {
     cast: Cast,
 }
 
+/// A 4x4 PNG of one colour (R 0x20, G 0xC0, B 0x60).
+const DOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mNQOJAARwzEcQAEUhQBn9LXsQAAAABJRU5ErkJggg==";
+
+/// `plugin://` sources the host's way (a plugin folder under `dir`, read by the loader, swapped
+/// into the view): the file's colour must be drawn, and a missing file the placeholder instead.
+fn plugin_image(off: &Offscreen, theme: &Theme, painter: &Painter, dir: &Path) -> Result<Value> {
+    use crate::host::images::{Images, load_all};
+    use base64::Engine;
+    let bad = |e: String| windows::core::Error::new(E_FAIL, e);
+    let folder = dir.join("plugin");
+    let _ = std::fs::create_dir_all(folder.join("art"));
+    let png = base64::engine::general_purpose::STANDARD.decode(DOT_PNG).map_err(|e| bad(e.to_string()))?;
+    std::fs::write(folder.join("art").join("dot.png"), png).map_err(|e| bad(e.to_string()))?;
+    let srcs = ["plugin://art/dot.png", "plugin://missing.png"];
+    let body: Vec<Value> = srcs.iter().map(|s| json!({"type": "image", "src": s, "size": 32, "shape": "square", "alt": s})).collect();
+    let mut view = live_view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "p", "title": "P", "body": body}]}))?;
+    let mut images = Images::default();
+    let asked = images.apply(&mut view, true);
+    let failed: Vec<String> = images.loaded(load_all(&folder, asked)).into_iter().map(|(src, _)| src).collect();
+    images.apply(&mut view, true);
+    let mut rows = Vec::new();
+    for (i, n) in view.pages[0].body.iter().enumerate() {
+        let shima_core::view::Kind::Image(img) = &n.kind else { continue };
+        let frame =
+            Frame { w: 32.0, h: 32.0, prims: vec![Prim::Image { rect: Rect::new(0.0, 0.0, 32.0, 32.0), src: img.src.clone(), shape: img.shape }], ..Frame::default() };
+        let bmp = off.render(32, 32, 96, |rt, brush| painter.draw(rt, brush, &frame, theme, (0.0, 0.0), None, 1.0))?;
+        save_png(&off.wic, &bmp, &dir.join(format!("image-{i}.png")))?;
+        let px = Pixels::read(&bmp)?;
+        let at = ((16 * px.w + 16) * 4) as usize;
+        rows.push((img.src.starts_with("data:"), px.data[at..at + 4].to_vec()));
+    }
+    let dot = |c: &[u8]| c[0].abs_diff(0x60) <= 2 && c[1].abs_diff(0xC0) <= 2 && c[2].abs_diff(0x20) <= 2 && c[3] == 255;
+    let pass = rows.len() == 2 && rows[0].0 && dot(&rows[0].1) && !rows[1].0 && !dot(&rows[1].1) && failed == ["plugin://missing.png"];
+    Ok(
+        json!({"swapped": rows.iter().map(|r| r.0).collect::<Vec<_>>(), "center_bgra": rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(), "failed": failed, "pass": pass}),
+    )
+}
+
 /// A 16:9 24-bit BMP (a video thumbnail's shape) for the music cases' art.
 fn test_bmp() -> Vec<u8> {
     let (w, h) = (160u32, 90u32);
@@ -721,6 +759,8 @@ fn run_inner(out: &Path) -> Result<bool> {
     all_ok &= svg_ok;
     let hostile = hostile_svgs(&out.join("hostile-svg"), &dark, &painter);
     all_ok &= hostile.iter().all(|r| r["pass"] == true);
+    let plugin_image = plugin_image(&off, &dark, &painter, &out.join("plugin-image"))?;
+    all_ok &= plugin_image["pass"] == true;
     let (warn_px, crit_px) = (banner_glyph_coverage(&off, &painter, &dark, "warn")?, banner_glyph_coverage(&off, &painter, &dark, "crit")?);
     let severity_ok = crit_px >= 0.6 * warn_px;
     all_ok &= severity_ok;
@@ -744,6 +784,7 @@ fn run_inner(out: &Path) -> Result<bool> {
         "svg_renderer": svg_ok,
         "svg_pixels": svg_pixels,
         "hostile_svgs": hostile,
+        "plugin_image": plugin_image,
         "severity_glyphs": {"warn_px": warn_px.round(), "crit_px": crit_px.round(), "pass": severity_ok},
         "clock_reads": clock_reads,
         "music_reads": music_reads,

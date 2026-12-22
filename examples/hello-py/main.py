@@ -1,7 +1,8 @@
 """Shima plugin in plain Python (stdlib only, no SDK): protocol v1 over stdio, see
 docs/plugin-protocol.md. A counter view every 2 s and one alert, cleared at the 3rd tick; the
 `greeting` setting (hot reload) and whether the `token` secret is set are shown in the view; its
-"Reiniciar" button is a `command` (`action/invoke`) and it logs `host/visibility` on stderr.
+"Reiniciar" button and its alert's action are the same `command` (`action/invoke`) and it logs
+`host/visibility` on stderr.
 `--crash-after S` / `--hang-after S` exit with code 3 / stop answering, `--flood` sends requests
 and never reads stdin, `--spam` reads stdin normally but sends `log` notifications as fast as it
 can: they exercise supervision, the stdin write timeout and the host's input budget.
@@ -150,7 +151,8 @@ while True:
         misbehave()
         publish()
         settings({})
-        send({"id": 1, "method": "alert/raise", "params": {"key": "hello-py", "severity": "info", "title": "Hola desde Python"}})
+        reset = {"id": "reset", "text": "Reiniciar", "kind": "command"}  # its id is the command id
+        send({"id": 1, "method": "alert/raise", "params": {"key": "hello-py", "severity": "info", "title": "Hola desde Python", "actions": [reset]}})
         next_tick = time.monotonic() + 2
         if "--spam" in sys.argv:
             threading.Thread(target=spam, daemon=True).start()

@@ -666,6 +666,18 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_command_action_invokes_the_plugin_with_its_opaque_command_id() {
+        let (w, mut q) = (World::new(), AlertQueue::default());
+        let a = json!({"key": "job", "severity": "warn", "title": "t", "actions": [{"id": "retry", "text": "Retry", "kind": "command", "command": "job:retry/42"}]});
+        let spec = shima_core::validate::parse_alert(&serde_json::to_vec(&a).unwrap(), None).unwrap();
+        q.raise("hello", 0, spec, &[], NOW);
+        let faces = w.faces(Health::Running);
+        let s = scene(&w, &mut q, &faces, NOW);
+        let mut ui = Ui { hovering: true, ..Ui::default() };
+        assert_eq!(click(&mut ui, &s, "action:retry", true), Effect::Invoke { plugin: "hello".into(), id: "job:retry/42".into() });
+    }
+
+    #[test]
     fn a_host_alert_opens_the_failed_plugins_tab_or_the_missing_settings() {
         let (w, mut q) = (World::new(), AlertQueue::default());
         alert(&mut q, HOST_SOURCE, "failed.other", "warn");

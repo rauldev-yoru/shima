@@ -15,6 +15,7 @@
 //! starve input, paint or timers. Plugin identity always comes from the slot (the transport),
 //! never from anything the plugin sends.
 
+pub mod images;
 pub mod inproc;
 pub mod log;
 #[cfg(not(windows))]
@@ -140,6 +141,8 @@ pub enum Input {
     Flooding,
     /// The spawner thread finished this start; the child (or the error) waits in its queue.
     Spawned,
+    /// A loader thread read `plugin://` image files of this run.
+    Images(images::Loaded),
 }
 
 #[derive(Debug)]
@@ -644,6 +647,8 @@ struct Slot<C> {
     visible: bool,
     wants_visibility: bool,
     svg: Option<Arc<[u8]>>,
+    /// This run's `plugin://` image files.
+    images: images::Images,
     /// `open_uri` schemes confirmed for a dev plugin (installed ones keep them in consent.json).
     dev_schemes: Vec<String>,
     /// A built-in's threads that outlived their kill.
@@ -698,6 +703,8 @@ pub struct Changes {
 
 pub struct Host<B: Backend> {
     spawner: Spawner<B::Child>,
+    /// For the `plugin://` image loaders.
+    sink: Sink,
     opts: Options,
     slots: Vec<Slot<Proc<B::Child>>>,
     /// Alerts of every plugin, keyed by the slot's plugin id, plus the host's own.
@@ -712,8 +719,8 @@ impl<B: Backend> Host<B> {
     /// The alert queue starts with the island's quiet hours.
     pub fn new(backend: B, sink: Sink, opts: Options) -> Self {
         let alerts = AlertQueue::new(opts.store.island_settings().queue_config());
-        let spawner = Spawner::new(backend, sink);
-        Host { spawner, opts, slots: Vec::new(), alerts, pills: PillBoard::default(), changes: Changes::default(), order: Vec::new() }
+        let spawner = Spawner::new(backend, sink.clone());
+        Host { spawner, sink, opts, slots: Vec::new(), alerts, pills: PillBoard::default(), changes: Changes::default(), order: Vec::new() }
     }
 
     /// A plugin's place in the user's order (1 = first): it breaks ties on the pill and, at the
@@ -825,6 +832,7 @@ impl<B: Backend> Host<B> {
             visible: false,
             wants_visibility: false,
             svg,
+            images: images::Images::default(),
             dev_schemes: Vec::new(),
             hung: Vec::new(),
         });
@@ -948,8 +956,9 @@ impl<B: Backend> Host<B> {
         };
         let (session, events) = Session::start(&params, self.opts.timeouts, now.mono);
         s.session = Some(session);
-        // A restarted plugin counts `rev` from 1 again.
+        // A restarted plugin counts `rev` from 1 again, and reads its image files again.
         s.view.reset();
+        s.images = images::Images::default();
         s.limiter = UpdateLimiter::new(now.mono);
         s.sup.started(now.mono);
         let early = std::mem::take(&mut s.early);
@@ -1198,7 +1207,8 @@ impl<B: Backend> Host<B> {
         }
     }
 
-    fn apply_view(&mut self, i: usize, view: View, now: Now) {
+    fn apply_view(&mut self, i: usize, mut view: View, now: Now) {
+        self.load_images(i, &mut view);
         let s = &mut self.slots[i];
         let relevance = view.pill.as_ref().map(|p| p.relevance);
         match s.view.apply(view, now.wall) {
@@ -1215,6 +1225,37 @@ impl<B: Backend> Host<B> {
         }
     }
 
+    /// Swap in the `plugin://` files already read and send the new ones to a loader thread: the
+    /// UI thread never waits on the disk for them.
+    fn load_images(&mut self, i: usize, view: &mut View) {
+        let s = &mut self.slots[i];
+        let srcs = s.images.apply(view, s.builtin.is_none());
+        if srcs.is_empty() {
+            return;
+        }
+        let (dir, key, sink) = (s.dir.clone(), Key { slot: i, run: s.run }, self.sink.clone());
+        let spawned = std::thread::Builder::new().name("plugin-images".into()).stack_size(64 * 1024).spawn(move || {
+            sink(Event { key, input: Input::Images(images::load_all(&dir, srcs)) });
+        });
+        if let Err(e) = spawned {
+            log::write(&s.log, "host", &format!("plugin:// images not loaded: {e}"));
+        }
+    }
+
+    /// A loader's files: the view on screen takes those that are ready, under the same `rev`.
+    fn images_loaded(&mut self, i: usize, files: images::Loaded) {
+        let s = &mut self.slots[i];
+        for (src, why) in s.images.loaded(files) {
+            log::write(&s.log, "host", &format!("{src}: {why}"));
+        }
+        let Some(mut view) = s.view.view.clone() else { return };
+        s.images.apply(&mut view, false);
+        if s.view.view.as_ref() != Some(&view) {
+            let dirty = s.view.refresh(view);
+            self.changes.views.push((s.manifest.id.clone(), dirty));
+        }
+    }
+
     /// Output of a reader, of the process exit wait or of the Job's IOCP.
     pub fn on_event(&mut self, ev: Event, now: Now) {
         let Some(s) = self.slots.get_mut(ev.key.slot) else { return };
@@ -1224,14 +1265,19 @@ impl<B: Backend> Host<B> {
         if ev.key.run != s.run {
             return;
         }
+        let input = match ev.input {
+            Input::Images(files) => return self.images_loaded(ev.key.slot, files),
+            input => input,
+        };
+        let s = &mut self.slots[ev.key.slot];
         // Readers and the exit wait start inside the spawn: their first events can beat it.
         if s.spawning {
-            return s.early.push(ev.input);
+            return s.early.push(input);
         }
         if s.child.is_none() {
             return;
         }
-        let events = match (ev.input, &mut s.session) {
+        let events = match (input, &mut s.session) {
             (Input::Stdout(Incoming::Frame(Frame::Line(l))), Some(ses)) => ses.on_line(&l, now.mono),
             (Input::Stdout(Incoming::Frame(Frame::Oversize)), Some(ses)) => ses.on_oversize(),
             (Input::Stdout(Incoming::Frame(_)), None) => Vec::new(),
@@ -1248,7 +1294,7 @@ impl<B: Backend> Host<B> {
                 let why = format!("Flooding (stdout over {} lines/s or {} KiB/s for {} s)", b.lines_per_sec, b.bytes_per_sec / 1024, b.flood_after_ms / 1000);
                 return self.crashed(ev.key.slot, why, now, 0);
             }
-            (Input::Spawned, _) => return,
+            (Input::Spawned | Input::Images(_), _) => return,
         };
         self.apply(ev.key.slot, events, now);
     }

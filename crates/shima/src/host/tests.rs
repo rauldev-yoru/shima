@@ -190,6 +190,19 @@ fn the_page_on_screen_reaches_a_plugin_that_asked_and_a_command_carries_only_its
 }
 
 #[test]
+fn a_command_action_of_an_alert_reaches_the_plugin_that_raised_it() {
+    let mut r = rig("alertcmd", Options::default());
+    let dir = plugin_dir(&r.tmp, "alertcmd", &[], "startup");
+    r.host.add(&dir, r.clock.now()).unwrap();
+    r.pump_until(Duration::from_secs(10), |r| !r.alerts().is_empty());
+    let live = r.host.alerts.live().first().expect("hello-py raised its alert").clone();
+    let Some(Action::Command { id }) = live.spec.actions.first().map(|a| a.action.clone()) else { panic!("{:?}", live.spec.actions) };
+    r.host.invoke(&live.plugin, &id, r.clock.now()).unwrap();
+    r.pump_until(Duration::from_secs(5), |r| r.log("alertcmd").contains("invoked reset"));
+    assert!(r.log("alertcmd").contains("invoked reset"), "{}", r.log("alertcmd"));
+}
+
+#[test]
 fn a_crash_loop_ends_failed_with_the_exit_code() {
     let policy = Policy { backoff_min_ms: 20, ..Policy::default() };
     let mut r = rig("crashy", Options { policy, ..Options::default() });

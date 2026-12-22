@@ -1,7 +1,8 @@
 //! `shima --plugin-check <dir>`: conformance run of one plugin against protocol v1, on any OS.
 //! A scripted fake host (plain `std::process`, no Job) drives the plugin through the handshake
-//! (with the schema's default settings), waits for a valid `ui/update` (and `alert/raise` when it
-//! declares `alerts`), answers `secrets/*` like the host (from an empty in-memory store), sends
+//! (with the schema's default settings), waits for a valid `ui/update` (and, up to the same 10 s,
+//! an `alert/raise` when it declares `alerts`: every one sent during the run must be valid, none
+//! at all is a SKIP, since a plugin may alert only on real conditions), answers `secrets/*` like the host (from an empty in-memory store), sends
 //! `settings/changed` when the plugin declares `settingsHotReload` and `host/visibility` when it
 //! declares `hostVisibility`, checks that `action/invoke` is answered, ping, cancel,
 //! `MethodNotFound`, a clean shutdown and the version-mismatch answer. One
@@ -261,12 +262,6 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
         Some(Err(e)) => r.line(Some(false), "ui-update", e),
         None => r.line(Some(false), "ui-update", "none within 10 s"),
     }
-    match (alerts, c.alerts.first()) {
-        (false, _) => r.line(None, "alert", "no alerts permission"),
-        (true, Some(Ok(()))) => r.line(Some(true), "alert", "alert/raise valid"),
-        (true, Some(Err(e))) => r.line(Some(false), "alert", e),
-        (true, None) => r.line(Some(false), "alert", "no alert/raise within 10 s"),
-    }
 
     // Plugins that read a secret at start have asked by now; the fake store is empty.
     match (m.allows("secrets"), c.secrets.iter().find(|s| s.is_err()), c.secrets.first()) {
@@ -312,6 +307,10 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
     let code = unknown.as_ref().and_then(|a| a.as_ref().err()).map(|e| e.code);
     r.line(Some(code == Some(Code::MethodNotFound as i64)), "unknown-method", format!("code={code:?}"));
 
+    // Judged on every alert of the run: one raised in answer to the checks counts too.
+    let (ok, detail) = alert_verdict(alerts, &c.alerts);
+    r.line(ok, "alert", detail);
+
     let t = Instant::now();
     let bye = c.call(5, "shutdown", json!({}), Duration::from_millis(p::SHUTDOWN_TIMEOUT_MS as u64));
     let answered = bye.as_ref().is_some_and(|a| a.as_ref().is_ok_and(Value::is_null));
@@ -338,10 +337,32 @@ fn checks(m: &Manifest, dir: &Path, deadline: Instant, r: &mut Report) {
     r.line(Some(ok), "version-mismatch", detail);
 }
 
-#[cfg(all(test, not(windows)))]
+/// The `alert` line. A plugin that alerts only on real conditions may raise none during the run:
+/// that is a SKIP, not a failure; every `alert/raise` it did send must be valid.
+fn alert_verdict(allowed: bool, alerts: &[Result<(), String>]) -> (Option<bool>, String) {
+    match (allowed, alerts.iter().find_map(|a| a.as_ref().err())) {
+        (false, _) => (None, "no alerts permission".into()),
+        (true, Some(e)) => (Some(false), e.clone()),
+        (true, None) if alerts.is_empty() => {
+            (None, format!("no alert/raise during the run (first {} s waited); raise one to have it checked", WAIT_FIRST_CALLS.as_secs()))
+        }
+        (true, None) => (Some(true), format!("{} alert/raise valid", alerts.len())),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_plugin_that_raises_no_alert_is_skipped_and_any_invalid_one_fails() {
+        assert_eq!(alert_verdict(true, &[]).0, None);
+        assert_eq!(alert_verdict(false, &[Err("x".into())]).0, None);
+        assert_eq!(alert_verdict(true, &[Ok(()), Ok(())]), (Some(true), "2 alert/raise valid".into()));
+        assert_eq!(alert_verdict(true, &[Ok(()), Err("-32602 bad".into())]), (Some(false), "-32602 bad".into()));
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn a_plugin_that_never_reads_stdin_cannot_hang_the_check() {
         let dir = std::env::temp_dir().join(format!("shima-check-test-{}", std::process::id()));

@@ -255,9 +255,13 @@ impl Painter {
                 }
                 Prim::Image { rect, src, shape } => {
                     if self.image(rt, src, *rect, *shape, alpha).is_err() {
-                        // Undecodable or not loaded (plugin:// files are not resolved yet).
+                        // A `plugin://` file still loading or unusable: the generic glyph on a plate.
                         brush.SetColor(&color(theme.fill(Tone::Neutral)));
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: d2d(*rect), radiusX: 4.0, radiusY: 4.0 }, brush);
+                        let (format, _) = self.format((rect.h * 0.6).max(1.0), Weight::Regular, true)?;
+                        let ch: Vec<u16> = char::from_u32(shima_core::icons::FALLBACK).map(|c| c.encode_utf16(&mut [0; 2]).to_vec()).unwrap_or_default();
+                        brush.SetColor(&color(theme.secondary));
+                        rt.DrawText(&ch, &format, &d2d(*rect), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
                 Prim::Stroke { rect, radius, width, color: c } => {

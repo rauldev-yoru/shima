@@ -6,7 +6,8 @@
 //! A plugin process calls [`run`] (stdin/stdout). Shima's built-in plugins call [`serve`] on a
 //! thread of the island with an in-process [`Link`]: the same messages, framing and caps, so the
 //! host treats them like any other plugin. Threads of the plugin's own (e.g. a system event
-//! source) call [`Waker::wake`] to get [`Plugin::woken`] on the plugin's thread.
+//! source) call [`Waker::wake`] to get [`Plugin::woken`] on the plugin's thread. Any callback
+//! may (re)arm the timer with [`Host::tick_in`].
 //!
 //! Built-ins share the island's process across restarts, so two rules apply to them: every
 //! thread of their own watches [`Host::stop`] and ends once it is set (the host sets it when it
@@ -58,8 +59,9 @@ pub trait Plugin {
     /// New settings (same shape as `InitializeParams::settings`: values plus `muted`); only
     /// called when [`Plugin::hot_reload`] is true. A secret may have changed too.
     fn settings_changed(&mut self, _host: &mut Host, _settings: &Value) {}
-    /// The user clicked a `command` action of the plugin's view: `id` is its opaque id, all the
-    /// host sends. `false` = not one of ours (the host gets `-32602`).
+    /// The user clicked a `command` action of the plugin's view or alerts: `id` is its opaque id,
+    /// all the host sends. `false` = not one of ours (the host gets `-32602`). To (re)arm the
+    /// timer from here, call [`Host::tick_in`].
     fn action(&mut self, _host: &mut Host, _id: &str) -> bool {
         false
     }
@@ -284,6 +286,8 @@ pub struct Host {
     /// The newest view not sent yet: updates go out at most every [`UPDATE_INTERVAL`].
     pending_view: Option<View>,
     last_update: Option<Instant>,
+    /// Set by [`Host::tick_in`]; the loop applies it after the callback that made it.
+    scheduled: Option<Option<Instant>>,
 }
 
 /// The host applies at most 4 `ui/update` per second and coalesces the rest; sending more only
@@ -310,7 +314,7 @@ fn to_params<T: serde::Serialize>(t: &T) -> Value {
 
 impl Host {
     fn new(link: Link) -> Self {
-        Host { link, wake: Arc::default(), deferred: VecDeque::new(), next_id: 0, rev: 0, pending_view: None, last_update: None }
+        Host { link, wake: Arc::default(), deferred: VecDeque::new(), next_id: 0, rev: 0, pending_view: None, last_update: None, scheduled: None }
     }
 
     fn send(&mut self, line: &str) {
@@ -322,6 +326,13 @@ impl Host {
     /// For a thread of the plugin's own: its [`Waker::wake`] calls [`Plugin::woken`] here.
     pub fn waker(&self) -> Waker {
         Waker { tx: self.link.tx.clone(), pending: self.wake.clone() }
+    }
+
+    /// The next [`Plugin::tick`] runs `delay` from now (`None` = no tick until something else
+    /// asks), from any callback: for those that return no delay ([`Plugin::action`],
+    /// [`Plugin::settings_changed`]) and, in the others, over the delay they return.
+    pub fn tick_in(&mut self, delay: Option<Duration>) {
+        self.scheduled = Some(delay.map(|d| Instant::now() + d));
     }
 
     /// For a thread of the plugin's own: it must end once this is set (see [`Stop`]).
@@ -520,6 +531,9 @@ fn serve_dyn(name: &str, version: &str, plugin: &mut dyn Plugin, link: Link) -> 
     let mut host = Host::new(link);
     let (mut next_tick, mut started) = (None::<Instant>, false);
     loop {
+        if let Some(t) = host.scheduled.take() {
+            next_tick = t;
+        }
         host.flush_update();
         let wake = [next_tick, host.update_due()].into_iter().flatten().min();
         let Some(input) = host.next_input(wake.map(|t| t.saturating_duration_since(Instant::now()))) else {
@@ -569,7 +583,7 @@ fn serve_dyn(name: &str, version: &str, plugin: &mut dyn Plugin, link: Link) -> 
             }
             Step::Shutdown(id) => {
                 plugin.shutdown(&mut host);
-                next_tick = None;
+                (next_tick, host.scheduled) = (None, None);
                 host.send(&p::response(&id, Ok(Value::Null)));
             }
         }
@@ -696,6 +710,41 @@ mod tests {
             r.fetch_add(10, Ordering::AcqRel);
         });
         assert_eq!(runs.load(Ordering::Acquire), 11);
+    }
+
+    #[test]
+    fn an_action_arms_the_next_tick_with_tick_in() {
+        struct Timer(Arc<AtomicUsize>);
+        impl Plugin for Timer {
+            fn start(&mut self, _: &mut Host, _: &InitializeParams) -> Option<Duration> {
+                None
+            }
+            fn tick(&mut self, _: &mut Host) -> Option<Duration> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+            fn action(&mut self, host: &mut Host, id: &str) -> bool {
+                host.tick_in(Some(Duration::from_millis(10)));
+                id == "start"
+            }
+        }
+        let (out, ticks) = (Out::default(), Arc::new(AtomicUsize::new(0)));
+        let (mut feed, link) = link(Box::new(out.clone()));
+        let t = ticks.clone();
+        let th = std::thread::spawn(move || serve("t", "0.1.0", Timer(t), link));
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "host": {"name": "t", "version": "0"},
+            "plugin": {"id": "t"}, "capabilities": {}, "locale": "es-PE", "theme": "dark"}});
+        feed.send(init.to_string().as_bytes()).unwrap();
+        feed.send(br#"{"jsonrpc":"2.0","method":"initialized"}"#).unwrap();
+        feed.send(br#"{"jsonrpc":"2.0","id":2,"method":"action/invoke","params":{"id":"start"}}"#).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while ticks.load(Ordering::Acquire) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        feed.close();
+        assert_eq!(th.join().unwrap(), 0);
+        assert_eq!(ticks.load(Ordering::Acquire), 1, "one tick, then none: tick returned None");
+        assert!(String::from_utf8_lossy(&out.0.lock().unwrap()).contains(r#""result":{}"#), "the action was answered as ours");
     }
 
     struct Idle;

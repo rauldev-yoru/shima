@@ -603,10 +603,45 @@ pub struct AlertSpec {
     pub actions: Vec<AlertAction>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+/// One button of an alert: `{id, text, kind, ...}`, the action's fields beside its own. A
+/// `command` keeps its opaque id in `command` (the alert action's `id` names the button), and
+/// without it the button's `id` is the command id.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AlertAction {
     pub id: String,
     pub text: String,
-    #[serde(flatten)]
     pub action: Action,
+}
+
+impl<'de> Deserialize<'de> for AlertAction {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let Value::Object(mut m) = Value::deserialize(d)? else { return Err(D::Error::custom("alert action must be an object")) };
+        let mut field = |k: &'static str| match m.remove(k) {
+            Some(Value::String(s)) => Ok(s),
+            Some(_) => Err(D::Error::custom(format!("alert action `{k}` must be a string"))),
+            None => Err(D::Error::missing_field(k)),
+        };
+        let (id, text) = (field("id")?, field("text")?);
+        // Both `Action::Command` and the button are named `id`: the command's moves to `command`.
+        if m.get("kind").and_then(Value::as_str) == Some("command") {
+            let cmd = m.remove("command").unwrap_or_else(|| Value::String(id.clone()));
+            m.insert("id".into(), cmd);
+        }
+        let action = Action::deserialize(Value::Object(m)).map_err(D::Error::custom)?;
+        Ok(AlertAction { id, text, action })
+    }
+}
+
+impl Serialize for AlertAction {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut v = serde_json::to_value(&self.action).map_err(serde::ser::Error::custom)?;
+        let m = v.as_object_mut().ok_or_else(|| serde::ser::Error::custom("action is not an object"))?;
+        if let Some(cmd) = m.remove("id").filter(|c| c.as_str() != Some(&self.id)) {
+            m.insert("command".into(), cmd);
+        }
+        m.insert("id".into(), self.id.clone().into());
+        m.insert("text".into(), self.text.clone().into());
+        v.serialize(s)
+    }
 }

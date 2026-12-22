@@ -43,6 +43,10 @@ pub enum Page {
 struct Form {
     id: String,
     drafts: Vec<(String, Draft)>,
+    /// The settings on disk as the form last read them: a draft still equal to its entry is
+    /// one the user didn't touch. Saving writes only the others, so a value the island stored
+    /// meanwhile (the music page's "Activar letras") is never overwritten by a stale draft.
+    loaded: Vec<(String, Draft)>,
     errors: HashMap<String, FieldError>,
     /// Secret inputs (never pre-filled: stored values are not shown back).
     secrets: HashMap<String, Zeroizing<String>>,
@@ -205,14 +209,26 @@ impl SettingsApp {
         self.load_form();
     }
 
-    /// What the selected plugin's form shows from disk: which secrets are stored, its mutes.
+    /// What the selected plugin's form shows from disk: which secrets are stored, its mutes, and
+    /// the settings the user hasn't changed.
     fn load_form(&mut self) {
         let Some(id) = self.form.as_ref().map(|f| f.id.clone()) else { return };
         let secrets = self.store.secrets(&id);
-        let keys = self.entry(&id).and_then(|e| e.manifest.as_ref().ok()).map(|m| m.settings.secret_keys().map(String::from).collect::<Vec<_>>());
+        let manifest = self.entry(&id).and_then(|e| e.manifest.as_ref().ok());
+        let keys = manifest.map(|m| m.settings.secret_keys().map(String::from).collect::<Vec<_>>());
         let saved = self.store.plugin_settings(&id);
+        let on_disk = manifest.map(|m| model::drafts(m, &saved));
         let Some(form) = self.form.as_mut() else { return };
         form.stored = keys.unwrap_or_default().into_iter().filter(|k| secrets.has(k)).collect();
+        if let Some(on_disk) = on_disk {
+            for (key, draft) in &mut form.drafts {
+                let untouched = form.loaded.iter().any(|(k, d)| k == key && d == draft);
+                if let Some((_, d)) = on_disk.iter().find(|(k, _)| k == key).filter(|_| untouched) {
+                    *draft = d.clone();
+                }
+            }
+            form.loaded = on_disk;
+        }
         form.saved = saved;
     }
 
@@ -226,22 +242,25 @@ impl SettingsApp {
     /// secret, a mute pattern).
     fn form_dirty(&self) -> bool {
         let Some(f) = &self.form else { return false };
-        let saved = self.entry(&f.id).and_then(|e| e.manifest.as_ref().ok()).map(|m| model::drafts(m, &self.store.plugin_settings(&f.id)));
-        saved.is_some_and(|d| d != f.drafts) || f.secrets.values().any(|v| !v.is_empty()) || !f.mute_pattern.is_empty()
+        f.drafts != f.loaded || f.secrets.values().any(|v| !v.is_empty()) || !f.mute_pattern.is_empty()
     }
 
     fn select(&mut self, id: &str, builtin: bool) {
         self.selected = Some((id.into(), builtin));
-        self.form = self.entry(id).filter(|e| e.builtin == builtin).and_then(|e| e.manifest.as_ref().ok()).map(|m| Form {
-            id: id.into(),
-            drafts: model::drafts(m, &self.store.plugin_settings(id)),
-            errors: HashMap::new(),
-            secrets: HashMap::new(),
-            stored: HashSet::new(),
-            saved: PluginSettings::default(),
-            mute_pattern: String::new(),
-            mute_for: MuteFor::OneHour,
-            mute_error: false,
+        self.form = self.entry(id).filter(|e| e.builtin == builtin).and_then(|e| e.manifest.as_ref().ok()).map(|m| {
+            let drafts = model::drafts(m, &self.store.plugin_settings(id));
+            Form {
+                id: id.into(),
+                loaded: drafts.clone(),
+                drafts,
+                errors: HashMap::new(),
+                secrets: HashMap::new(),
+                stored: HashSet::new(),
+                saved: PluginSettings::default(),
+                mute_pattern: String::new(),
+                mute_for: MuteFor::OneHour,
+                mute_error: false,
+            }
         });
         self.load_form();
     }
@@ -434,6 +453,9 @@ impl SettingsApp {
         if let Some(d) = &m.description {
             ui.label(d);
         }
+        if !m.network_hosts.is_empty() {
+            ui.label(RichText::new(s::connects_to(&m.network_hosts)).color(color(Theme::dark().secondary)));
+        }
         ui.label(RichText::new(state).strong().color(color(tone)));
         if let Status::Failed(Some(why)) = &st {
             ui.label(s::failure(why));
@@ -552,8 +574,8 @@ impl SettingsApp {
         }
         ui.add_space(4.0);
         if ui.button(s::SAVE_SETTINGS).clicked() {
-            let drafts = form.drafts.clone();
-            let r = model::save_settings(&self.store, self.env.as_ref(), m, &drafts);
+            let changed: Vec<(String, Draft)> = form.drafts.iter().filter(|kd| !form.loaded.contains(kd)).cloned().collect();
+            let r = model::save_settings(&self.store, self.env.as_ref(), m, &changed);
             let fields = self.report(r);
             if let Some(form) = self.form.as_mut() {
                 form.errors = fields.into_iter().collect();
@@ -741,7 +763,7 @@ impl SettingsApp {
             }
             ui.indent("permissions", |ui| {
                 for p in &m.permissions {
-                    ui.label(s::permission(p));
+                    ui.label(s::permission(p, &m.network_hosts));
                 }
             });
             ui.add_space(10.0);

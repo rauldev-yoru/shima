@@ -322,6 +322,8 @@ pub struct Snapshot {
     /// Windows' notification state as the banner sees it: `free`, `quiet` (Focus: only crit
     /// pops) or `busy` (full screen, presentation: nothing pops).
     pub presence: &'static str,
+    /// Requests this process sent to lrclib.net (online lyrics): 0 while they are off.
+    pub lyrics_requests: u64,
 }
 
 impl Snapshot {
@@ -352,6 +354,7 @@ impl Snapshot {
             "high_contrast": self.high_contrast,
             "reduced_motion": self.reduced_motion,
             "presence": self.presence,
+            "lyrics_requests": self.lyrics_requests,
         })
         .to_string()
     }

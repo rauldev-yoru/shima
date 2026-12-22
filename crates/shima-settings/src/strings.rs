@@ -256,7 +256,7 @@ pub fn limits(l: Limits) -> String {
 
 /// A permission in words and whether it flows through Shima (which can then refuse it) or is
 /// only declared.
-pub fn permission(p: &str) -> String {
+pub fn permission(p: &str, hosts: &[String]) -> String {
     let (what, enforced) = match p {
         "alerts" => ("Mostrar alertas en la isla", true),
         "secrets" => ("Leer los secretos que declara", true),
@@ -271,7 +271,15 @@ pub fn permission(p: &str) -> String {
         other => (other, false),
     };
     let how = if enforced { "pasa por Shima" } else { "solo declarado: Shima no puede impedirlo" };
-    format!("{what} ({how})")
+    match p {
+        "network" if !hosts.is_empty() => format!("{what}: {} ({how})", hosts.join(", ")),
+        _ => format!("{what} ({how})"),
+    }
+}
+
+/// The hosts a plugin declares it connects to (`network.hosts`), on its details.
+pub fn connects_to(hosts: &[String]) -> String {
+    format!("Se conecta a: {} (declarado)", hosts.join(", "))
 }
 
 pub fn field_error(kind: &Kind, e: &FieldError) -> String {

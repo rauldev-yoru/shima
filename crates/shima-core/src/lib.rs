@@ -12,6 +12,7 @@ pub mod diff;
 pub mod fixtures;
 pub mod icons;
 pub mod layout;
+pub mod lyrics;
 pub mod manifest;
 pub mod pill;
 pub mod protocol;

@@ -160,7 +160,7 @@ fn a_pending_plugin_runs_only_after_the_consent_dialog_is_approved() {
     h.get_by_label(&s::consent_title("Hello"));
     h.get_by_label(HELLO_EXE);
     h.get_by_label(s::CONSENT_NOT_PINNED);
-    h.get_by_label(&s::permission("secrets"));
+    h.get_by_label(&s::permission("secrets", &[]));
     h.get_by_label("token");
     h.get_by_label(s::CONSENT_NATIVE);
     h.snapshot("consent_dialog");
@@ -293,6 +293,9 @@ fn the_dev_cli_needs_a_test_data_folder_and_reads_secrets_from_stdin() {
     assert_eq!(cli::run(&args(&["--set-secret", "hello", "token"]), &env, &b"tok-from-stdin\r\n"[..]).0, 0);
     assert_eq!(f.store().secrets("hello").get("token").unwrap().as_deref().map(String::as_str), Some("tok-from-stdin"));
     assert_eq!(cli::run(&args(&["--set-secret", "hello", "greeting"]), &env, &b"x\n"[..]).0, 1, "only declared secrets");
+    // A built-in's settings too (the music built-in's lyrics folder).
+    assert_eq!(cli::run(&args(&["--set", "music", "lyricsFolder", "C:\\lrc"]), &env, &b""[..]).0, 0);
+    assert_eq!(f.store().plugin_settings("music").values["lyricsFolder"], "C:\\lrc");
 }
 
 #[test]
@@ -307,7 +310,7 @@ fn approve_takes_only_the_manifest_the_dialog_showed() {
     let (changed, _) = s::refused(&shima_settings::model::Refused::ChangedWhileShown("hello".into()));
     assert!(!h.query_all_by_label(&changed).collect::<Vec<_>>().is_empty());
     // The dialog is back, now with what the manifest asks for.
-    h.get_by_label(&s::permission("media"));
+    h.get_by_label(&s::permission("media", &[]));
     click(&mut h, s::APPROVE);
     assert_eq!(f.consent(), Consent::Approved);
 }
@@ -404,10 +407,10 @@ fn a_focus_refresh_never_changes_what_the_consent_dialog_approves() {
     f.edit(|m| m["permissions"].as_array_mut().unwrap().push("media".into()));
     h.event(egui::Event::WindowFocused(true));
     h.run();
-    assert!(h.query_by_label(&s::permission("media")).is_none(), "the dialog still shows what it opened with");
+    assert!(h.query_by_label(&s::permission("media", &[])).is_none(), "the dialog still shows what it opened with");
     click(&mut h, s::APPROVE);
     assert_eq!((f.consent(), env.told()), (Consent::Pending, vec![]), "the new manifest is never approved unseen");
-    h.get_by_label(&s::permission("media"));
+    h.get_by_label(&s::permission("media", &[]));
 }
 
 #[test]
@@ -438,7 +441,27 @@ fn only_plugins_the_island_loads_are_numbered_and_a_folder_named_like_a_built_in
     h.get_by_label(&s::list_item(Some(2), "Reloj", s::STATE_ENABLED, true));
     h.get_by_label(&s::list_item(Some(3), "Música", s::STATE_ENABLED, true));
     assert!(h.get_by_label(&s::move_down("Música")).accesskit_node().is_disabled(), "last of the ranked ones");
+    // The music built-in's details: where it connects and its lyrics settings (online off).
+    h.get_by_label(&s::connects_to(&["lrclib.net".into()]));
+    h.get_by_label("Letras en línea (lrclib.net)");
     click(&mut h, &s::list_item(None, "clock", s::STATE_INVALID, false));
     let why = shima_settings::model::entries(f.store(), &env).into_iter().find(|e| e.id == "clock" && !e.builtin).unwrap().manifest.unwrap_err();
     h.get_by_label(&s::invalid_manifest(&why));
+}
+
+#[test]
+fn saving_the_form_writes_only_what_the_user_changed() {
+    let (f, env) = (Fixture::new("changed-only", true), Fake::default());
+    let mut h = f.harness(&env, Some("music"));
+    // The island stores "Activar letras" while the window shows the old value (no focus event:
+    // the island never takes the focus).
+    let mut on = f.store().plugin_settings("music");
+    on.values.insert("lyricsOnline".into(), true.into());
+    f.store().save_plugin_settings("music", &on).unwrap();
+    set_text(&mut h, "Carpeta de letras (.lrc)", "C:\\lrc");
+    click(&mut h, s::SAVE_SETTINGS);
+    let saved = f.store().plugin_settings("music").values;
+    assert_eq!((saved.get("lyricsOnline"), saved.get("lyricsFolder")), (Some(&true.into()), Some(&"C:\\lrc".into())));
+    // The refresh after saving shows it.
+    assert_eq!(h.get_by_label("Letras en línea (lrclib.net)").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
 }

@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{Error, Interface, PCWSTR, Result};
+use windows::core::{Error, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub const TEXT_FAMILY: &str = "Segoe UI";
@@ -159,6 +159,10 @@ impl Painter {
             })?;
             let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
             l.SetTrimming(&trimming, &ellipsis)?;
+            // Japanese text (it has kana): the font fallback then gives its kanji Japanese glyph forms.
+            if shima_core::lyrics::has_kana(text) {
+                l.SetLocaleName(w!("ja-JP"), DWRITE_TEXT_RANGE { startPosition: 0, length: s.len() as u32 })?;
+            }
             Ok(l)
         }
     }

@@ -72,6 +72,17 @@
 #                               3 times leaves no thread behind (Stop token), no focus taken,
 #                               nothing left. The user's sessions get no command and are never
 #                               printed or captured (captures only while the fixture is shown)
+#   ./dev.sh pc-lyrics          build-win + the fixture -> push them, tools/pc_lyrics.ps1, the made-up
+#                               tools/fixture-lyrics.lrc and (from SHIMA_LYRICS_CONTROL in the
+#                               environment or .pc.env: `title|artist|album|seconds`) the track of
+#                               the one live lookup -> in a throwaway SHIMA_DATA_DIR: online lyrics
+#                               off = 0 requests and the page's offer; the .lrc in the lyrics folder
+#                               (settings CLI) advances on the pill, one frame per line, none while
+#                               paused; -0,5/+0,5 s and "Letra equivocada" saved per song; the
+#                               offer's button turns online lyrics on, one LRCLIB lookup (1-3
+#                               requests) finds the control track; online off, a second play of it
+#                               comes from the cache (0 requests). SKIP when the user's music holds
+#                               the island (M1); captures only of the fixture
 #   ./dev.sh pc-plugins         build-win -> pc-stop -> push shima.exe, tools/pc_plugins.ps1 and 6
 #                               plugin folders (hello, hello-crashy = --crash-after 0, hello-hang =
 #                               --hang-after 0, hello-py, hello-flood = hello-py --flood, hello-spam
@@ -158,7 +169,11 @@ pc_env() { local v=${!1:-}; [ -n "$v" ] || v=$(sed -n "s/^$1=//p" .pc.env 2>/dev
 run_tests() { # $1 = step name, rest = env assignments
   local step=$1; shift
   local t0 log; t0=$(now); log="$LOG_DIR/$step.log"
-  env "$@" cargo test --workspace --color never >"$log" 2>&1
+  # shima-settings' kittest harnesses run one at a time: in parallel, one test thread's wgpu
+  # Vulkan calls (lavapipe) raced another's teardown of its EGL instance and the ui binary died
+  # with SIGSEGV in libvulkan's loader (~1 full run in 10; core dump backtrace, F3c).
+  env "$@" cargo test --workspace --exclude shima-settings --color never >"$log" 2>&1 \
+    && env "$@" cargo test -p shima-settings --color never -- --test-threads=1 >>"$log" 2>&1
   local rc=$?
   local passed failed
   passed=$(grep -o '[0-9]* passed' "$log" | awk '{s+=$1} END {print s+0}')
@@ -706,6 +721,78 @@ cmd_pc_music() {
   return $rc
 }
 
+cmd_pc_lyrics() {
+  local T0 t0 out rc=0; T0=$(now)
+  build_win pc-build || return 1
+  t0=$(now)
+  if cargo xwin build --profile $PROFILE --target $TARGET -p shima-smtc-fixture --color never >"$LOG_DIR/xwin-fixture.log" 2>&1; then
+    line PASS pc-build-fixture "shima-smtc-fixture.exe=$(stat -c %s "$TARGET_DIR/$TARGET/$PROFILE/shima-smtc-fixture.exe")" "$t0"
+  else grep -E '^error' -A8 "$LOG_DIR/xwin-fixture.log" | head -40; line FAIL pc-build-fixture "log=$LOG_DIR/xwin-fixture.log" "$t0"; return 1; fi
+  cmd_pc_stop || return 1
+  $PC stop "$PC_SUBDIR\\shima-smtc-fixture.exe" >/dev/null 2>&1
+  # The live lookup's track (`title|artist|album|seconds`) comes from the environment or .pc.env:
+  # never in the repo. Without it that step is skipped.
+  local control files=("$WIN_EXE" "$WIN_SETTINGS_EXE" "$TARGET_DIR/$TARGET/$PROFILE/shima-smtc-fixture.exe" tools/pc_lyrics.ps1 tools/fixture-lyrics.lrc)
+  control=$(pc_env SHIMA_LYRICS_CONTROL)
+  if [ -n "$control" ]; then printf '%s' "$control" >"$LOG_DIR/lyrics-control.txt"; files+=("$LOG_DIR/lyrics-control.txt"); fi
+  pc_push "${files[@]}" || return 1
+  rm -f "$LOG_DIR/lyrics-control.txt"
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_lyrics.ps1"
+  t0=$(now)
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 300 2>&1 | tr -d '\r')
+  local log="$LOG_DIR/pc-lyrics.log"
+  echo "$out" >"$log"
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_SUBDIR\\shima-smtc-fixture.exe" --force 2>&1 | tail -1
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\lyrics-run" --out "$LOG_DIR/lyrics-run-leftover" --remove 2>&1 | tail -1
+    line FAIL pc-lyrics-run "exec timed out; script, fixture, island and data removed log=$log" "$t0"; return 1
+  fi
+  grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-lyrics-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-lyrics-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-lyrics-fixture FIXTURE 'setup=\[OK track 1;OK art on;OK buttons 1 1;OK timeline 10 180;OK play\]'
+  if grep -q '^SKIPPED_ALL' <<<"$out"; then
+    # The user's own music took the island (M1): nothing of the lyrics can be watched.
+    line SKIP pc-lyrics-steps "$(grep -o '^SKIPPED_ALL.*' <<<"$out")" "$(now)"
+  else
+    check pc-lyrics-offer OFFER 'button=True requests=0 online=False'
+    check pc-lyrics-local LOCAL 'set=\[OK set music lyricsFolder island=applied\] found=True lines=90 requests=0'
+    # Lines every 2 s for 6 s: one frame per line change (3, give or take the edges). The user's own
+    # music may take the island (M1); then these can't be watched and are skipped, not faked.
+    if grep -q '^LINES skipped' <<<"$out"; then line SKIP pc-lyrics-lines "$(grep -o '^LINES.*' <<<"$out" | sed 's/^LINES //')" "$(now)"
+    else check pc-lyrics-lines LINES 'try=[1-3] frames_6s=[2-4] animations=0 distinct=[3-4] kana=[3-4] mode=pill'; fi
+    if grep -q '^PAUSED skipped' <<<"$out"; then line SKIP pc-lyrics-paused "$(grep -o '^PAUSED.*' <<<"$out" | sed 's/^PAUSED //')" "$(now)"
+    else check pc-lyrics-paused PAUSED 'frames_3s=0 center_is_title=True'; fi
+    # The click's republish after 8 s without readings: the host's position doesn't jump (> 1 s).
+    if grep -q '^ANCHOR skipped' <<<"$out"; then line SKIP pc-lyrics-anchor "$(grep -o '^ANCHOR.*' <<<"$out" | sed 's/^ANCHOR //')" "$(now)"
+    else check pc-lyrics-anchor ANCHOR 'press=\[ok\] back_ok=True ahead_ok=True waited_s=([89]|[12][0-9])'; fi
+    check pc-lyrics-offset OFFSET 'press=\[ok\] offset_ms=500 saved=True'
+    check pc-lyrics-wrong WRONG 'press=\[ok\] lyrics=False buttons=False saved=True'
+    if grep -q '^ONLINE skipped' <<<"$out"; then line SKIP pc-lyrics-online "$(grep -o '^ONLINE.*' <<<"$out")" "$(now)"
+    else
+      check pc-lyrics-online ONLINE 'meta=True timeline=True shown=True offer=True quiet_before_click=True press=\[ok\] found=True lines=[1-9][0-9]* requests=[1-3] setting=True'
+      check pc-lyrics-cache CACHE 'off=\[OK set music lyricsOnline island=applied\] found=True lines=[1-9][0-9]* requests_delta=0'
+    fi
+  fi
+  check pc-lyrics-quit QUIT 'exited=True'
+  check pc-lyrics-left LEFT 'pids=\[\]'
+  check pc-lyrics-focus FOREGROUND 'taken=False'
+  check pc-lyrics-cleanup CLEANUP 'data_removed=True'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-lyrics-killed "" "$(now)"; rc=1; fi
+  grep '^SKIPPED capture' <<<"$out"
+  t0=$(now)
+  local caps="$CAPTURES/lyrics-$(date +%Y%m%d-%H%M%S)"
+  local copy; copy=$(pc_env SHIMA_CAPTURE_COPY_DIR)
+  local saved; saved=$(python3 tools/mask_capture.py "$log" "$caps" ${copy:+"$copy"} 2>&1)
+  if grep -q '^CAPTURE' <<<"$saved"; then line PASS pc-lyrics-captures "pngs=$(grep -c "^CAPTURE $caps" <<<"$saved") dir=$caps" "$t0"
+  elif grep -q '^SKIPPED_ALL' <<<"$out"; then line SKIP pc-lyrics-captures "nothing of the fixture was shown" "$t0"
+  else echo "$saved"; line FAIL pc-lyrics-captures "" "$t0"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-lyrics "log=$log" "$T0"; else line FAIL pc-lyrics "log=$log" "$T0"; fi
+  return $rc
+}
+
 cmd_pc_show_settings() {
   local T0 t0 out rc=0 pid png; T0=$(now)
   build_win pc-build || return 1
@@ -757,6 +844,7 @@ case "${1:-}" in
   pc-island) cmd_pc_island ;;
   pc-clock) cmd_pc_clock ;;
   pc-music) cmd_pc_music ;;
+  pc-lyrics) cmd_pc_lyrics ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
   pc-measure) shift; cmd_pc_measure "$@" ;;

@@ -27,6 +27,7 @@ use super::render::{pcwstr, wide};
 use crate::builtin::music::{
     self,
     art::Art,
+    lyrics::Show,
     model::{Controls, Shown, Snap},
 };
 use crate::host::{Face, HOST_SOURCE, Health};
@@ -36,12 +37,12 @@ use serde_json::{Value, json};
 use shima_core::alerts::{AlertQueue, Presence};
 use shima_core::fixtures::{all, compose};
 use shima_core::icons;
-use shima_core::layout::{self, BannerState, Ctx, Frame, Prim, Rect};
+use shima_core::layout::{self, BannerState, Ctx, Font, Frame, PAGE_MAX_H, PAGE_MIN_H, Prim, Rect, TextMeasure};
 use shima_core::pill::PillBoard;
 use shima_core::theme::{MIN_CONTRAST, Rgba, Theme};
 use shima_core::time::{Clock, LocalFormat, Plain, civil, civil_ms, parse_iso};
 use shima_core::validate::parse_view;
-use shima_core::view::{AlertSpec, View};
+use shima_core::view::{AlertSpec, Align, LyricLine, TextStyle, View, Weight};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -64,6 +65,11 @@ const MARGIN: f32 = 8.0;
 /// The example plugin's icon: the live cases draw it in its tab.
 const HELLO_SVG: &[u8] = include_bytes!("../../../../examples/hello/icon.svg");
 const NOW: &str = "2026-12-17T14:40:51-05:00";
+/// Made-up lyric lines of the music cases: Japanese (kana and kanji), one too long for the pill.
+const LYRIC_PREV: &str = "星の降る坂道で";
+const LYRIC_JP: &str = "君の名前を呼んだ夜";
+const LYRIC_NEXT: &str = "まだ消えない灯り";
+const LYRIC_LONG: &str = "とても長い歌詞の行がここに続いていてパスティラには収まらないほど長く長く続いていきます";
 /// Locales of the clock cases (their own Windows formats, no user overrides) and how their short
 /// time reads at [`NOW`]: starts with, ends with (the space before `PM` may be a narrow one).
 const CLOCK_12H: &str = "en-US";
@@ -376,7 +382,8 @@ impl LiveWorld {
         let mut views = vec![hello, other, crate::builtin::clock::view(true)];
         // The music built-in's own views, its art made by its real pipeline from a 16:9 picture.
         let art = Art::new()?.uri(&test_bmp());
-        let long = "夜に駆ける ・ とても長いタイトルのテストです ・ もう一度 夜に駆ける ・ さらに続くタイトル";
+        let art_lyrics = art.clone().ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        let long = "星の降る坂道 ・ とても長いタイトルのテストです ・ もう一度 星の降る坂道 ・ さらに続くタイトル";
         for (art, title, duration_ms, rate, playing) in [
             (art.clone(), "Shima Test 1", 180_000, 1.0, true),
             (None, "Shima Test 2", 180_000, 1.0, true),
@@ -400,7 +407,35 @@ impl LiveWorld {
                 ..Snap::default()
             };
             let shown = Shown { snap, epoch: 1, pos_ms: 30_000, at_ms: 0, paused_since: (!playing).then_some(0), stale_anchor: None };
-            views.push(live_view(serde_json::to_value(music::view(Some(&shown), true, true)).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?)?);
+            views.push(live_view(
+                serde_json::to_value(music::view(Some(&shown), 0, true, true, Show::None)).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?,
+            )?);
+        }
+        // Lyrics at 0:30 (made-up lines): Japanese on the pill and the page, a line too long for the
+        // pill, an instrumental gap (the title is back), and the online offer.
+        let at = |t_ms: u32, text: &str| LyricLine { t_ms, text: text.into() };
+        let jp = [at(25_000, LYRIC_PREV), at(29_000, LYRIC_JP), at(33_000, LYRIC_NEXT), at(37_000, "Shima Test line four")];
+        let long = [at(25_000, LYRIC_PREV), at(29_000, LYRIC_LONG), at(33_000, LYRIC_NEXT)];
+        let gap = [at(10_000, LYRIC_PREV), at(50_000, LYRIC_NEXT)];
+        let snap = Snap {
+            key: 1,
+            app: "Shima.SmtcFixture".into(),
+            title: "Shima Test 1".into(),
+            artist: "Fixture - Topic".into(),
+            playing: true,
+            rate: 1.0,
+            duration_ms: 180_000,
+            art: Some(art_lyrics.clone()),
+            ..Snap::default()
+        };
+        let shown = Shown { snap, epoch: 1, pos_ms: 30_000, at_ms: 0, paused_since: None, stale_anchor: None };
+        for show in [
+            Show::Lines { lines: &jp, offset_ms: 0, pill: true, track: 1 },
+            Show::Lines { lines: &long, offset_ms: 0, pill: true, track: 1 },
+            Show::Lines { lines: &gap, offset_ms: 0, pill: true, track: 1 },
+            Show::Offer { track: 1 },
+        ] {
+            views.push(live_view(serde_json::to_value(music::view(Some(&shown), 0, true, true, show)).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?)?);
         }
         Ok(LiveWorld { views, svg: Arc::from(HELLO_SVG) })
     }
@@ -430,7 +465,7 @@ enum Cast {
     Demo,
     Clock(&'static str),
     /// Only the clock and the music built-in, with its view number `n` (art, no art, no
-    /// timeline, a long CJK title, 1.5x, paused).
+    /// timeline, a long CJK title, 1.5x, paused; lyrics: Japanese, a long line, a gap, the offer).
     Music(usize),
     Nobody,
 }
@@ -514,7 +549,24 @@ fn live_cases() -> Vec<LiveCase> {
         // 10 s after the view at 1.5x: 0:30 + 0:15 = 0:45.
         LiveCase { name: "live-page-music-rate", ui: page("music"), age_ms: 10_000, alerts: vec![], cast: Cast::Music(4) },
         LiveCase { name: "live-pill-music-paused", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(5) },
+        LiveCase { name: "live-pill-music-lyrics", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(6) },
+        LiveCase { name: "live-page-music-lyrics", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(6) },
+        LiveCase { name: "live-pill-music-lyrics-long", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(7) },
+        LiveCase { name: "live-page-music-lyrics-long", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(7) },
+        LiveCase { name: "live-pill-music-lyrics-gap", ui: Ui::default(), age_ms: 0, alerts: vec![], cast: Cast::Music(8) },
+        LiveCase { name: "live-page-music-lyrics-gap", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(8) },
+        LiveCase { name: "live-page-music-offer", ui: page("music"), age_ms: 0, alerts: vec![], cast: Cast::Music(9) },
     ]
+}
+
+/// The DirectWrite locale the painter gives `text` (its first character).
+fn locale_of(painter: &Painter, text: &str) -> String {
+    let Ok(l) = painter.text_layout(text, Font::of(TextStyle::Body, Weight::Semibold), 200.0, 40.0, false, Align::Start) else { return String::new() };
+    let mut name = [0u16; 32];
+    match unsafe { l.GetLocaleName(0, &mut name, None) } {
+        Ok(()) => String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned(),
+        Err(e) => format!("error {e}"),
+    }
 }
 
 /// Compose a live case with `crate::ui`, as the island does.
@@ -618,14 +670,31 @@ fn run_inner(out: &Path) -> Result<bool> {
                 let images = frame.prims.iter().filter(|p| matches!(p, Prim::Image { .. })).count();
                 let pause = icons::codepoint("Pause");
                 let paused = frame.prims.iter().any(|p| matches!(p, Prim::Glyph { cp, .. } if Some(*cp) == pause));
+                // Lyrics: the line being sung on the pill (the title in a gap), marked ja-JP when it has
+                // kana, cut with an ellipsis when too long; on the page the lines around it, the page
+                // inside its height range; the offer's button.
+                let center = frame.boxes.iter().find(|b| b.id == "pill/center").and_then(|b| b.label.clone()).unwrap_or_default();
+                let locale = locale_of(&painter, &center);
+                let ja = locale.eq_ignore_ascii_case("ja-JP");
+                let cut = painter.measure(&center, Font::of(TextStyle::Body, Weight::Semibold), frame.slots.last().map_or(0.0, |r| r.w), 1).truncated;
+                let page_ok = frame.h >= PAGE_MIN_H && frame.h <= PAGE_MAX_H && !frame.overflow;
+                let lyric_buttons = ["lyrics-later", "lyrics-earlier", "lyrics-wrong"].iter().all(|id| frame.boxes.iter().any(|b| b.id == *id));
                 let pass = match (c.name, i) {
                     ("live-page-music-rate", _) => texts.contains(&"0:45"),
                     ("live-pill-music-paused", _) => images == 1 && paused,
+                    ("live-pill-music-lyrics", _) => center == LYRIC_JP && ja && frame.next_change == Some(parse_iso(NOW).unwrap_or_default() + 3_000),
+                    ("live-page-music-lyrics", _) => [LYRIC_PREV, LYRIC_JP, LYRIC_NEXT].iter().all(|l| texts.contains(l)) && page_ok && lyric_buttons,
+                    ("live-pill-music-lyrics-long", _) => center == LYRIC_LONG && cut,
+                    ("live-page-music-lyrics-long", _) => texts.contains(&LYRIC_LONG) && page_ok,
+                    ("live-pill-music-lyrics-gap", _) => center == "Shima Test 1" && frame.next_change == Some(parse_iso(NOW).unwrap_or_default() + 20_000),
+                    ("live-page-music-lyrics-gap", _) => texts.contains(&"…") && texts.contains(&LYRIC_PREV) && texts.contains(&LYRIC_NEXT) && page_ok,
+                    ("live-page-music-offer", _) => frame.boxes.iter().any(|b| b.id == "lyrics-enable") && page_ok,
                     (_, 1) => images == 0,
                     (_, 2) if c.ui.expanded => !texts.contains(&"0:30"),
                     _ => images == 1,
                 } && (c.ui.expanded || paused == (i == 5));
-                music_reads.push(json!({"case": c.name, "images": images, "pause_glyph": paused, "pass": pass}));
+                music_reads
+                    .push(json!({"case": c.name, "images": images, "pause_glyph": paused, "center_locale": locale, "center_cut": cut, "page_h": frame.h, "pass": pass}));
             }
         }
     }

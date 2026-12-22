@@ -22,6 +22,7 @@ pub const MAX_COMMAND_LINE: usize = 32_767;
 const PROGRAM_RESERVE: usize = 260;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 const MAX_SCHEMES: usize = 16;
+const MAX_HOSTS: usize = 16;
 /// Permissions a manifest may declare. The host enforces `alerts`, `secrets` and `secrets.write`;
 /// the others are consented now and enforced by the phases that add their methods (`network` and
 /// `files.*` are declarative only: a native process can't be held to them).
@@ -113,6 +114,9 @@ pub struct Manifest {
     pub activation: Activation,
     pub permissions: Vec<String>,
     pub uri_schemes: Vec<String>,
+    /// `network.hosts`: where the plugin says it connects (declarative, like `network`; shown in
+    /// shima-settings and the consent dialog).
+    pub network_hosts: Vec<String>,
     pub limits: Limits,
     pub settings: Schema,
 }
@@ -139,7 +143,7 @@ impl Manifest {
             v
         };
         let l = self.limits;
-        let canonical = json!({
+        let mut canonical = json!({
             "id": self.id,
             "program": self.entry.program.as_str().replace('\\', "/"),
             "args": self.entry.args,
@@ -148,6 +152,10 @@ impl Manifest {
             "limits": [l.memory_mb, l.cpu_percent, l.processes],
             "secrets": sorted(&self.settings.secret_keys().map(String::from).collect::<Vec<_>>()),
         });
+        // Only when declared: manifests without hosts keep the hash (and the consent) they had.
+        if !self.network_hosts.is_empty() {
+            canonical["networkHosts"] = sorted(&self.network_hosts).into();
+        }
         sha256_hex(canonical.to_string().as_bytes())
     }
 }
@@ -185,9 +193,28 @@ struct Raw {
     #[serde(default)]
     uri_schemes: Vec<String>,
     #[serde(default)]
+    network: Option<RawNetwork>,
+    #[serde(default)]
     limits: RawLimits,
     #[serde(default)]
     settings: Option<SchemaDoc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNetwork {
+    hosts: Vec<String>,
+}
+
+/// A bare DNS name (`api.example.org`): no scheme, port, path or wildcard, and no IPv4 address
+/// (a numeric last label; no top-level domain is all digits).
+fn host_ok(h: &str) -> bool {
+    h.len() <= 253
+        && h.split('.').count() >= 2
+        && !h.rsplit('.').next().is_some_and(|tld| tld.bytes().all(|c| c.is_ascii_digit()))
+        && h.split('.').all(|l| {
+            (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
 }
 
 fn startup() -> Activation {
@@ -361,6 +388,10 @@ fn parse_as(bytes: &[u8], host_version: &str, builtin: bool) -> Result<Manifest,
     if r.uri_schemes.len() > MAX_SCHEMES || r.uri_schemes.iter().any(|s| !scheme_allowed(s)) {
         return bad("uriSchemes: up to 16 custom schemes (no http(s), file, ms-*, shell, ...)".into());
     }
+    let network_hosts = r.network.map(|n| n.hosts).unwrap_or_default();
+    if network_hosts.len() > MAX_HOSTS || !network_hosts.iter().all(|h| host_ok(h)) || (!network_hosts.is_empty() && !r.permissions.iter().any(|p| p == "network")) {
+        return bad(format!("network.hosts: up to {MAX_HOSTS} lowercase DNS names (no scheme, port or path), with the network permission"));
+    }
     let (d, max) = (Limits::DEFAULT, Limits::MAX);
     let limits = Limits {
         memory_mb: r.limits.memory_mb.unwrap_or(d.memory_mb),
@@ -385,6 +416,7 @@ fn parse_as(bytes: &[u8], host_version: &str, builtin: bool) -> Result<Manifest,
         activation: r.activation,
         permissions: r.permissions,
         uri_schemes: r.uri_schemes,
+        network_hosts,
         limits,
         settings,
     })
@@ -439,6 +471,7 @@ mod tests {
             ("limits", json!({"cpuPercent": 0})),
             ("settings", json!({"type": "object", "properties": {"token": {"type": "string", "writeOnly": true}}})),
             ("permissions", json!(["secrets.write"])),
+            ("network", json!({"hosts": ["lrclib.net"]})),
             ("unknownField", json!(true)),
         ] {
             let mut m = base.clone();
@@ -469,6 +502,17 @@ mod tests {
             let mut m = base.clone();
             m[field] = value;
             assert_ne!(hash(&m), h, "{field}");
+        }
+        // Declared hosts need the network permission, are bare DNS names, and count in the hash.
+        let mut net = base.clone();
+        net["permissions"] = json!(["alerts", "secrets", "network"]);
+        let without = hash(&net);
+        net["network"] = json!({"hosts": ["api.example.org"]});
+        assert_ne!(hash(&net), without);
+        assert_eq!(parse(net.to_string().as_bytes(), "0.1.0").unwrap().network_hosts, ["api.example.org"]);
+        for bad in ["https://api.example.org", "example.org:443", "*.example.org", "Example.org", "localhost", "10.0.0.1", "example.123"] {
+            net["network"] = json!({"hosts": [bad]});
+            assert!(parse(net.to_string().as_bytes(), "0.1.0").is_err(), "{bad}");
         }
     }
 

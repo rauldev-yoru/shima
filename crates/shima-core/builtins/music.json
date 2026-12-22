@@ -1,8 +1,17 @@
 {
  "id": "music",
  "name": "Música",
- "description": "La canción que suena en Windows (controles multimedia del sistema): carátula y título en la pastilla, progreso y controles en su página. Solo lee las sesiones de Windows; nada sale de la PC.",
+ "description": "La canción que suena en Windows (controles multimedia del sistema): carátula y título en la pastilla, progreso y controles en su página. Letras sincronizadas desde una carpeta de archivos .lrc o, solo si lo activas, desde lrclib.net.",
  "shimaApi": 1,
  "entry": "builtin",
- "permissions": ["media"]
+ "permissions": ["media", "network"],
+ "network": {"hosts": ["lrclib.net"]},
+ "settings": {
+  "type": "object",
+  "properties": {
+   "lyricsOnline": {"type": "boolean", "title": "Letras en línea (lrclib.net)", "description": "Busca la letra sincronizada de lo que suena en lrclib.net: envía título, artista, álbum y duración, y tu IP. Apagado, nada sale de tu PC.", "default": false},
+   "lyricsInPill": {"type": "boolean", "title": "Letras en la pastilla", "description": "La línea que se canta reemplaza al título en la pastilla.", "default": true},
+   "lyricsFolder": {"type": "string", "title": "Carpeta de letras (.lrc)", "description": "Archivos «Artista - Título.lrc». Tienen prioridad sobre lrclib.net.", "maxLength": 1024}
+  }
+ }
 }

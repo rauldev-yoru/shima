@@ -492,6 +492,7 @@ impl App {
                     Presence::QuietTime => "quiet",
                     Presence::Busy => "busy",
                 },
+                lyrics_requests: crate::builtin::music::lyrics_requests(),
             };
         }
     }

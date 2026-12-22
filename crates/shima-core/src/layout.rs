@@ -4,6 +4,7 @@
 
 use crate::alerts::MuteFor;
 use crate::icons;
+use crate::lyrics;
 use crate::theme::{Rgba, Theme, contrast, font_size, gap};
 use crate::time::{self, Clock, Lang, LocalFormat};
 use crate::validate::{MAX_RATE, MIN_RATE};
@@ -21,6 +22,8 @@ pub const BANNER_W: f32 = 340.0;
 pub const BANNER_H: f32 = 48.0;
 pub const BANNER_EXPANDED_H: f32 = 96.0;
 const PAD: f32 = 16.0;
+/// Measured for a lyric row's height: Latin, kanji and kana, so a fallback font's taller line fits.
+const LINE_SAMPLE: &str = "Ag漢あ";
 const ROW_H: f32 = 36.0;
 const TAB_H: f32 = 28.0;
 const BODY_TOP: f32 = 48.0;
@@ -813,30 +816,93 @@ impl<'a> Builder<'a> {
                 ty += m.h;
             }
         }
-        let Some(dur) = np.duration_s else { return (ty - y).max(48.0) };
+        let mut h = (ty - y).max(48.0);
+        if let Some(dur) = np.duration_s {
+            let (ms, rate) = self.playback(np);
+            let pos = ms as f64 / 1000.0;
+            if np.playing && pos < dur {
+                // The shown second turns over after (1000 - ms % 1000) media ms.
+                self.next(Some(self.after_media(1000 - ms.rem_euclid(1000), rate)));
+            }
+            let font = Font::of(TextStyle::Caption, Weight::Regular);
+            let cy = y + 62.0;
+            let lw = self.line((x, cy, 40.0), &mmss(pos), font, Align::Start, th.tertiary);
+            let total = mmss(dur);
+            let rw = self.measure(&total, font, 40.0, 1).w;
+            self.line((x + w - rw, cy, rw), &total, font, Align::Start, th.tertiary);
+            let bar = Rect::new(x + lw + 8.0, cy - 2.0, w - lw - rw - 16.0, 4.0);
+            let p = Progress { value: Some((pos / dur) as f32), tone: Tone::Neutral, label: None, segments: None };
+            self.progress(path, bar, &p);
+            h = 72.0;
+        }
+        if let Some(l) = &np.lyrics {
+            h += 8.0 + self.lyrics(x, y + h + 8.0, w, np, l);
+        }
+        h
+    }
+
+    /// The playback position shown now (ms) and the rate it advances at: `position_s` plus the
+    /// time since the view arrived × rate while playing, never past the duration.
+    fn playback(&self, np: &NowPlaying) -> (i64, f64) {
+        // Clamped again although validated: a view built in-process skips validation, and an
+        // out-of-range rate would put the next frame at infinity (and the sum past i64).
+        let rate = np.rate.filter(|r| r.is_finite()).unwrap_or(1.0).clamp(MIN_RATE, MAX_RATE);
         let mut pos = np.position_s.unwrap_or(0.0);
         if np.playing {
-            // Clamped again although validated: a view built in-process skips validation, and an
-            // out-of-range rate would put the next frame at infinity (and the sum past i64).
-            let rate = np.rate.filter(|r| r.is_finite()).unwrap_or(1.0).clamp(MIN_RATE, MAX_RATE);
             pos += self.ctx.clock.now_ms.saturating_sub(self.ctx.received_ms).max(0) as f64 / 1000.0 * rate;
-            let ms = (pos * 1000.0) as i64;
-            if pos < dur {
-                // The shown second turns over after (1000 - ms % 1000) media ms = that / rate wall ms.
-                self.next(Some(self.ctx.clock.now_ms.saturating_add(((1000 - ms.rem_euclid(1000)) as f64 / rate).ceil() as i64)));
-            }
         }
-        let pos = pos.min(dur);
-        let font = Font::of(TextStyle::Caption, Weight::Regular);
-        let cy = y + 62.0;
-        let lw = self.line((x, cy, 40.0), &mmss(pos), font, Align::Start, th.tertiary);
-        let total = mmss(dur);
-        let rw = self.measure(&total, font, 40.0, 1).w;
-        self.line((x + w - rw, cy, rw), &total, font, Align::Start, th.tertiary);
-        let bar = Rect::new(x + lw + 8.0, cy - 2.0, w - lw - rw - 16.0, 4.0);
-        let p = Progress { value: Some((pos / dur) as f32), tone: Tone::Neutral, label: None, segments: None };
-        self.progress(path, bar, &p);
-        72.0
+        let pos = np.duration_s.map_or(pos, |d| pos.min(d));
+        ((pos * 1000.0) as i64, rate)
+    }
+
+    /// The wall time `media_ms` of playback from now, at `rate`.
+    fn after_media(&self, media_ms: i64, rate: f64) -> i64 {
+        self.ctx.clock.now_ms.saturating_add((media_ms as f64 / rate).ceil() as i64)
+    }
+
+    /// Where `np`'s lyrics are now; while playing, the next frame falls on their next change.
+    fn cue(&mut self, np: &NowPlaying, l: &Lyrics) -> lyrics::Cue {
+        let (ms, rate) = self.playback(np);
+        let media = ms.saturating_add(i64::from(l.offset_ms));
+        let c = lyrics::cue(&l.lines, media);
+        let ended = np.duration_s.is_some_and(|d| ms as f64 >= d * 1000.0);
+        if let Some(n) = c.next_ms.filter(|_| np.playing && !ended) {
+            self.next(Some(self.after_media(n - media, rate)));
+        }
+        c
+    }
+
+    /// The line being sung of the first playing `now_playing` whose lyrics go on the pill.
+    fn sung_line(&mut self, v: &View) -> Option<String> {
+        let (np, l) = lyrics::pill_source(v).filter(|(np, _)| np.playing)?;
+        let c = self.cue(np, l);
+        c.index.filter(|_| c.singing).map(|i| l.lines[i].text.trim().to_owned())
+    }
+
+    /// The page's lyrics: the previous line dimmed, the one being sung (up to two lines, centred
+    /// in a band of two; `…` in a gap) and the next one dimmed. Its height is the same for every
+    /// line, so a line change never resizes the page.
+    fn lyrics(&mut self, x: f32, y: f32, w: f32, np: &NowPlaying, l: &Lyrics) -> f32 {
+        let th = *self.theme();
+        let c = self.cue(np, l);
+        let current = c.index.filter(|_| c.singing).map(|i| l.lines[i].text.trim());
+        let prev = lyrics::sung_near(&l.lines, if c.singing { c.index } else { c.index.map(|i| i + 1) }, true);
+        let next = lyrics::sung_near(&l.lines, c.index, false);
+        let (small, big) = (Font::of(TextStyle::Footnote, Weight::Regular), Font::of(TextStyle::Body, Weight::Semibold));
+        // Line heights with a CJK sample: the fallback fonts' lines are taller than the UI font's.
+        let (sh, bh) = (self.measure(LINE_SAMPLE, small, w, 1).h, self.measure(LINE_SAMPLE, big, w, 1).h);
+        if let Some(p) = prev {
+            self.text(Rect::new(x, y, w, sh), p, small, Align::Start, 1, th.tertiary);
+        }
+        let cy = y + sh + 2.0;
+        let (t, lines, color) = current.map_or(("…", 1, th.tertiary), |t| (t, 2, th.text));
+        let h = self.measure(t, big, w, lines).h.min(2.0 * bh);
+        self.text(Rect::new(x, cy + (2.0 * bh - h) / 2.0, w, h), t, big, Align::Start, lines, color);
+        let ny = cy + 2.0 * bh + 2.0;
+        if let Some(n) = next {
+            self.text(Rect::new(x, ny, w, sh), n, small, Align::Start, 1, th.tertiary);
+        }
+        ny + sh - y
     }
 
     fn stack(&mut self, path: &str, x: f32, y: f32, w: f32, s: &Stack) -> f32 {
@@ -1009,7 +1075,12 @@ pub fn pill(owner: Option<&View>, others: usize, listed: usize, ctx: &Ctx) -> Fr
         left += 34.0;
     }
     if let Some(c) = &p.center {
-        b.slot(c, "pill/center", Rect::new(left, 0.0, right - left, PILL_H));
+        // The line being sung of the owner's lyrics, in place of its center (same box id).
+        let sung = owner.and_then(|v| b.sung_line(v)).map(|text| Node {
+            id: c.id.clone(),
+            kind: Kind::Text(Text { text, style: TextStyle::Body, tone: Tone::Neutral, weight: Weight::Semibold, max_lines: 1, align: Align::Start, max_chars: None }),
+        });
+        b.slot(sung.as_ref().unwrap_or(c), "pill/center", Rect::new(left, 0.0, right - left, PILL_H));
     }
     b.f
 }
@@ -1463,6 +1534,71 @@ mod tests {
         n.rate = Some(1e-300);
         let c = ctx(&th);
         assert_eq!(page_of(&tiny, &c).next_change, Some(c.clock.now_ms + 16_000), "clamped to 1/16x");
+    }
+
+    #[test]
+    fn lyrics_advance_on_the_playback_clock_on_the_pill_and_the_page_with_one_frame_per_line() {
+        let th = Theme::dark();
+        let lines =
+            json!([{"t_ms": 10_000, "text": "primera"}, {"t_ms": 12_000, "text": "segunda"}, {"t_ms": 14_000, "text": "tercera"}, {"t_ms": 40_000, "text": "cuarta"}]);
+        let v = |playing: bool, pill: bool| {
+            view(json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 40, "center": {"type": "text", "text": "Título"}},
+                "pages": [{"id": "a", "title": "A", "body": [{"type": "now_playing", "id": "np1", "title": "Título", "playing": playing, "position_s": 10.5,
+                    "duration_s": 60, "lyrics": {"lines": lines, "offset_ms": 0, "pill": pill}}]}]}))
+        };
+        let center = |f: &Frame| f.boxes.iter().find(|b| b.id == "pill/center").and_then(|b| b.label.clone());
+        let mut c = ctx(&th);
+        // 1.6 s after a view at 0:10.5: "segunda" (from 0:12) is being sung; the next change is "tercera" at 0:14.
+        c.received_ms -= 1_600;
+        let f = pill(Some(&v(true, true)), 0, 0, &c);
+        assert_eq!(center(&f).as_deref(), Some("segunda"));
+        assert_eq!(f.next_change, Some(c.clock.now_ms + 1_900), "the pill draws again only at the next line");
+        // An offset of +500 ms shows the lines half a second earlier.
+        let mut early = v(true, true);
+        let Kind::NowPlaying(np) = &mut early.pages[0].body[0].kind else { panic!() };
+        np.lyrics.as_mut().unwrap().offset_ms = 500;
+        assert_eq!(pill(Some(&early), 0, 0, &c).next_change, Some(c.clock.now_ms + 1_400));
+        // Paused, or the setting off: the title and no frame at all.
+        for (playing, on) in [(false, true), (true, false)] {
+            let f = pill(Some(&v(playing, on)), 0, 0, &c);
+            assert_eq!((center(&f).as_deref(), f.next_change), (Some("Título"), None), "playing={playing} pill={on}");
+        }
+        // 20 s later "tercera" (0:14) is followed by 26 s of music: a gap, the title is back.
+        c.received_ms -= 20_000;
+        let f = pill(Some(&v(true, true)), 0, 0, &c);
+        assert_eq!(center(&f).as_deref(), Some("Título"));
+        assert_eq!(f.next_change, Some(c.clock.now_ms + 7_900), "until \"cuarta\" at 0:40");
+        // The page: previous dimmed, current, next; the same height in a gap as on a line.
+        let texts = |f: &Frame| f.prims.iter().filter_map(|p| if let Prim::Text { text, .. } = p { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+        let gap = page_of(&v(true, true), &c);
+        assert!(texts(&gap).iter().any(|t| t == "tercera") && texts(&gap).iter().any(|t| t == "cuarta") && texts(&gap).iter().any(|t| t == "…"));
+        let mut c = ctx(&th);
+        c.received_ms -= 1_600;
+        let sung = page_of(&v(true, true), &c);
+        let t = texts(&sung);
+        assert!(["primera", "segunda", "tercera"].iter().all(|l| t.iter().any(|x| x == l)));
+        assert_eq!(sung.h, gap.h, "a line change never resizes the page");
+        // The line being sung sits in the middle of its two-row band: no empty row under a short one.
+        let rect_of = |f: &Frame, s: &str| f.prims.iter().find_map(|p| if let Prim::Text { text, rect, .. } = p { (text == s).then_some(*rect) } else { None }).unwrap();
+        for (f, prev, cur, next) in [(&sung, "primera", "segunda", "tercera"), (&gap, "tercera", "…", "cuarta")] {
+            let (p, c, n) = (rect_of(f, prev), rect_of(f, cur), rect_of(f, next));
+            assert!(((c.y - (p.y + p.h)) - (n.y - (c.y + c.h))).abs() < 0.01, "{cur}: {p:?} {c:?} {n:?}");
+        }
+        assert!(sung.h >= PAGE_MIN_H && sung.h < PAGE_MAX_H && !sung.overflow && inside_slots(&sung));
+        assert_eq!(sung.next_change, Some(c.clock.now_ms + 900), "the shown second turns before the next line");
+        // Caps: unsorted, a control character, too long a line, too many lines, too large an offset.
+        let line = |t: u32, text: &str| json!({"t_ms": t, "text": text});
+        let bad = [
+            json!({"lines": [line(2, "b"), line(1, "a")]}),
+            json!({"lines": [line(1, "a\u{7}")]}),
+            json!({"lines": [line(1, &"x".repeat(201))]}),
+            json!({"lines": (0..301).map(|i| line(i, "x")).collect::<Vec<_>>()}),
+            json!({"lines": [], "offset_ms": 30_001}),
+        ];
+        for l in bad {
+            let v = json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "A", "body": [{"type": "now_playing", "title": "t", "lyrics": l}]}]});
+            assert!(parse_view(&serde_json::to_vec(&v).unwrap(), None).is_err(), "{l}");
+        }
     }
 
     #[test]

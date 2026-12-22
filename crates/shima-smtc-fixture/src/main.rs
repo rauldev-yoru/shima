@@ -4,7 +4,8 @@
 //! do) and publishes obviously fake metadata, a generated thumbnail, a timeline and a state, all
 //! scripted line by line on stdin:
 //!
-//! `track <n>` (title "Shima Test <n>", artist "Fixture", album "Shima"), `art on|off|<file>`
+//! `track <n>` (title "Shima Test <n>", artist "Fixture", album "Shima"),
+//! `meta <title>|<artist>|<album>` (any metadata until the next `track`), `art on|off|<file>`
 //! (a thumbnail generated per track, none, or a picture file's bytes as they are, e.g. to measure
 //! the island's decode of a large one), `play`, `pause`, `stop`, `changing`,
 //! `timeline <position s> <duration s>`, `rate <r>`, `buttons <prev 0|1> <next 0|1>`,
@@ -113,13 +114,17 @@ mod win {
         smtc.UpdateTimelineProperties(&tl)
     }
 
-    fn display(smtc: &SystemMediaTransportControls, art: &Art, track: &str) -> Result<()> {
+    /// Title, artist and album set with `meta` (instead of the generated `track` ones).
+    type Meta = Option<[String; 3]>;
+
+    fn display(smtc: &SystemMediaTransportControls, art: &Art, track: &str, meta: &Meta) -> Result<()> {
         let d = smtc.DisplayUpdater()?;
         d.SetType(MediaPlaybackType::Music)?;
         let m = d.MusicProperties()?;
-        m.SetTitle(&HSTRING::from(format!("Shima Test {track}")))?;
-        m.SetArtist(&HSTRING::from("Fixture"))?;
-        m.SetAlbumTitle(&HSTRING::from("Shima"))?;
+        let [title, artist, album] = meta.clone().unwrap_or_else(|| [format!("Shima Test {track}"), "Fixture".into(), "Shima".into()]);
+        m.SetTitle(&HSTRING::from(title))?;
+        m.SetArtist(&HSTRING::from(artist))?;
+        m.SetAlbumTitle(&HSTRING::from(album))?;
         match art {
             Art::Off => d.SetThumbnail(None)?,
             Art::Generated => d.SetThumbnail(&reference(&thumbnail_bmp(track))?)?,
@@ -128,11 +133,19 @@ mod win {
         d.Update()
     }
 
-    fn apply(smtc: &SystemMediaTransportControls, art: &mut Art, track: &mut String, d: &mut TimeSpan, line: &str) -> Result<()> {
+    fn apply(smtc: &SystemMediaTransportControls, art: &mut Art, (track, meta): (&mut String, &mut Meta), d: &mut TimeSpan, line: &str) -> Result<()> {
         let mut it = line.split_whitespace();
         let bad = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
+        if let Some(rest) = line.trim().strip_prefix("meta ") {
+            let parts: Vec<String> = rest.split('|').map(|p| p.trim().to_owned()).collect();
+            *meta = Some(<[String; 3]>::try_from(parts).map_err(|_| bad())?);
+            return display(smtc, art, track, meta);
+        }
         match (it.next(), it.next(), it.next()) {
-            (Some("track"), Some(n), None) => *track = n.to_owned(),
+            (Some("track"), Some(n), None) => {
+                *track = n.to_owned();
+                *meta = None;
+            }
             (Some("art"), Some("on"), None) => *art = Art::Generated,
             (Some("art"), Some("off"), None) => *art = Art::Off,
             (Some("art"), Some(path), None) => *art = Art::File(std::fs::read(path).map_err(|_| bad())?),
@@ -153,14 +166,15 @@ mod win {
                 let gap: u64 = gap.parse().ok().filter(|g| *g <= 5_000).ok_or_else(bad)?;
                 smtc.SetPlaybackStatus(MediaPlaybackStatus::Changing)?;
                 *track = n.to_owned();
-                display(smtc, art, track)?;
+                *meta = None;
+                display(smtc, art, track, meta)?;
                 timeline(smtc, TimeSpan { Duration: 0 }, *d)?;
                 std::thread::sleep(std::time::Duration::from_millis(gap));
                 return smtc.SetPlaybackStatus(MediaPlaybackStatus::Playing);
             }
             _ => return Err(bad()),
         }
-        display(smtc, art, track)
+        display(smtc, art, track, meta)
     }
 
     pub fn run() -> i32 {
@@ -212,7 +226,7 @@ mod win {
                 let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_APP_LINE, WPARAM(0), LPARAM(0));
             });
             say(&format!("READY pid={} aumid={AUMID}", std::process::id()));
-            let (mut art, mut track, mut duration) = (Art::Off, "1".to_owned(), TimeSpan { Duration: 0 });
+            let (mut art, mut track, mut meta, mut duration) = (Art::Off, "1".to_owned(), None, TimeSpan { Duration: 0 });
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 if msg.message == WM_APP_LINE {
@@ -223,7 +237,7 @@ mod win {
                             let _ = DestroyWindow(hwnd);
                             return Ok(0);
                         }
-                        match apply(&smtc, &mut art, &mut track, &mut duration, &line) {
+                        match apply(&smtc, &mut art, (&mut track, &mut meta), &mut duration, &line) {
                             Ok(()) => say(&format!("OK {}", line.trim())),
                             Err(e) => say(&format!("ERR {} {:#010x}", line.trim(), e.code().0)),
                         }

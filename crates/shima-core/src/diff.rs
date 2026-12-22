@@ -88,7 +88,9 @@ pub fn diff(old: Option<&View>, new: &View) -> Dirty {
         let (pages, nodes) = (new.pages.iter().map(|p| p.id.clone()).collect(), index(new).into_keys().collect());
         return Dirty { pill: new.pill.is_some(), pill_nodes: changed_pill_nodes(None, new.pill.as_ref()), pages, nodes };
     };
-    let mut d = Dirty { pill: old.pill != new.pill, pill_nodes: changed_pill_nodes(old.pill.as_ref(), new.pill.as_ref()), ..Default::default() };
+    // The pill also shows the line being sung of a `now_playing` on a page (`lyrics.pill`).
+    let lyrics_moved = new.pill.is_some() && crate::lyrics::pill_source(old) != crate::lyrics::pill_source(new);
+    let mut d = Dirty { pill: old.pill != new.pill || lyrics_moved, pill_nodes: changed_pill_nodes(old.pill.as_ref(), new.pill.as_ref()), ..Default::default() };
     let header = |v: &View| v.pages.iter().map(|p| (p.id.clone(), p.title.clone(), p.icon.clone(), p.attention)).collect::<Vec<_>>();
     if header(old) != header(new) {
         // The tab row is drawn on every page.
@@ -163,6 +165,18 @@ mod tests {
                     {"type": "text", "id": "ram", "text": ram}, {"type": "text", "id": "cpu", "text": "1%"}]}]},
                 {"id": "b", "title": "B", "body": [{"type": "text", "text": "static"}]}]});
         parse_view(&serde_json::to_vec(&j).unwrap(), None).unwrap().view
+    }
+
+    #[test]
+    fn lyrics_that_go_on_the_pill_make_it_dirty_and_page_only_ones_do_not() {
+        let with = |lines: serde_json::Value, pill: bool| {
+            let j = json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 40, "center": {"type": "text", "text": "t"}},
+                "pages": [{"id": "m", "title": "M", "body": [{"type": "now_playing", "title": "t", "playing": true, "lyrics": {"lines": lines, "pill": pill}}]}]});
+            parse_view(&serde_json::to_vec(&j).unwrap(), None).unwrap().view
+        };
+        let (none, some) = (json!([]), json!([{"t_ms": 1000, "text": "una"}]));
+        assert!(diff(Some(&with(none.clone(), true)), &with(some.clone(), true)).needs_frame(Visible::Pill), "the pill shows the line now");
+        assert!(!diff(Some(&with(none, false)), &with(some, false)).needs_frame(Visible::Pill), "page only");
     }
 
     #[test]

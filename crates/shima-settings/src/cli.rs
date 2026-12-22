@@ -102,7 +102,7 @@ pub fn run(a: &Args, env: &dyn Env, stdin: impl BufRead) -> (i32, String) {
             };
             (format!("approve {id} hash={}", shown.as_deref().unwrap_or("-")), shown.and_then(|h| model::approve(&store, env, id, &h)))
         }
-        Cmd::Set { id, key, value } => (format!("set {id} {key}"), manifest(id).and_then(|m| model::set_value(&store, env, &m, key, value))),
+        Cmd::Set { id, key, value } => (format!("set {id} {key}"), model::configurable(&store, id).and_then(|m| model::set_value(&store, env, &m, key, value))),
         Cmd::SetSecret { id, key } => {
             let line = stdin.lines().next().and_then(Result::ok).unwrap_or_default();
             let value = line.trim_end_matches('\r');

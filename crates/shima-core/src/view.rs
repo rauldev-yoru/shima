@@ -415,8 +415,13 @@ pub struct NowPlaying {
     /// Playback speed the host advances `position_s` with while `playing` (default 1).
     #[serde(default)]
     pub rate: Option<f64>,
+    /// One line shown under the artist, as sent (the simple mode: the plugin updates it).
     #[serde(default)]
     pub lyric_line: Option<String>,
+    /// Synced lyrics the host advances itself, on the same clock as `position_s` (see
+    /// [`crate::lyrics`]): one frame per line change, none while paused.
+    #[serde(default)]
+    pub lyrics: Option<Lyrics>,
     /// `command` ids sent back to the plugin by the transport buttons.
     #[serde(default)]
     pub prev: Option<String>,
@@ -424,6 +429,26 @@ pub struct NowPlaying {
     pub toggle: Option<String>,
     #[serde(default)]
     pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Lyrics {
+    /// Sorted by `t_ms`; an empty `text` marks an instrumental part.
+    pub lines: Vec<LyricLine>,
+    /// Added to the playback position before a line is picked: > 0 shows the lines earlier.
+    #[serde(default)]
+    pub offset_ms: i32,
+    /// While playing, the line being sung replaces the plugin's pill `center` (when this view owns
+    /// the pill); gaps and pauses show the `center` again.
+    #[serde(default)]
+    pub pill: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct LyricLine {
+    /// Where the line starts, in ms of the track.
+    pub t_ms: u32,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

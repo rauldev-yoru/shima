@@ -264,6 +264,11 @@ pub fn installed(store: &Store, id: &str) -> Result<Manifest, Refused> {
     store.find(id).ok_or_else(|| Refused::NotInstalled(id.into()))?.manifest.map_err(Refused::BadManifest)
 }
 
+/// A plugin whose settings the user can change: a built-in, else an installed one.
+pub fn configurable(store: &Store, id: &str) -> Result<Manifest, Refused> {
+    builtin::manifests().into_iter().find(|m| m.id == id).map_or_else(|| installed(store, id), Ok)
+}
+
 /// Approve the plugin, only if its manifest is still the one the consent dialog showed (its
 /// `consent_hash`): the window doesn't poll, so the dialog may be hours old. Bound to the folder
 /// as it is now (a reinstalled folder asks again).
@@ -338,7 +343,8 @@ pub fn drafts(m: &Manifest, s: &PluginSettings) -> Vec<(String, Draft)> {
     m.settings.fields.iter().filter(|f| f.kind != Kind::Secret).map(|f| (f.key.clone(), draft_of(f, s.values.get(&f.key).or(f.default.as_ref())))).collect()
 }
 
-/// Validate the whole form and save it (mutes are kept); nothing is saved on any error.
+/// Validate `form` (the window passes only the fields the user changed) over the settings on disk
+/// and save the result (mutes and the other keys are kept); nothing is saved on any error.
 pub fn save_settings(store: &Store, env: &dyn Env, m: &Manifest, form: &[(String, Draft)]) -> Done {
     let mut s = store.plugin_settings(&m.id);
     let mut errors = Vec::new();

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// Plugin -> host methods the session hands to its owner. Every other method gets
 /// `MethodNotFound` (later phases add theirs here).
-pub const HOST_METHODS: [&str; 6] = ["ui/update", "alert/raise", "alert/clear", "secrets/get", "secrets/set", "log"];
+pub const HOST_METHODS: [&str; 7] = ["ui/update", "alert/raise", "alert/clear", "secrets/get", "secrets/set", "settings/set", "log"];
 /// Consecutive unanswered pings before the plugin counts as hung.
 pub const PING_FAILURES: u32 = 3;
 /// Oversized lines tolerated before the plugin is restarted.

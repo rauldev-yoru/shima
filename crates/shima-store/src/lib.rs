@@ -25,6 +25,7 @@ pub mod testing;
 pub mod winio;
 
 use serde_json::Value;
+use shima_core::builtin::is_builtin;
 use shima_core::consent::{ConsentFile, SchemeFile};
 use shima_core::manifest::{self, Manifest, id_ok};
 use shima_core::settings::{FieldError, IslandSettings, Kind, PluginSettings};
@@ -115,7 +116,7 @@ pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Write through a unique sibling temp file (synced) and a rename, so a reader never sees half
 /// a file, not even after a power cut.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -221,6 +222,8 @@ impl Store {
 
     /// Consent, secrets or settings of plugins whose folder is gone, by id. They are ignored
     /// (a plugin installed again under the id starts Pending) and kept until [`Self::forget`].
+    /// Built-ins have no folder but are never orphans: "Limpiar" must not delete their settings
+    /// or data.
     pub fn orphans(&self) -> Vec<Orphan> {
         let mut found: BTreeMap<String, Orphan> = BTreeMap::new();
         let mut mark = |id: String, set: fn(&mut Orphan)| set(found.entry(id.clone()).or_insert_with(|| Orphan { id, ..Orphan::default() }));
@@ -233,14 +236,15 @@ impl Store {
         for id in id_dirs(&self.roaming.join("plugins")) {
             mark(id, |o| o.settings = true);
         }
-        found.into_values().filter(|o| !self.plugins_dir().join(&o.id).exists()).collect()
+        found.into_values().filter(|o| !is_builtin(&o.id) && !self.plugins_dir().join(&o.id).exists()).collect()
     }
 
     /// The user's "Limpiar" on an orphan: its consent record, secrets, settings and data go.
-    /// Refused once a folder of that id exists again (that plugin's records are not orphans).
+    /// Refused once a folder of that id exists again (that plugin's records are not orphans) and
+    /// for a built-in's id.
     pub fn forget(&self, id: &str) -> io::Result<()> {
-        if !id_ok(id) || self.plugins_dir().join(id).exists() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{id} is installed")));
+        if !id_ok(id) || is_builtin(id) || self.plugins_dir().join(id).exists() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{id} is installed or built in")));
         }
         let mut c = self.consent();
         if c.plugins.contains_key(id) {
@@ -379,5 +383,19 @@ mod tests {
         assert!(t.store.orphans().is_empty() && !t.store.secrets("demo").has("token") && !t.store.roaming.join("plugins/demo").exists());
         let leftovers: Vec<_> = std::fs::read_dir(&t.store.local).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
         assert!(leftovers.is_empty(), "atomic writes leave no temp file");
+    }
+
+    #[test]
+    fn a_built_in_is_never_an_orphan_and_its_data_is_never_cleared() {
+        let t = TempStore::new("builtin-orphans");
+        let mut s = PluginSettings::default();
+        s.values.insert("lyricsOnline".into(), true.into());
+        t.store.save_plugin_settings("music", &s).unwrap();
+        let data = t.store.plugin_data_dir("music").unwrap();
+        std::fs::write(data.join("lyrics.json"), "{}").unwrap();
+        t.store.save_plugin_settings("clock", &PluginSettings::default()).unwrap();
+        assert!(t.store.orphans().is_empty(), "no folder under plugins, still not an orphan");
+        assert!(t.store.forget("music").is_err() && t.store.forget("clock").is_err());
+        assert!(t.store.plugin_settings("music").values["lyricsOnline"] == true && data.join("lyrics.json").exists());
     }
 }

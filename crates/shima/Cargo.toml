@@ -21,6 +21,8 @@ shima-store = { path = "../shima-store" }
 # The built-in plugins are SDK plugins served in-process.
 shima-plugin = { path = "../shima-plugin" }
 serde_json.workspace = true
+# The music built-in's lyrics: LRCLIB answers, its cache and per-song choices.
+serde.workspace = true
 
 # The std::process stand-in backend: non-blocking plugin stdin (fcntl/poll).
 [target.'cfg(not(windows))'.dependencies]
@@ -41,6 +43,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Globalization",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

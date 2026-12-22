@@ -613,7 +613,7 @@ mod tests {
         let mut m = Model::new(300_000);
         m.read(&reading(vec![snap(1, false)], None), 0, 0);
         assert!(m.shown.is_some() && !m.claims(0) && m.due().is_none());
-        assert!(super::super::view(m.shown.as_ref(), m.claims(0), true).pill.is_none());
+        assert!(super::super::view(m.shown.as_ref(), 0, m.claims(0), true, super::super::lyrics::Show::None).pill.is_none());
         // A switch to a session that was paused all along: no pill either.
         let mut m = Model::new(300_000);
         m.read(&reading(vec![snap(1, true), snap(2, false)], Some(2)), 0, 0);
@@ -750,8 +750,8 @@ mod tests {
         assert_eq!(clean_artist("Artist - Topic"), "Artist");
         assert_eq!(clean_artist("Artist - Topical"), "Artist - Topical");
         let apple = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
-        assert_eq!(artist_and_album(apple, "Queen \u{2014} Jazz", ""), ("Queen".into(), "Jazz".into()));
+        assert_eq!(artist_and_album(apple, "Kumo \u{2014} Sora", ""), ("Kumo".into(), "Sora".into()));
         assert_eq!(artist_and_album(apple, "AC-DC", ""), ("AC-DC".into(), String::new()));
-        assert_eq!(artist_and_album("Spotify.exe", "Queen \u{2014} Jazz", ""), ("Queen \u{2014} Jazz".into(), String::new()));
+        assert_eq!(artist_and_album("Spotify.exe", "Kumo \u{2014} Sora", ""), ("Kumo \u{2014} Sora".into(), String::new()));
     }
 }

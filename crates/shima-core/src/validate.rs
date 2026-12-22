@@ -28,6 +28,12 @@ pub const MAX_ID_BYTES: usize = 128;
 /// keeps the host's "next shown second" (1000 ms / rate) a few seconds away, not at infinity.
 pub const MIN_RATE: f64 = 1.0 / 16.0;
 pub const MAX_RATE: f64 = 16.0;
+/// `now_playing.lyrics`: lines, the whole object as JSON (room for art beside it in a view), one
+/// line's text and the offset.
+pub const MAX_LYRIC_LINES: usize = 300;
+pub const MAX_LYRICS_BYTES: usize = 16 * 1024;
+pub const MAX_LYRIC_TEXT_BYTES: usize = 200;
+pub const MAX_LYRICS_OFFSET_MS: u32 = 30_000;
 const BADGE_MAX_CHARS: usize = 4;
 const RING_MAX_CHARS: usize = 6;
 /// Schemes that hand control to the shell, a browser context, a help/archive viewer or a remote
@@ -98,7 +104,7 @@ impl fmt::Display for Invalid {
             Invalid::TooManyRows(p) => write!(f, "page {p}: more than {MAX_ROWS_PER_PAGE} rows"),
             Invalid::TooManyButtons(p) => write!(f, "page {p}: more than {MAX_BUTTONS_PER_PAGE} buttons"),
             Invalid::TooManyItems(at) => write!(f, "{at}: too many items"),
-            Invalid::TextTooLong(at) => write!(f, "{at}: text too long"),
+            Invalid::TextTooLong(at) => write!(f, "{at}: text too long (caps count UTF-8 bytes)"),
             Invalid::MissingLabel(at) => write!(f, "{at}: needs an accessible label"),
             Invalid::MissingId(at) => write!(f, "{at}: needs an id"),
             Invalid::DuplicateId(id) => write!(f, "duplicate id {id:?}"),
@@ -284,6 +290,22 @@ fn image_dims(b: &[u8]) -> Option<(u32, u32)> {
         i += 2 + len;
     }
     None
+}
+
+/// Lyrics within their caps: sorted, plain single-line text, a bounded offset.
+fn lyrics_ok(at: &str, l: &Lyrics) -> Result<(), Invalid> {
+    // Bytes, like every text cap of the host (JSON Schema's `maxLength` counts characters: the
+    // schema says so for this field).
+    if let Some(i) = l.lines.iter().position(|x| x.text.len() > MAX_LYRIC_TEXT_BYTES) {
+        return Err(Invalid::TextTooLong(format!("{at}.lyrics.lines[{i}].text")));
+    }
+    let size = serde_json::to_vec(l).map_or(usize::MAX, |b| b.len());
+    let ok = l.lines.len() <= MAX_LYRIC_LINES
+        && size <= MAX_LYRICS_BYTES
+        && l.offset_ms.unsigned_abs() <= MAX_LYRICS_OFFSET_MS
+        && l.lines.windows(2).all(|w| w[0].t_ms <= w[1].t_ms)
+        && l.lines.iter().all(|x| !x.text.chars().any(char::is_control));
+    if ok { Ok(()) } else { Err(Invalid::BadValue(format!("{at}.lyrics"))) }
 }
 
 /// Allowed node types per pill slot.
@@ -503,6 +525,9 @@ impl Walker<'_> {
                 if let Some(art) = &np.art {
                     decode_image_src(&art.src)?;
                 }
+                if let Some(l) = &np.lyrics {
+                    lyrics_ok(&at, l)?;
+                }
                 let bad_rate = np.rate.is_some_and(|r| !(MIN_RATE..=MAX_RATE).contains(&r));
                 if np.position_s.is_some_and(|p| !p.is_finite() || p < 0.0) || np.duration_s.is_some_and(|d| !d.is_finite() || d <= 0.0) || bad_rate {
                     return Err(Invalid::BadValue(at.clone()));
@@ -663,6 +688,10 @@ mod tests {
         assert!(matches!(check(view(json!([{"type": "text", "text": "x", "max_chars": 0}]))), Err(Invalid::BadValue(_))));
         let np = json!([{"type": "now_playing", "title": "t", "toggle": ""}]);
         assert!(matches!(check(view(np)), Err(Invalid::BadAction(_))));
+        // A lyric line's cap counts UTF-8 bytes, not characters: 66 kanji fit, 67 (201 B) don't.
+        let lyric = |text: String| view(json!([{"type": "now_playing", "id": "np", "title": "t", "lyrics": {"lines": [{"t_ms": 0, "text": text}]}}]));
+        assert!(check(lyric("漢".repeat(66))).is_ok());
+        assert_eq!(check(lyric("漢".repeat(67))), Err(Invalid::TextTooLong("main/np.lyrics.lines[0].text".into())));
     }
 
     #[test]

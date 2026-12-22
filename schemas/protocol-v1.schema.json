@@ -47,6 +47,19 @@
               }
             }
           }
+        },
+        {
+          "if": {"properties": {"method": {"const": "settings/set"}}},
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": ["key", "value"],
+                "description": "built-in plugins only: one of its own non-secret settings, validated against its schema",
+                "properties": {"key": {"type": "string"}, "value": {}}
+              }
+            }
+          }
         }
       ]
     },
@@ -175,6 +188,21 @@
         },
         "id": {"type": "string", "maxLength": 128, "pattern": "^[^/:]+$"},
         "rate": {"type": "number", "minimum": 0.0625, "maximum": 16, "description": "now_playing: playback rate the host advances the position at (1/16..16, default 1)"},
+        "lyrics": {
+          "type": "object",
+          "description": "now_playing: synced lyrics the host advances on the position's clock; at most 16 KiB as JSON",
+          "required": ["lines"],
+          "properties": {
+            "lines": {
+              "type": "array",
+              "maxItems": 300,
+              "description": "sorted by t_ms; an empty text marks an instrumental part",
+              "items": {"type": "object", "required": ["t_ms", "text"], "properties": {"t_ms": {"type": "integer", "minimum": 0}, "text": {"type": "string", "maxLength": 200, "description": "at most 200 UTF-8 bytes, no control characters: maxLength counts characters, the host counts bytes (66 kanji fit, 67 are refused)"}}}
+            },
+            "offset_ms": {"type": "integer", "minimum": -30000, "maximum": 30000, "default": 0, "description": "added to the position before a line is picked (> 0 shows the lines earlier)"},
+            "pill": {"type": "boolean", "default": false, "description": "while playing, the line being sung replaces the plugin's pill center"}
+          }
+        },
         "fallback": {"$ref": "#/$defs/node"}
       }
     },

@@ -86,6 +86,12 @@ function Until([scriptblock]$cond, [int]$ms = 10000) {
   return $false
 }
 function Settled { [void](Until { -not (St).animating } 3000) }
+function Flat($o, $path, $acc) {
+  if ($null -eq $o) { $acc[$path] = 'null'; return }
+  if ($o -is [System.Management.Automation.PSCustomObject]) { foreach ($p in $o.PSObject.Properties) { Flat $p.Value "$path.$($p.Name)" $acc } }
+  elseif ($o -is [System.Collections.IEnumerable] -and $o -isnot [string]) { $i = 0; foreach ($e in $o) { Flat $e "$path[$i]" $acc; $i++ } }
+  else { $acc[$path] = [string]$o }
+}
 function Boxes { ((Q 'boxes') | ConvertFrom-Json).boxes | ForEach-Object { $_.id } }
 # What the music built-in shows, as booleans and ids only (never the user's titles).
 function Shown {
@@ -97,7 +103,7 @@ function Shown {
     playing = [bool]($fixture -and $np.playing); art = [bool]($fixture -and $np.art); rate = $(if ($fixture) { $np.rate } else { $null })
     pill = [bool]$v.pill; pill_art = [bool]($v.pill -and $v.pill.leading.type -eq 'image'); empty = [bool](-not $np)
     pause_glyph = [bool]($fixture -and $v.pill -and $v.pill.trailing.type -eq 'icon' -and $v.pill.trailing.glyph -eq 'Pause')
-    app = $(if ($fixture) { @($v.pages[0].body | ForEach-Object { $_ } | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join '|' } else { $null })
+    app = $(if ($fixture) { @($v.pages[0].body | ForEach-Object { $_ } | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) | Select-Object -First 1 } else { $null })
     position = $(if ($fixture) { $np.position_s } else { $null }); duration = $(if ($fixture) { $np.duration_s } else { $null })
     controls = $(if ($fixture) { "$([bool]$np.prev),$([bool]$np.toggle),$([bool]$np.next)" } else { '' })
   }
@@ -175,15 +181,25 @@ try {
   if (-not ($s.fixture -and $s.playing -and (St).owner -eq 'music')) {
     "TRANSITION skipped=fixture_not_shown"
   } else {
-    $tr0 = St; $rev0 = ((Q 'view music') | ConvertFrom-Json).rev
+    $tr0 = St; $v0 = (Q 'view music') | ConvertFrom-Json; $rev0 = $v0.rev
+    # Which view fields each republish changed (fixture data only): names, never values.
+    $prev = @{}; Flat $v0 '' $prev; $changes = @()
     $fx.StandardInput.WriteLine('transition 2 300')
     $sw = [Diagnostics.Stopwatch]::StartNew(); $samples = 0; $pauseSeen = $false; $otherSeen = $false
     while ($sw.ElapsedMilliseconds -lt 2000) {
       $labels = @(((Q 'boxes') | ConvertFrom-Json).boxes | ForEach-Object { $_.label })
       if ($labels -contains 'En pausa' -or $labels -contains 'Paused') { $pauseSeen = $true }
       if (-not @($labels | Where-Object { $_ -like 'Shima Test*' }).Count) { $otherSeen = $true }
+      $v = (Q 'view music') | ConvertFrom-Json
+      if ($v.rev -ne $prev['.rev']) {
+        $cur = @{}; Flat $v '' $cur
+        $diff = @($cur.Keys | Where-Object { $_ -ne '.rev' -and $prev[$_] -ne $cur[$_] }) + @($prev.Keys | Where-Object { -not $cur.ContainsKey($_) })
+        $changes += "r$($v.rev)@$($sw.ElapsedMilliseconds)ms:" + (($diff | ForEach-Object { $_ -replace '\[\d+\]', '[]' } | Sort-Object -Unique) -join '+')
+        $prev = $cur
+      }
       $samples++; Start-Sleep -Milliseconds 50
     }
+    "TRANSITION_REVS $($changes -join ' | ')"
     $r = $null; [void]$lines.TryTake([ref]$r, 3000)
     Settled; $tr1 = St; $s = Shown; $rev1 = ((Q 'view music') | ConvertFrom-Json).rev
     $tag = $(if ($otherSeen) { 'TRANSITION skipped=other_session_shown' } else { 'TRANSITION' })

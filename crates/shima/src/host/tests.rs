@@ -485,6 +485,55 @@ fn a_built_in_runs_in_process_like_any_plugin_and_a_panicking_one_ends_failed() 
 }
 
 #[test]
+fn a_built_in_stores_its_own_setting_like_shima_settings_and_gets_it_back_live() {
+    use shima_core::view::{Kind, Node, Page, Text, View};
+    /// Turns its `on` setting on at start (a user's in-context opt-in) and shows what it gets.
+    struct OptIn;
+    impl shima_plugin::Plugin for OptIn {
+        fn start(&mut self, host: &mut shima_plugin::Host, init: &shima_plugin::InitializeParams) -> Option<Duration> {
+            assert_eq!(init.settings["on"], json!(false));
+            host.set_setting("on", json!(true)).unwrap();
+            assert!(host.set_setting("on", json!("yes")).is_err(), "a value the schema refuses");
+            None
+        }
+        fn tick(&mut self, _: &mut shima_plugin::Host) -> Option<Duration> {
+            None
+        }
+        fn hot_reload(&self) -> bool {
+            true
+        }
+        fn settings_changed(&mut self, host: &mut shima_plugin::Host, s: &Value) {
+            let text = Text {
+                text: format!("on={}", s["on"]),
+                style: Default::default(),
+                tone: Default::default(),
+                weight: Default::default(),
+                max_lines: 1,
+                align: Default::default(),
+                max_chars: None,
+            };
+            let page = Page { id: "p".into(), title: "p".into(), icon: None, attention: false, body: vec![Node { id: None, kind: Kind::Text(text) }] };
+            host.update(View { shima: String::new(), plugin: String::new(), rev: 0, locale: None, stale_after_s: None, pill: None, pages: vec![page] });
+        }
+    }
+    fn opt_in(link: shima_plugin::Link) -> i32 {
+        shima_plugin::serve("opt", "0.1.0", OptIn, link)
+    }
+    let m = json!({"id": "opt", "name": "opt", "shimaApi": 1, "entry": "builtin", "settings": {"type": "object", "properties": {"on": {"type": "boolean", "default": false}}}});
+    let b = Builtin { manifest: manifest::parse_builtin(m.to_string().as_bytes(), "0.1.0").unwrap(), run: opt_in };
+    let mut r = rig("opt-in", Options { builtins: vec![b.clone()], ..Options::default() });
+    r.host.discover(r.clock.now());
+    let v = r.pump_until_view("opt", &["on=true"]);
+    assert!(v.contains("on=true"), "{v}");
+    assert_eq!(r.store().plugin_settings("opt").values["on"], json!(true), "saved where shima-settings saves it");
+    assert_eq!(r.status()["restarts"], json!(0), "applied live");
+    // Not for an installed plugin: it would bypass the user's own choices.
+    let err = answer_set_setting(&b.manifest, false, &r.store(), "on", json!(true)).unwrap_err();
+    assert_eq!(err.code, Code::PermissionDenied as i64);
+    assert_eq!(answer_set_setting(&b.manifest, true, &r.store(), "other", json!(1)).unwrap_err().code, Code::InvalidParams as i64);
+}
+
+#[test]
 fn a_built_in_that_stops_answering_pings_ends_failed_once_two_of_its_threads_are_left_hung() {
     static RELEASE: AtomicBool = AtomicBool::new(false);
     struct Stuck;

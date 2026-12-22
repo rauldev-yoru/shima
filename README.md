@@ -2,11 +2,13 @@
 
 Native notch / Dynamic Island for Windows 11. Rust, no webview. License: MIT OR Apache-2.0.
 
-> **Status: early (F3b).** The island paints the views of the installed plugins the user approved
+> **Status: early (F3c).** The island paints the views of the installed plugins the user approved
 > in `shima-settings.exe` (pill owner, one tab per plugin, alert banner, clicks on their actions)
 > and runs Shima's own built-in plugins on the same API: the clock (Windows' short time in the
 > pill, the long date on its page) and music (the session Windows' media controls report: art and
-> title on the pill, progress and controls on its page). Synced lyrics come next.
+> title on the pill, progress and controls on its page) with synced lyrics from a folder of
+> `.lrc` files or, only once the user turns it on, from [LRCLIB](https://lrclib.net) (the line
+> being sung on the pill, the lines around it on the page).
 > Design and progress live outside this repo for now.
 
 ## Workspace
@@ -62,7 +64,13 @@ from `@dev` or on behalf of a loaded plugin, with that plugin's rank), `sim time
 (posts that system message to the island's own window). `state` also has `guard_until_ms` (until
 when clicks on a banner that just changed are ignored, Unix ms) so tests wait for it.
 `SHIMA_DEV_MUSIC_HOLD_MS=<ms>` (only with `SHIMA_DEV=1`) shortens how long a paused track keeps the
-pill (5 min), so a test sees it run out.
+pill (5 min), so a test sees it run out. `state`'s `lyrics_requests` counts the requests the
+process sent to lrclib.net (a privacy check: 0 while online lyrics are off).
+
+LRCLIB client id: LRCLIB lets registered client apps send a public `Lrclib-App-Id` header for a
+higher rate limit. Shima sends it only when the build sets it (`SHIMA_LRCLIB_APP_ID=<id>
+./dev.sh build-dist`, read at compile time); registering the app needs the maintainer's LRCLIB
+account, so the default build sends none (anonymous access, identified by its User-Agent).
 
 Core rules worth knowing before F2b/F2d consume them:
 
@@ -124,6 +132,10 @@ crates/shima/src/builtin/music/mod.rs    built-in music: the plugin (readings in
 crates/shima/src/builtin/music/model.rs  portable: session pick, position extrapolation, republish rule, 5-min hold, late art, names (PixelPerch-derived parts)
 crates/shima/src/builtin/music/smtc.rs   Windows' media sessions (GSMTC) on an MTA thread woken by events, bounded WinRT waits, --media-check
 crates/shima/src/builtin/music/art.rs    thumbnail -> WIC (decoder by magic bytes) -> square crop -> 96 px JPEG data: URI, cached by hash
+crates/shima/src/builtin/music/lyrics.rs  synced lyrics of the shown track: .lrc folder, cache, LRCLIB on its own thread
+crates/shima/src/builtin/music/{lrc,matching,lrclib,cache}.rs  LRC parser, search terms + strict scoring, LRCLIB lookup, disk cache + per-song choices
+crates/shima/src/builtin/music/http.rs   WinHTTP client of the lookup (system TLS and proxy)
+crates/shima-core/src/lyrics.rs     the line being sung at a position and when it changes (host side)
 crates/shima-smtc-fixture/src/main.rs    dev-only silent SMTC session for PC tests
 crates/shima/src/check.rs           --plugin-check conformance runner
 crates/shima-plugin/src/lib.rs      Rust SDK
@@ -134,6 +146,8 @@ tools/pc_plugins.ps1                PC check of the host (run by ./dev.sh pc-plu
 tools/pc_consent.ps1                PC check of consent, settings and secrets (run by ./dev.sh pc-consent)
 tools/pc_clock.ps1                  PC check of the built-in clock, the plugin order and the empty pill (run by ./dev.sh pc-clock)
 tools/pc_music.ps1                  PC check of the music built-in with the silent fixture (run by ./dev.sh pc-music)
+tools/pc_lyrics.ps1                 PC check of synced lyrics with the fixture (run by ./dev.sh pc-lyrics)
+tools/fixture-lyrics.lrc            made-up timed lines for pc-lyrics
 tools/measure_island.ps1            PC measurement: idle and animation RAM/CPU, WARP (default) vs hardware
 tools/test_pc.py                    path guard tests of tools/pc.py (run by ./dev.sh test)
 ```
@@ -158,6 +172,14 @@ ranking alerts through the settings CLI, the empty pill; ~2.5 min on screen), `.
 while playing, prev/toggle/next reach only the fixture, paused hold then the clock, rate,
 `--media-check`, the built-in off/on leaves no thread; the user's sessions are never sent a
 command, printed or captured; the fixture may be Windows' current session for ~30 s),
+`./dev.sh pc-lyrics` (synced lyrics with the fixture in a throwaway data folder: online lyrics
+off sends nothing and the page offers them; a local `.lrc` advances on the pill one frame per
+line and none while paused; an offset click after 8 s of steady playback keeps the position
+where the host was showing it; the page's offset and "Letra equivocada" buttons, saved per song;
+the offer's button turns them on and ONE live LRCLIB lookup finds the lyrics of the track named by
+`SHIMA_LYRICS_CONTROL=<title>|<artist>|<album>|<seconds>` in the environment or `.pc.env`
+(skipped without it), then a second play comes from the cache; skipped when the user's own
+music holds the island),
 `./dev.sh pc-consent` (consent, hot-reloaded setting, DPAPI secret and a manifest change,
 in a throwaway `SHIMA_DATA_DIR`) and `./dev.sh pc-show-settings` (captures of the settings window,
 never focused, on a throwaway data folder). Every command ends with `RESULT PASS|FAIL`.

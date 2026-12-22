@@ -503,6 +503,25 @@ pub fn answer_secret(m: &Manifest, method: &str, params: &Value, store: &impl Se
     store.set(key, value).map(|()| json!({})).map_err(unavailable)
 }
 
+/// The answer to `settings/set` `{key, value}` → `{}`: built-in plugins only (an installed plugin
+/// changing its own settings would bypass the user's choices in shima-settings: `-32001`), a
+/// non-secret setting its manifest declares with a valid value (`-32602`), saved where
+/// shima-settings saves it (`-32005` when that fails).
+fn answer_set_setting(m: &Manifest, builtin: bool, store: &Store, key: &str, value: Value) -> Result<Value, RpcError> {
+    if !builtin {
+        return Err(RpcError::new(Code::PermissionDenied, "settings/set is reserved to built-in plugins"));
+    }
+    if !m.settings.fields.iter().any(|f| f.key == key && f.kind != shima_core::settings::Kind::Secret) {
+        return Err(RpcError::new(Code::InvalidParams, format!("setting {key:?} not declared in the manifest")));
+    }
+    let mut stored = store.plugin_settings(&m.id);
+    stored.values.insert(key.to_owned(), value);
+    if let Err(e) = m.settings.effective(&stored.values) {
+        return Err(RpcError::new(Code::InvalidParams, format!("{e:?}")));
+    }
+    store.save_plugin_settings(&m.id, &stored).map(|()| json!({})).map_err(|e| RpcError::new(Code::Unavailable, format!("settings: {e}")))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Installed but not approved (or what it may do changed since): never runs.
@@ -1161,6 +1180,13 @@ impl<B: Backend> Host<B> {
                     log::add_secret(&s.log, v);
                 }
                 Ok(r)
+            }
+            "settings/set" => {
+                let (key, value) = (params.get("key").and_then(Value::as_str).unwrap_or_default(), params.get("value").cloned().unwrap_or_default());
+                let r = answer_set_setting(&s.manifest, s.builtin.is_some(), &self.opts.store, key, value);
+                // From here on as if shima-settings had saved it: a hot-reloading plugin gets
+                // `settings/changed`, any other restarts.
+                r.and_then(|v| self.settings_changed(&id, now).map(|()| v).map_err(|e| RpcError::new(Code::Unavailable, e)))
             }
             // `log`: the session forwards only HOST_METHODS.
             _ => {

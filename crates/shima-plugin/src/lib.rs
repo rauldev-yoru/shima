@@ -109,10 +109,14 @@ impl Waker {
 #[derive(Clone)]
 pub struct Stop(Arc<StopState>);
 
+/// Called once when a [`Stop`] is set (see [`Stop::on_set`]).
+type Hook = Box<dyn FnOnce() + Send>;
+
 struct StopState {
     set: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+    hooks: Mutex<Vec<Hook>>,
     #[cfg(windows)]
     event: Option<Event>,
 }
@@ -144,6 +148,7 @@ impl Stop {
             set: AtomicBool::new(false),
             lock: Mutex::new(()),
             cv: Condvar::new(),
+            hooks: Mutex::new(Vec::new()),
             #[cfg(windows)]
             event,
         }))
@@ -158,6 +163,17 @@ impl Stop {
         let g = self.0.lock.lock().unwrap_or_else(PoisonError::into_inner);
         drop(self.0.cv.wait_timeout_while(g, timeout, |_| !self.is_set()).unwrap_or_else(PoisonError::into_inner));
         self.is_set()
+    }
+
+    /// Run `f` once the token is set (at once if it already is): for a thread that sleeps on a
+    /// wait of its own (a `Condvar`, a channel) and must be woken to end.
+    pub fn on_set(&self, f: impl FnOnce() + Send + 'static) {
+        let mut hooks = self.0.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_set() {
+            drop(hooks);
+            return f();
+        }
+        hooks.push(Box::new(f));
     }
 
     /// Signalled with the token (manual reset, never reset): for `WaitForMultipleObjects` next to
@@ -175,6 +191,9 @@ impl Stop {
         // Taking the lock orders this after a waiter's check: its wait can't miss the notify.
         drop(self.0.lock.lock().unwrap_or_else(PoisonError::into_inner));
         self.0.cv.notify_all();
+        // Taken under the hooks' lock: a hook added from now on runs at once instead.
+        let hooks = std::mem::take(&mut *self.0.hooks.lock().unwrap_or_else(PoisonError::into_inner));
+        hooks.into_iter().for_each(|f| f());
         #[cfg(windows)]
         if let Some(e) = &self.0.event {
             unsafe {
@@ -352,6 +371,13 @@ impl Host {
     /// `secrets/set` (e.g. a refreshed token); `None` deletes it. Needs `secrets.write`.
     pub fn set_secret(&mut self, key: &str, value: Option<&str>) -> Result<(), RpcError> {
         self.call("secrets/set", json!({ "key": key, "value": value })).map(|_| ())
+    }
+
+    /// `settings/set` (built-in plugins only): store one of its own settings as the user's, like
+    /// a change saved in shima-settings; a hot-reloading plugin then gets `settings/changed`.
+    /// For a choice the user makes in the plugin's own view (an in-context opt-in).
+    pub fn set_setting(&mut self, key: &str, value: Value) -> Result<(), RpcError> {
+        self.call("settings/set", json!({ "key": key, "value": value })).map(|_| ())
     }
 
     pub fn clear(&mut self, key: &str) {
@@ -652,6 +678,24 @@ mod tests {
         feed.close();
         assert_eq!(serve("t", "0.1.0", Idle, ended), 0);
         assert!(stop.is_set());
+    }
+
+    #[test]
+    fn a_stop_hook_runs_once_when_set_or_at_once_when_already_set() {
+        let (feed, link) = link(Box::new(Out::default()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        link.stop.on_set(move || {
+            r.fetch_add(1, Ordering::AcqRel);
+        });
+        assert_eq!(runs.load(Ordering::Acquire), 0);
+        feed.stop();
+        feed.stop();
+        let r = runs.clone();
+        link.stop.on_set(move || {
+            r.fetch_add(10, Ordering::AcqRel);
+        });
+        assert_eq!(runs.load(Ordering::Acquire), 11);
     }
 
     struct Idle;

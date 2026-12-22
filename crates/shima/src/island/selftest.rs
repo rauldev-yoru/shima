@@ -19,6 +19,9 @@
 //!   - `severity_glyphs` (once): the crit banner's glyph covers at least 60 % of the pixels of
 //!     warn's triangle, so crit never reads quieter than warn.
 //!
+//! `--selftest <dir> --showcase <file>` renders only the documentation scenes of a showcase file
+//! ([`crate::showcase`]) with the same checks, plus the frames of its animations ([`run_showcase`]).
+//!
 //! Modeled after oyenza-studio's `--selftest` PNG matrix (MIT, see THIRD-PARTY-NOTICES.md).
 
 use super::locale::WinFormat;
@@ -31,6 +34,8 @@ use crate::builtin::music::{
     model::{Controls, Shown, Snap},
 };
 use crate::host::{Face, HOST_SOURCE, Health};
+use crate::model::{Shape, TOP_MARGIN, canvas_dips, shape_rect_dips};
+use crate::showcase::{Showcase, sequence};
 use crate::strings;
 use crate::ui::{Question, Scene, Ui};
 use serde_json::{Value, json};
@@ -796,5 +801,121 @@ fn run_inner(out: &Path) -> Result<bool> {
         "matrix": matrix,
     });
     let _ = std::fs::write(out.join("selftest.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n");
+    Ok(all_ok)
+}
+
+/// `--selftest <out> --showcase <file>`: the documentation scenes (exit codes as [`run`]).
+pub fn run_showcase(out: &Path, file: &Path) -> i32 {
+    match showcase_inner(out, file) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            let _ = std::fs::write(out.join("selftest-error.txt"), format!("{e}"));
+            2
+        }
+    }
+}
+
+/// A 128 px square 24-bit BMP of made-up album art: a dusk gradient, a sun and its stripes.
+fn showcase_art() -> Vec<u8> {
+    let n = 128u32;
+    let mut b = Vec::with_capacity((54 + n * n * 3) as usize);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&(54 + n * n * 3).to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    for v in [54u32, 40, n, n] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&[1, 0, 24, 0]);
+    b.extend_from_slice(&[0; 24]);
+    let lerp = |a: f32, z: f32, t: f32| (a + (z - a) * t).round().clamp(0.0, 255.0) as u8;
+    // Rows go bottom-up in a BMP.
+    for row in 0..n {
+        let y = n - 1 - row;
+        let t = y as f32 / (n - 1) as f32;
+        for x in 0..n {
+            let (dx, dy) = (x as f32 - 64.0, y as f32 - 70.0);
+            let sun = dx.hypot(dy) < 34.0 && !(y > 70 && (y / 6) % 2 == 1);
+            let (r, g, bl) = if sun {
+                (lerp(255.0, 255.0, t), lerp(214.0, 94.0, (y as f32 - 36.0) / 68.0), lerp(102.0, 120.0, t))
+            } else {
+                (lerp(44.0, 196.0, t), lerp(24.0, 64.0, t), lerp(92.0, 110.0, t))
+            };
+            b.extend_from_slice(&[bl, g, r]);
+        }
+    }
+    b
+}
+
+fn showcase_inner(out: &Path, file: &Path) -> Result<bool> {
+    let bad = |e: String| windows::core::Error::new(E_FAIL, e);
+    let _ = std::fs::create_dir_all(out);
+    let json = std::fs::read_to_string(file).map_err(|e| bad(format!("{}: {e}", file.display())))?;
+    let sc = Showcase::parse(&json).map_err(bad)?;
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let off = Offscreen {
+        wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
+        d2d: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? },
+    };
+    let painter = Painter::new()?;
+    let mut glyphs = GlyphCheck::new(&painter);
+    let dark = Theme::dark();
+    let art = Art::new()?.uri(&showcase_art());
+    // Plugin icons go through the host's own loader (size cap, refused elements) from a folder.
+    let icons = out.join("icons");
+    let world = sc
+        .world(art, |id, svg| {
+            let dir = icons.join(id);
+            std::fs::create_dir_all(&dir).ok()?;
+            std::fs::write(dir.join(crate::host::ICON_FILE), svg).ok()?;
+            crate::host::load_icon(&dir)
+        })
+        .map_err(bad)?;
+    let local: Box<dyn LocalFormat> = match &sc.clock_locale {
+        Some(l) => Box::new(WinFormat::fixed(l)),
+        None => Box::new(Plain),
+    };
+    let mut all_ok = true;
+    let mut cases = Vec::new();
+    let mut frames = HashMap::new();
+    for shot in &sc.shots {
+        let frame = sc.compose(&world, shot, &dark, &painter, local.as_ref()).map_err(bad)?;
+        for dpi in [96u32, 144] {
+            let (ok, row) = check_frame(&off, &painter, &mut glyphs, (&format!("{}@{dpi}", shot.name), dpi, &dark), &frame, out)?;
+            all_ok &= ok;
+            cases.push(row);
+        }
+        frames.insert(shot.name.as_str(), frame);
+    }
+    let mut animations = Vec::new();
+    for a in &sc.animations {
+        let steps: Vec<&Frame> = a.steps.iter().filter_map(|(shot, _)| frames.get(shot.as_str())).collect();
+        let targets: Vec<(Shape, u32)> = steps.iter().zip(&a.steps).map(|(f, (_, hold))| (Shape { w: f.w, h: f.h, r: f.radius }, *hold)).collect();
+        let (cw, ch) = canvas_dips();
+        let s = a.dpi as f32 / 96.0;
+        let (w, h) = ((cw * s).ceil() as u32, (ch * s).ceil() as u32);
+        let mut list = Vec::new();
+        for (i, f) in sequence(&targets, a.fps).iter().enumerate() {
+            let frame = steps[f.step];
+            let (l, t, _, _) = shape_rect_dips(f.shape);
+            let body = Body { x: l, y: t, w: f.shape.w, h: f.shape.h, r: f.shape.r };
+            let origin = ((cw - frame.w) / 2.0, TOP_MARGIN);
+            let bmp = off.render(w, h, a.dpi, |rt, brush| painter.draw(rt, brush, frame, &dark, origin, Some(body), f.alpha))?;
+            let name = format!("anim-{}-{i:03}.png", a.name);
+            save_png(&off.wic, &bmp, &out.join(&name))?;
+            list.push(json!({"file": name, "ms": f.ms, "shot": a.steps[f.step].0, "alpha": (f.alpha * 1000.0).round() / 1000.0,
+                             "shape": [f.shape.w, f.shape.h, f.shape.r]}));
+        }
+        animations.push(json!({"name": a.name, "dpi": a.dpi, "fps": a.fps, "canvas_px": [w, h], "frames": list}));
+    }
+    let failed: Vec<&str> = cases.iter().filter(|r| r["pass"] == false).filter_map(|r| r["name"].as_str()).collect();
+    let report = json!({
+        "result": if all_ok { "PASS" } else { "FAIL" },
+        "showcase": file.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "cases_failed": failed,
+        "cases": cases,
+        "animations": animations,
+    });
+    let _ = std::fs::write(out.join("showcase.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n");
     Ok(all_ok)
 }

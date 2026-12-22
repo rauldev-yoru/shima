@@ -1,5 +1,8 @@
 # Shima plugin protocol v1
 
+> This is the normative spec. New to plugins? Start with the [plugin guide](plugins/README.md)
+> (a five-minute tutorial, the component gallery with pictures, alerts, testing).
+
 A plugin is a separate process. Shima starts it, talks **JSON-RPC 2.0** over its **stdin/stdout**
 (one JSON message per line) and supervises it. Any language works: the Rust SDK
 (`crates/shima-plugin`) is optional, `examples/hello-py/main.py` is about 90 lines of stdlib Python.

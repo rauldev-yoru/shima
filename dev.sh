@@ -16,6 +16,15 @@
 #   ./dev.sh pc-selftest        build-win -> pc-stop -> push both exes -> shima.exe --selftest
 #                               (offscreen, no window) -> pc.py fetch of the PNG/JSON folder into
 #                               .pc-captures/ -> summary of selftest.json
+#   ./dev.sh pc-docs            the documentation images, offscreen like pc-selftest (no window,
+#                               nothing on screen): build-win -> pc-stop -> push shima.exe and the
+#                               showcase (crates/shima-core/fixtures/showcase/showcase.json, made-up
+#                               content) -> shima.exe --selftest (the fixture matrix: the component
+#                               gallery) and --selftest --showcase (README scenes + the frames of
+#                               the island's spring between them) -> fetch both into .pc-captures/
+#                               -> tools/docs_images.py (Pillow; through `uv run --with pillow`
+#                               when python3 has none) writes docs/images/ (palette PNGs, hero,
+#                               animated GIF) and checks their sizes. DOCS_IMAGES=0 skips that step
 #   ./dev.sh pc-measure [warp|hw|both] [dist]
 #                               build-win (build-dist with `dist`) -> pc-stop -> push shima.exe,
 #                               tools/measure_island.ps1 and the hello plugin -> run it on the PC
@@ -362,6 +371,41 @@ cmd_pc_selftest() {
   echo "SELFTEST $json"
   [ "$result" = PASS ] || rc=1
   if [ $rc -eq 0 ]; then line PASS pc-selftest "$summary" "$T0"; else line FAIL pc-selftest "$summary" "$T0"; fi
+  return $rc
+}
+
+SHOWCASE=crates/shima-core/fixtures/showcase/showcase.json
+
+cmd_pc_docs() {
+  local T0 t0 out rc=0 ts; T0=$(now); ts=$(date +%Y%m%d-%H%M%S)
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  pc_push "$WIN_EXE" "$SHOWCASE" || return 1
+  local matrix="selftest-$ts" scenes="showcase-$ts" name
+  t0=$(now)
+  out=$($PC run --timeout 300 "$PC_EXE" --selftest "$matrix" 2>&1) || { echo "$out" | tail -5; rc=1; }
+  out=$($PC run --timeout 300 "$PC_EXE" --selftest "$scenes" --showcase showcase.json 2>&1) || { echo "$out" | tail -5; rc=1; }
+  if [ $rc -eq 0 ]; then line PASS pc-docs-run "exit=0" "$t0"; else line FAIL pc-docs-run "" "$t0"; fi
+  t0=$(now)
+  for name in "$matrix" "$scenes"; do
+    out=$($PC fetch "$PC_SUBDIR\\$name" --out "$CAPTURES" --remove 2>&1) || { echo "$out"; line FAIL pc-fetch "$name" "$t0"; return 1; }
+  done
+  line PASS pc-fetch "dirs=$CAPTURES/{$matrix,$scenes} pngs=$(find "$CAPTURES/$matrix" "$CAPTURES/$scenes" -name '*.png' | wc -l)" "$t0"
+  local m="$CAPTURES/$matrix/selftest.json" s="$CAPTURES/$scenes/showcase.json"
+  for f in "$m" "$s"; do [ -f "$f" ] || { cat "$(dirname "$f")/selftest-error.txt" 2>/dev/null; line FAIL pc-docs "no $(basename "$f")" "$T0"; return 1; }; done
+  local summary; summary=$(jq -r '"matrix=\(.result) cases_failed=[\(.cases_failed | join(","))] matrix_failed=[\(.matrix_failed | join(","))]"' "$m")
+  summary="$summary $(jq -r '"showcase=\(.result) shots=\(.cases | length) shots_failed=[\(.cases_failed | join(","))] anim_frames=\([.animations[].frames | length] | add // 0) min_contrast=\([.cases[].min_contrast] | min)"' "$s")"
+  [ "$(jq -r .result "$m")" = PASS ] && [ "$(jq -r .result "$s")" = PASS ] || rc=1
+  if [ $rc -eq 0 ]; then line PASS pc-docs-selftest "$summary" "$T0"; else line FAIL pc-docs-selftest "$summary" "$T0"; return 1; fi
+  [ "${DOCS_IMAGES:-1}" = 0 ] && return 0
+  t0=$(now)
+  local py=(python3)
+  python3 -c 'import PIL' 2>/dev/null || py=(uv run --quiet --with pillow python3)
+  if out=$("${py[@]}" tools/docs_images.py --matrix "$CAPTURES/$matrix" --showcase "$CAPTURES/$scenes" --out docs/images 2>&1); then
+    echo "$out" | grep -E '^(IMAGE|TOTAL)'; line PASS docs-images "$(grep '^TOTAL' <<<"$out" | sed 's/^TOTAL //')" "$t0"
+  else
+    echo "$out" | tail -20; line FAIL docs-images "" "$t0"; rc=1
+  fi
   return $rc
 }
 
@@ -1116,6 +1160,7 @@ case "${1:-}" in
   pc-lyrics) cmd_pc_lyrics ;;
   pc-show-settings) cmd_pc_show_settings ;;
   pc-selftest) cmd_pc_selftest ;;
+  pc-docs) cmd_pc_docs ;;
   pc-fullscreen) cmd_pc_fullscreen ;;
   pc-tray) cmd_pc_tray ;;
   pc-install) cmd_pc_install ;;

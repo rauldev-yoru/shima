@@ -8,6 +8,8 @@
 //!                                   WITHOUT consent: refused unless `SHIMA_DEV=1` (dev runs)
 //! `shima.exe --selftest <dir>`      render the island states and the component/surface fixture
 //!                                   matrix to PNG offscreen, with checks in `selftest.json`
+//!                                   (`--selftest <dir> --showcase <file>`: the documentation
+//!                                   scenes of a showcase file instead, see `shima::showcase`)
 //! `shima.exe --identity-check <out.json>`  package identity + notification access report
 //! `shima.exe --clock-check`         the clock's text now in the user's Windows formats (JSON)
 //! `shima.exe --media-check`         the media sessions Windows reports: app ids, states,
@@ -81,7 +83,11 @@ fn main() {
         #[cfg(windows)]
         Some("--selftest") => {
             let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| "selftest".into());
-            shima::island::selftest::run(&dir)
+            match (args.get(2).map(String::as_str), args.get(3)) {
+                // Documentation scenes only (dev): `--selftest <dir> --showcase <file>`.
+                (Some("--showcase"), Some(file)) => shima::island::selftest::run_showcase(&dir, std::path::Path::new(file)),
+                _ => shima::island::selftest::run(&dir),
+            }
         }
         #[cfg(windows)]
         Some("--clock-check") => shima::island::locale::check(),

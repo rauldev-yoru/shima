@@ -17,6 +17,8 @@
 //! * `imaging` (Windows only): picture decoding shared by the painter and the music art.
 //! * `island` (Windows only): the DirectComposition + Direct2D window, the component painter
 //!   and `--selftest`.
+//! * [`showcase`]: the documentation scenes `--selftest <dir> --showcase <file>` renders
+//!   (portable model and the shape spring's frames; dev only, nothing the island uses).
 //! * Settings run in the separate `shima-settings.exe` (egui), so this process never links egui.
 
 pub mod builtin;
@@ -31,6 +33,7 @@ pub mod install;
 #[cfg(windows)]
 pub mod island;
 pub mod model;
+pub mod showcase;
 pub mod strings;
 pub mod tray;
 pub mod ui;

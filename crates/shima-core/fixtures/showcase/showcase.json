@@ -1,0 +1,185 @@
+{
+ "now": "2026-12-17T14:40:51-05:00",
+ "clock_locale": "en-US",
+ "plugins": [
+  {
+   "id": "builds",
+   "name": "Builds",
+   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><path d=\"M8 1l7 3.5v7L8 15l-7-3.5v-7zm0 1.7L3.4 5 8 7.3 12.6 5zM2.5 6.2v4.4l4.8 2.4V8.6zm11 0L8.7 8.6V13l4.8-2.4z\"/></svg>",
+   "view": {
+    "shima": "view/1",
+    "rev": 12,
+    "locale": "en-US",
+    "stale_after_s": 600,
+    "pill": {
+     "relevance": 30,
+     "leading": {"type": "ring", "value": 0.72, "tone": "accent", "label": "Deploy progress"},
+     "center": {"type": "text", "text": "Deploy"},
+     "trailing": {"type": "badge", "text": "2", "tone": "crit", "label": "2 failed checks"},
+     "action": {"kind": "open_page", "page": "pipelines"}
+    },
+    "pages": [
+     {
+      "id": "pipelines",
+      "title": "Pipelines",
+      "icon": {"glyph": "Package"},
+      "body": [
+       {"type": "section", "id": "running", "title": "Running", "children": [
+        {"type": "row", "id": "web-app", "title": "web-app · main", "subtitle": "Deploy to staging · step 5 of 7",
+         "icon": {"glyph": "Processing", "tone": "accent"},
+         "accessories": [{"type": "time", "since": "2026-12-17T14:37:02-05:00", "format": "elapsed"}]},
+        {"type": "progress", "id": "web-app-progress", "value": 0.72, "tone": "accent", "label": "Deploy progress"}
+       ]},
+       {"type": "section", "id": "attention", "title": "Needs attention", "children": [
+        {"type": "row", "id": "api-server", "title": "api-server · PR 128", "subtitle": "2 checks failed",
+         "icon": {"glyph": "Error", "tone": "crit"},
+         "accessories": [{"type": "badge", "text": "2", "tone": "crit"}],
+         "action": {"kind": "open_url", "url": "https://example.org/ci/api-server/128"}},
+        {"type": "row", "id": "docs-site", "title": "docs-site · main", "subtitle": "Waiting for approval",
+         "icon": {"glyph": "Warning", "tone": "warn"},
+         "accessories": [{"type": "time", "since": "2026-12-17T14:31:40-05:00", "format": "relative"}],
+         "action": {"kind": "open_url", "url": "https://example.org/ci/docs-site"}}
+       ]},
+       {"type": "stack", "id": "buttons", "dir": "h", "gap": "s", "children": [
+        {"type": "button", "id": "dashboard", "text": "Dashboard", "icon": {"glyph": "OpenInNewWindow"}, "style": "primary",
+         "action": {"kind": "open_url", "url": "https://example.org/ci"}},
+        {"type": "button", "id": "rerun", "text": "Re-run failed", "icon": {"glyph": "Refresh"},
+         "action": {"kind": "command", "id": "rerun-failed"}}
+       ]}
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "downloads",
+   "name": "Downloads",
+   "view": {
+    "shima": "view/1",
+    "rev": 40,
+    "locale": "en-US",
+    "pill": {
+     "relevance": 20,
+     "leading": {"type": "icon", "glyph": "Download", "tone": "accent", "label": "Downloads"},
+     "center": {"type": "text", "text": "3 downloads"},
+     "trailing": {"type": "ring", "value": 0.45, "label": "45 percent overall"}
+    },
+    "pages": [
+     {
+      "id": "downloads",
+      "title": "Downloads",
+      "icon": {"glyph": "Download"},
+      "body": [
+       {"type": "row", "id": "iso", "title": "installer-2.4.0.iso", "subtitle": "2.1 of 5.8 GB · 12 MB/s",
+        "icon": {"glyph": "Download", "tone": "accent"},
+        "accessories": [{"type": "time", "until": "2026-12-17T14:46:00-05:00", "format": "countdown"}]},
+       {"type": "progress", "id": "iso-progress", "value": 0.36, "tone": "accent", "label": "installer-2.4.0.iso"},
+       {"type": "row", "id": "dataset", "title": "dataset-sample.zip", "subtitle": "820 of 1000 MB · 6 MB/s",
+        "icon": {"glyph": "Download", "tone": "accent"},
+        "accessories": [{"type": "time", "until": "2026-12-17T14:41:21-05:00", "format": "countdown"}]},
+       {"type": "progress", "id": "dataset-progress", "value": 0.82, "tone": "ok", "label": "dataset-sample.zip"},
+       {"type": "row", "id": "video", "title": "demo-video.mp4", "subtitle": "Connecting…",
+        "icon": {"glyph": "Video", "tone": "tertiary"}},
+       {"type": "progress", "id": "video-progress", "label": "demo-video.mp4, connecting"}
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "system",
+   "name": "System",
+   "view": {
+    "shima": "view/1",
+    "rev": 300,
+    "locale": "en-US",
+    "pages": [
+     {
+      "id": "system",
+      "title": "System",
+      "icon": {"glyph": "CPU"},
+      "body": [
+       {"type": "stack", "id": "gauges", "dir": "h", "children": [
+        {"type": "ring", "id": "cpu", "value": 0.23, "text": "23%", "label": "CPU"},
+        {"type": "ring", "id": "ram", "value": 0.61, "text": "9.8 GB", "tone": "accent", "label": "Memory"},
+        {"type": "ring", "id": "gpu", "value": 0.12, "text": "12%", "label": "GPU"},
+        {"type": "ring", "id": "disk", "value": 0.94, "text": "94%", "tone": "warn", "label": "Disk C"}
+       ]},
+       {"type": "divider"},
+       {"type": "kv", "id": "facts", "items": [
+        {"k": "Uptime", "v": "3 d 4 h"},
+        {"k": "Processes", "v": "212"},
+        {"k": "Free on C:", "v": "14 GB", "tone": "warn"}
+       ]}
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "music",
+   "name": "Música",
+   "music": {
+    "title": "Static Radio (Demo)",
+    "artist": "The Placeholders",
+    "app": "Demo Player",
+    "position_s": 28,
+    "duration_s": 214,
+    "lyrics": [
+     [20000, "Paper boats along the gutter"],
+     [24000, "Streetlights out of tune"],
+     [27000, "Wait for dawn"],
+     [31000, "Static on the radio"],
+     [35000, "Trains that never stop"]
+    ]
+   }
+  },
+  {"id": "clock", "name": "Reloj", "clock": true},
+  {"id": "weather", "name": "Weather", "health": "needs_settings"},
+  {"id": "feeds", "name": "Feeds", "health": "failed"}
+ ],
+ "shots": [
+  {"name": "pill-music", "cast": ["builds", "downloads", "system", "music", "clock"]},
+  {"name": "pill-builds", "cast": ["builds", "downloads", "system", "clock"]},
+  {"name": "pill-downloads", "cast": ["downloads", "system", "clock"]},
+  {"name": "pill-clock", "cast": ["system", "clock"]},
+  {"name": "pill-empty", "cast": []},
+  {"name": "pill-alert-dot", "cast": ["builds", "downloads", "system", "clock"],
+   "alerts": [{"plugin": "downloads", "alert": {"key": "done", "severity": "info", "title": "dataset-sample.zip finished"}}]},
+  {"name": "page-music", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"expanded": true, "tab": "music"}},
+  {"name": "page-builds", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"expanded": true, "tab": "builds"}},
+  {"name": "page-downloads", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"expanded": true, "tab": "downloads"}},
+  {"name": "page-system", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"expanded": true, "tab": "system"}},
+  {"name": "page-clock", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"expanded": true, "tab": "clock"}},
+  {"name": "page-stale", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"expanded": true, "tab": "builds"}, "age_ms": 1800000},
+  {"name": "page-needs-settings", "cast": ["builds", "weather", "feeds", "clock"], "ui": {"expanded": true, "tab": "weather"}},
+  {"name": "page-failed", "cast": ["builds", "weather", "feeds", "clock"], "ui": {"expanded": true, "tab": "feeds"}},
+  {"name": "banner-warn", "cast": ["builds", "downloads", "system", "music", "clock"],
+   "alerts": [{"plugin": "builds", "alert": {"key": "ci:api-server", "severity": "warn", "title": "api-server build failed", "body": "2 checks failed on PR 128", "icon": {"glyph": "Package", "tone": "warn"},
+    "actions": [{"id": "open", "text": "Open", "kind": "open_url", "url": "https://example.org/ci/api-server/128"}, {"id": "copy", "text": "Copy link", "kind": "copy", "text_to_copy": "https://example.org/ci/api-server/128"}]}}]},
+  {"name": "banner-warn-hover", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"hovering": true},
+   "alerts": [{"plugin": "builds", "alert": {"key": "ci:api-server", "severity": "warn", "title": "api-server build failed", "body": "2 checks failed on PR 128", "icon": {"glyph": "Package", "tone": "warn"},
+    "actions": [{"id": "open", "text": "Open", "kind": "open_url", "url": "https://example.org/ci/api-server/128"}, {"id": "copy", "text": "Copy link", "kind": "copy", "text_to_copy": "https://example.org/ci/api-server/128"}]}}]},
+  {"name": "banner-mute", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"hovering": true, "mute_menu": true},
+   "alerts": [{"plugin": "builds", "alert": {"key": "ci:api-server", "severity": "warn", "title": "api-server build failed", "body": "2 checks failed on PR 128", "icon": {"glyph": "Package", "tone": "warn"},
+    "actions": [{"id": "open", "text": "Open", "kind": "open_url", "url": "https://example.org/ci/api-server/128"}, {"id": "copy", "text": "Copy link", "kind": "copy", "text_to_copy": "https://example.org/ci/api-server/128"}]}}]},
+  {"name": "banner-crit", "cast": ["builds", "downloads", "system", "music", "clock"],
+   "alerts": [
+    {"plugin": "system", "alert": {"key": "disk:c", "severity": "crit", "title": "Disk C: almost full", "body": "97 % used · 6 GB left"}},
+    {"plugin": "builds", "alert": {"key": "ci:docs", "severity": "warn", "title": "docs-site waits for approval"}}
+   ]},
+  {"name": "banner-host", "cast": ["builds", "weather", "feeds", "clock"], "ui": {"hovering": true},
+   "alerts": [{"plugin": "@shima", "alert": {"key": "failed.feeds", "severity": "warn", "title": "El plugin «Feeds» falló", "body": "Clic para ver el plugin", "icon": {"glyph": "Error", "tone": "warn"}}}]},
+  {"name": "confirm-scheme", "cast": ["builds", "downloads", "system", "music", "clock"], "ui": {"question": ["builds", "shima-demo", "shima-demo://pipelines/web-app"]}}
+ ],
+ "animations": [
+  {"name": "island", "fps": 25, "dpi": 144, "steps": [
+   ["pill-music", 1500],
+   ["page-music", 2200],
+   ["page-builds", 1800],
+   ["pill-music", 1000],
+   ["banner-warn", 2200],
+   ["pill-music", 1200]
+  ]}
+ ]
+}

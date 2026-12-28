@@ -10,10 +10,13 @@ publish.workspace = true
 [dependencies]
 # Renderer: wgpu (pure Rust; DX12/Vulkan on Windows, Vulkan on Linux). `accesskit` exposes the
 # widget tree as UIA on Windows, which is how windows-sosa-mcp drives the app.
+# `clipboard` (arboard): without it egui only pastes from its own in-process clipboard, so
+# Ctrl+V of a token copied elsewhere does nothing.
 # Disabled vs eframe defaults: `system_fonts` (keeps the font set identical on Linux/Windows so
 # the kittest snapshot and the Windows capture match), `web_screen_reader`.
 eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
+    "clipboard",
     "default_fonts",
     "wgpu",
     "x11",

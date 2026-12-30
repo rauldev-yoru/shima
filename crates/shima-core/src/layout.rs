@@ -303,12 +303,14 @@ pub struct TabSpec<'a> {
     pub attention: bool,
 }
 
-/// The plugin's tab: its name, plus the page shown when it has several; its SVG, else the first
-/// page's glyph.
+/// The plugin's tab: its name, plus the page shown when it has several (once when that page is
+/// named like the plugin: "Homelab · Homelab" reads as a glitch); its SVG, else the first page's
+/// glyph.
 pub fn plugin_tab<'a>(id: &'a str, name: &str, view: Option<&'a View>, page: Option<&Page>, svg: Option<Arc<[u8]>>) -> TabSpec<'a> {
     let pages = view.map_or(&[][..], |v| &v.pages[..]);
+    let same = |p: &Page| p.title.trim().to_lowercase() == name.trim().to_lowercase();
     let title = match page {
-        Some(p) if pages.len() > 1 => format!("{name} · {}", p.title),
+        Some(p) if pages.len() > 1 && !same(p) => format!("{name} · {}", p.title),
         _ => name.to_owned(),
     };
     let glyph = pages.first().and_then(|p| p.icon.as_ref()).map(|i| i.glyph.as_str());
@@ -1415,6 +1417,8 @@ mod tests {
         let targets: Vec<_> = f.boxes.iter().filter_map(|b| b.target.clone().map(|t| (b.id.as_str(), t))).collect();
         assert_eq!(targets, [(SETTINGS_ID, Target::Settings), ("tab:a", Target::Tab(0)), ("tab:b", Target::Tab(1))]);
         assert_eq!(tabs[0].title, "Alfa · Y", "a plugin with several pages names the one shown");
+        let h = view(json!({"shima": "view/1", "rev": 1, "pages": [{"id": "a", "title": "Agentes"}, {"id": "h", "title": " homelab "}]}));
+        assert_eq!(plugin_tab("h", "Homelab", Some(&h), Some(&h.pages[1]), None).title, "Homelab", "a page named like the plugin: the name once");
         assert!(f.prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text.contains("falló"))));
         assert!(inside_slots(&f));
     }

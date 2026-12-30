@@ -218,6 +218,7 @@ crates/shima-core/fixtures/showcase/ made-up README / plugin-guide scenes (docs 
 crates/shima-plugin/src/lib.rs      Rust SDK
 crates/shima-settings/src/{lib,model,strings,cli}.rs  settings window, its model (shared with the CLI), Spanish strings, CLI
 tools/pc_island.ps1                 PC check of the live island through the pipe (run by ./dev.sh pc-island)
+tools/pc_page.ps1                   PC check of closing the page on leave and of republish costs (run by ./dev.sh pc-page)
 tools/mask_capture.py               masks the corners of pc-island's screen captures (server side)
 tools/pc_plugins.ps1                PC check of the host (run by ./dev.sh pc-plugins)
 tools/pc_consent.ps1                PC check of consent, settings and secrets (run by ./dev.sh pc-consent)
@@ -251,7 +252,10 @@ without flags to prove the default; the island is always closed afterwards, kill
 fails), `./dev.sh pc-island` (the live island driven only through the pipe: plugin views, clicks,
 hover intent, host alerts, settings hand-off, idle frames, focus; captures with the corners
 masked in `.pc-captures/`, also copied to `SHIMA_CAPTURE_COPY_DIR` when set in the environment or
-`.pc.env`), `./dev.sh pc-clock` (the built-in clock against Windows' own short time, one frame
+`.pc.env`), `./dev.sh pc-page` (a banner clicked before the hover time opens a page that closes on
+leave, the pipe's `expand` stays until hovered, and with the page open an identical republish
+costs 0 frames and a height change only repaints; with the user's pointer resting on the island
+those last checks print SKIP; < 1 min on screen), `./dev.sh pc-clock` (the built-in clock against Windows' own short time, one frame
 per minute on the minute, time/resume/format messages, hello over the clock, the plugin order
 ranking alerts through the settings CLI, the empty pill; ~2.5 min on screen), `./dev.sh pc-music`
 (the music built-in with the silent fixture session: shown on pill and page, 0 frames collapsed

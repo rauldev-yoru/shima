@@ -5,7 +5,7 @@
 .DESCRIPTION
   Dot-sourced by every pc_*.ps1 and measure_island.ps1 (Suspend-DailyShima before the dev island
   starts, Resume-DailyShima as the last step of the script's finally; also the shared pipe
-  helpers Q, St and Until), or run by dev.sh:
+  helpers Q, St, Until, Plugin, Settled, Centre and Tap), or run by dev.sh:
   -DailyAction suspend before a run without a script of its own (pc-show-settings), and
   -DailyAction resume after every run (a no-op unless a pause is still recorded).
 
@@ -47,12 +47,24 @@ function Q($c) {
   } finally { $p.Dispose() }
 }
 function St { (Q 'state') | ConvertFrom-Json }
+# A script that reads timings of a few hundred ms (hover, leave grace) sets this lower once, and
+# every Until without an explicit step, Settled's included, polls at that rate.
+$ShimaStepMs = 100
 # Poll $cond every $step ms for at most $ms; whether it became true.
-function Until([scriptblock]$cond, [int]$ms = 10000, [int]$step = 100) {
+function Until([scriptblock]$cond, [int]$ms = 10000, [int]$step = $ShimaStepMs) {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds $step }
   return $false
 }
+function Plugin($id) { (Q 'plugins') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.id -eq $id } }
+function Settled { [void](Until { -not (St).animating } 3000) }
+# Centre of box $id in frame DIPs, as whole numbers (the PC's locale writes decimals with a comma).
+function Centre($id) {
+  $b = ((Q 'boxes') | ConvertFrom-Json).boxes | Where-Object { $_.id -eq $id } | Select-Object -First 1
+  if ($b) { '{0} {1}' -f [int][math]::Round($b.rect[0] + $b.rect[2] / 2), [int][math]::Round($b.rect[1] + $b.rect[3] / 2) }
+}
+# Press and release at a point, by position, like the mouse (dev pipe `tap`).
+function Tap($xy) { ((Q "tap $xy") | ConvertFrom-Json).effect }
 
 function Suspend-DailyShima([int]$Ms = 600000) {
   $st = Send-ShimaPipe 'state'

@@ -53,6 +53,14 @@
 #                               left (island visible < 2 min). Captures of the shape rect only,
 #                               corners masked here, into .pc-captures/ (and SHIMA_CAPTURE_COPY_DIR
 #                               from the environment or .pc.env when set)
+#   ./dev.sh pc-page            build-win -> pc-stop -> push both exes, tools/pc_page.ps1 and hello,
+#                               hello-steady / hello-flap (hello-py --steady / --flap) -> run the
+#                               island like pc-island (dev, dry effects, throwaway data, pipe only):
+#                               every page the mouse opened closes on leave (after a tab tap, the
+#                               scheme question cancelled or accepted, a banner tapped before the
+#                               hover time), the pipe's expand stays until hovered and left, and
+#                               with the page open an identical republish costs 0 frames and a
+#                               height or text change only repaints (0 animations). < 1 min
 #   ./dev.sh pc-clock           build-win -> pc-stop -> push both exes, tools/pc_clock.ps1 and hello
 #                               -> on the PC, in a throwaway SHIMA_DATA_DIR with hello installed and
 #                               approved by the settings CLI: hello (relevance 10) owns the pill over
@@ -707,6 +715,60 @@ cmd_pc_island() {
   return $rc
 }
 
+cmd_pc_page() {
+  local T0 t0 out rc=0 n; T0=$(now)
+  build_win pc-build || return 1
+  cmd_pc_stop || return 1
+  $PC stop "$PC_SUBDIR\\plugins\\hello\\hello.exe" >/dev/null 2>&1
+  local src="$LOG_DIR/page-plugins"
+  rm -rf "$src"; mkdir -p "$src/hello"
+  cp "$WIN_HELLO_EXE" examples/hello/icon.svg examples/hello/shima-plugin.json "$src/hello/"
+  for n in steady flap; do
+    mkdir -p "$src/hello-$n"; cp examples/hello-py/main.py "$src/hello-$n/"
+    jq --arg n "$n" '.id = "hello-\($n)" | .name = "hello-\($n)" | .entry.args += ["--\($n)"]' examples/hello-py/shima-plugin.json >"$src/hello-$n/shima-plugin.json"
+  done
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/pc_page.ps1 || return 1
+  t0=$(now)
+  if out=$($PC push "$src"/* --to "$PC_SUBDIR\\plugins" 2>&1); then line PASS pc-push-plugins "dirs=$(ls "$src" | wc -l)" "$t0"
+  else echo "$out"; line FAIL pc-push-plugins "" "$t0"; return 1; fi
+
+  local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
+  local script="$root\\$PC_SUBDIR\\pc_page.ps1"
+  t0=$(now)
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 170 2>&1 | tr -d '\r')
+  local log="$LOG_DIR/pc-page.log"
+  echo "$out" >"$log"
+  if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
+    $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
+    $PC stop "$PC_EXE" --force 2>&1 | tail -1
+    $PC fetch "$PC_SUBDIR\\page-run" --out "$LOG_DIR/page-run-leftover" --remove 2>&1 | tail -1
+    daily_after "$out"
+    line FAIL pc-page-run "exec timed out; script, island and data removed log=$log" "$t0"; return 1
+  fi
+  daily_after "$out"
+  grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-page-run "no STARTED log=$log" "$t0"; return 1; }
+  line PASS pc-page-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check pc-page-started STARTED 'plugins_running=True'
+  check pc-page-leave-banner LEAVE_BANNER 'click=\[expand\]/page closed=True mode=(banner|pill)'
+  if grep -q '^SKIP cursor_over_island' <<<"$out"; then
+    # The island reads the real cursor after each shape change: the user's resting pointer would
+    # take the pinned page as the mouse's.
+    line SKIP pc-page-pinned "cursor_over_island: leave the mouse away from the island and rerun" "$(now)"
+  else
+    check pc-page-pinned PINNED 'mode=page tab=hello-steady'
+    check pc-page-pinned-leave PINNED_LEAVE 'closed=True mode=pill'
+    check pc-page-steady STEADY 'revs=[1-9][0-9]* frames=0 animations=0 heights=[0-9]+ tab=hello-steady mode=page'
+    check pc-page-flap FLAP 'revs=[1-9][0-9]* frames=[1-9][0-9]* animations=0 heights=[0-9]+,[0-9]+ tab=hello-flap mode=page'
+    check pc-page-tick TICK 'revs=[1-9][0-9]* frames=[1-9][0-9]* animations=0 heights=[0-9]+ tab=hello mode=page'
+  fi
+  check pc-page-quit QUIT 'exited=True'
+  check pc-page-left LEFT 'pids=\[\]'
+  check pc-page-focus FOREGROUND 'taken=False'
+  if grep -q '^KILLED' <<<"$out"; then grep '^KILLED' <<<"$out"; line FAIL pc-page-killed "" "$(now)"; rc=1; fi
+  if [ $rc -eq 0 ]; then line PASS pc-page "log=$log" "$T0"; else line FAIL pc-page "log=$log" "$T0"; fi
+  return $rc
+}
+
 cmd_pc_clock() {
   local T0 t0 out rc=0; T0=$(now)
   build_win pc-build || return 1
@@ -1155,6 +1217,7 @@ case "${1:-}" in
   pc-plugins) cmd_pc_plugins ;;
   pc-consent) cmd_pc_consent ;;
   pc-island) cmd_pc_island ;;
+  pc-page) cmd_pc_page ;;
   pc-clock) cmd_pc_clock ;;
   pc-music) cmd_pc_music ;;
   pc-lyrics) cmd_pc_lyrics ;;

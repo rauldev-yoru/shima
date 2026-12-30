@@ -48,31 +48,11 @@ public static class ShimaIsl {
 }
 '@
 
-function Q($c) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $ShimaPipeName, [IO.Pipes.PipeDirection]::InOut)
-  $p.Connect(3000); $w = New-Object IO.StreamWriter($p); $w.AutoFlush = $true; $w.WriteLine($c)
-  $r = New-Object IO.StreamReader($p); $x = $r.ReadLine(); $p.Dispose(); $x
-}
-function St { (Q 'state') | ConvertFrom-Json }
-function Plugin($id) { (Q 'plugins') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.id -eq $id } }
-function Until([scriptblock]$cond, [int]$ms = 10000) {
-  $sw = [Diagnostics.Stopwatch]::StartNew()
-  while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 100 }
-  return $false
-}
-function Settled { [void](Until { -not (St).animating } 3000) }
 function Invoke-Box($id) { $r = (Q "invoke $id") | ConvertFrom-Json; Settled; $r }
 # The pipe's hover waits the system hover time to open and the leave grace to close.
 function Hover-On { [void](Q 'hover on'); [void](Until { (St).hovering } 3000); Settled }
 function Hover-Off { [void](Q 'hover off'); [void](Until { -not (St).hovering } 3000); Settled }
 function Boxes { ((Q 'boxes') | ConvertFrom-Json).boxes | ForEach-Object { $_.id } }
-# Centre of box $id in frame DIPs, as whole numbers (the PC's locale writes decimals with a comma).
-function Centre($id) {
-  $b = ((Q 'boxes') | ConvertFrom-Json).boxes | Where-Object { $_.id -eq $id } | Select-Object -First 1
-  if ($b) { '{0} {1}' -f [int][math]::Round($b.rect[0] + $b.rect[2] / 2), [int][math]::Round($b.rect[1] + $b.rect[3] / 2) }
-}
-# Press and release at a point, by position, like the mouse (dev pipe `tap`).
-function Tap($xy) { ((Q "tap $xy") | ConvertFrom-Json).effect }
 # Does the window of process $id show an element named $name (UIA, our settings window only)?
 function Shows($id, $name) {
   $A = [Windows.Automation.AutomationElement]
@@ -80,13 +60,18 @@ function Shows($id, $name) {
   if (-not $win) { return $false }
   [bool]$win.FindFirst([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition($A::NameProperty, $name)))
 }
-$fgTaken = $false
-function Fg {
+$fgTaken = $false; $fgBy = ''
+# $where: the step that saw it, so a taken foreground names its step and process.
+function Fg($where = 'end') {
   $fp = [ShimaIsl]::FgPid()
-  if ($fp -eq $proc.Id -or @(Children | Where-Object { $_.ProcessId -eq $fp }).Count -gt 0) { $script:fgTaken = $true }
+  $child = @(Children | Where-Object { $_.ProcessId -eq $fp }) | Select-Object -First 1
+  if ($fp -eq $proc.Id -or $child) {
+    if (-not $script:fgTaken) { $script:fgBy = " by=$(if ($child) { $child.Name } else { 'shima.exe' })@$where" }
+    $script:fgTaken = $true
+  }
 }
 function Cap($tag) {
-  Settled; Fg
+  Settled; Fg $tag
   # Fail closed: never a capture while the music built-in could show the user's music.
   if ((Plugin 'music').state -ne 'Disabled') { "SKIPPED capture=$tag music_enabled"; return }
   $st = St; $r = $st.shape_rect; $cw = [int]($r.right - $r.left); $ch = [int]($r.bottom - $r.top)
@@ -165,7 +150,7 @@ try {
   "OWNER owner=$($st.owner) mode=$($st.mode)"
   # Idle with plugins loaded and the island collapsed: hello-py publishes every 2 s (not the
   # owner, so nothing to draw), hello doesn't tick while hidden.
-  $i0 = St; Start-Sleep -Seconds 15; $i1 = St; Fg
+  $i0 = St; Start-Sleep -Seconds 15; $i1 = St; Fg 'idle'
   "IDLE frames=$($i1.frames_rendered_total - $i0.frames_rendered_total) animations=$($i1.animations_started - $i0.animations_started) mode=$($i1.mode) seconds=15 hovering=$($i1.hovering)"
 
   # Hover intent. A pointer passing over the island (shorter than the hover time) opens nothing
@@ -195,7 +180,7 @@ try {
   Start-Sleep -Seconds 2
   $sets = @(Children | Where-Object { $_.Name -eq 'shima-settings.exe' })
   $selected = $false; if ($first) { $selected = Until { Shows $first.ProcessId 'Hello Lazy' } 8000 }
-  Fg
+  Fg 'settings'
   "SETTINGS gear=[$($g.effect)] alert=[$($o.effect)] running=$($sets.Count) same_window=$($sets.Count -eq 1 -and $first -and $sets[0].ProcessId -eq $first.ProcessId) selected=$selected"
   foreach ($x in $sets) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }
 
@@ -287,7 +272,7 @@ try {
   Start-Sleep -Milliseconds 300
   $left = @($seen.Keys | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
   "LEFT pids=[$($left -join ',')] seen=$($seen.Count) script_ms=$($script.ElapsedMilliseconds)"
-  "FOREGROUND taken=$fgTaken"
+  "FOREGROUND taken=$fgTaken$fgBy"
 } finally {
   # Never leave the island, a plugin or a settings window of this run behind, even when the island
   # died first: anything running from this folder that started after it (pids get reused).

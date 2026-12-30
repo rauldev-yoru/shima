@@ -41,7 +41,6 @@ public static class ShimaFs {
 }
 '@
 
-function Plugin($id) { (Q 'plugins') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.id -eq $id } }
 function Run($file, $arguments) {
   $psi = New-Object Diagnostics.ProcessStartInfo $file
   $psi.Arguments = $arguments; $psi.WorkingDirectory = $root; $psi.UseShellExecute = $false

@@ -6,6 +6,9 @@ docs/plugin-protocol.md. A counter view every 2 s and one alert, cleared at the 
 `--crash-after S` / `--hang-after S` exit with code 3 / stop answering, `--flood` sends requests
 and never reads stdin, `--spam` reads stdin normally but sends `log` notifications as fast as it
 can: they exercise supervision, the stdin write timeout and the host's input budget.
+`--steady` keeps the counter still (every tick republishes the same view) and `--flap` (counter
+still too) adds a line on every other tick (the page's height flips, like a polled server whose
+probe times out now and then): they measure what a republish costs the island.
 `--probe-control-pipe` (Windows) sends `settings-changed hello` and `quit` to the island's control
 pipe and `open hello` to a running shima-settings window's hand-off pipe, and logs the answers on
 stderr: a plugin must be refused at both. `--swap-buttons` adds a "Cambiar orden" button that
@@ -21,6 +24,8 @@ def flag(name):
 
 
 CRASH, HANG, STARTED = flag("--crash-after"), flag("--hang-after"), time.monotonic()
+FLAP = "--flap" in sys.argv
+STEADY = FLAP or "--steady" in sys.argv
 SECRET_ID = 2  # id of our secrets/get request; the answer says whether the token is set
 greeting, has_token, rev = "Hola", False, 0
 out_lock = threading.Lock()  # --spam writes from a second thread: whole lines only
@@ -89,6 +94,8 @@ def view(n):
     items = [{"k": "Contador", "v": str(n)}, {"k": "Secreto configurado", "v": "sí" if has_token else "no"}]
     reset = {"type": "button", "id": "reset", "text": "Reiniciar", "action": {"kind": "command", "id": "reset"}}
     body = [{"type": "kv", "id": "count", "items": items}, reset]
+    if FLAP and ticks % 2:
+        body.insert(1, {"type": "text", "id": "flap", "text": "Servicio sin respuesta", "style": "footnote", "tone": "warn"})
     if "--swap-buttons" in sys.argv:
         swap = {"type": "button", "id": "swap", "text": "Cambiar orden", "action": {"kind": "command", "id": "swap"}}
         body[1] = {"type": "stack", "id": "buttons", "dir": "h", "gap": "s", "children": [swap, reset] if swapped else [reset, swap]}
@@ -115,15 +122,16 @@ if "--flood" in sys.argv:  # the host's ~1 KiB answers (the method name comes ba
 SECRETS = False  # set from initialize: the host grants the secrets capability
 inbox = queue.Queue()
 threading.Thread(target=reader, daemon=True).start()
-count, next_tick = 0, None
+count, ticks, next_tick = 0, 0, None
 while True:
     try:
         line = inbox.get(timeout=None if next_tick is None else max(0, next_tick - time.monotonic()))
     except queue.Empty:  # timer tick
         misbehave()
-        count += 1
+        ticks += 1
+        count += 0 if STEADY else 1
         publish()
-        if count == 3:
+        if ticks == 3:
             send({"method": "alert/clear", "params": {"key": "hello-py"}})
         next_tick = time.monotonic() + 2
         continue

@@ -19,7 +19,8 @@
 //!   advanced values (the clock's minute, countdowns, a banner leaving, staleness) arm one one-shot
 //!   timer. A time set, a zone or regional-format change and a resume from sleep lay out again
 //!   and re-arm it (timers don't run while asleep). With animations off (Settings >
-//!   Accessibility) the shape jumps to its target in one frame.
+//!   Accessibility), and for a plugin's update of the page on screen, the shape jumps to its
+//!   target in one frame.
 //! * Hides (`SW_HIDE`) while a full-screen app holds its monitor (`fullscreen`): no frame, no
 //!   host timer, alerts wait (busy), plugins keep running; comes back without activating, topmost
 //!   again, at its current shape. Locked or with the display off it draws nothing either. The
@@ -571,6 +572,12 @@ impl App {
     /// Lay out what is on screen again and draw it if it changed (springing to a new shape when
     /// its size did). Returns whether a frame was drawn.
     fn refresh(&mut self) -> bool {
+        self.refresh_with(false)
+    }
+
+    /// [`Self::refresh`]; `content`: what changed came by itself (a plugin update, a timer), not
+    /// from the user.
+    fn refresh_with(&mut self, content: bool) -> bool {
         if self.paused() {
             // Nothing is shown or advanced: the refresh when the pause ends catches up.
             self.publish();
@@ -603,6 +610,9 @@ impl App {
         }
         let appeared = c.surface != self.surface;
         let changed = appeared || c.frame != self.frame;
+        let (before, after) = ((self.surface, self.visible.as_deref()), (c.surface, c.visible.as_deref()));
+        let same_page = content && after.0 == Surface::Page && before == after;
+        let snap = crate::ui::snaps(before, after, content, self.morph.settled());
         if appeared {
             self.content_t0 = Instant::now();
             self.nodes.appeared();
@@ -614,11 +624,16 @@ impl App {
             self.visible = c.visible;
         }
         let was_animating = self.animating();
-        if std::mem::take(&mut self.jump) || (target != self.morph.target() && self.reduced_motion) {
+        let reshaped = target != self.morph.target();
+        if std::mem::take(&mut self.jump) || (reshaped && (self.reduced_motion || snap)) {
             // No spring: the next frame shows the new shape whole.
             (self.morph, self.from) = (Morph::new(target), target);
-        } else if target != self.morph.target() {
-            self.from = self.morph.shape();
+        } else if reshaped {
+            if !same_page {
+                // A plugin update during the user's spring (opening, a tab) retargets it without
+                // fading the content out again.
+                self.from = self.morph.shape();
+            }
             self.morph.set_target(target);
         }
         let drawn = if self.animating() {
@@ -945,7 +960,7 @@ impl App {
             self.restart_changed_nodes(&changes);
         }
         if touched && !self.quitting {
-            self.refresh();
+            self.refresh_with(true);
         }
         if self.quitting && self.host.all_stopped() && self.fs.is_some() {
             self.close();
@@ -1392,7 +1407,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == SURFACE_TIMER => {
             with_app(|a| {
-                if a.refresh() {
+                if a.refresh_with(true) {
                     a.timer_frames += 1;
                     a.publish();
                 }

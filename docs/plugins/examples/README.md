@@ -14,7 +14,9 @@ set), raise an alert at start and clear it later, and handle a `command` button.
 
 Both also take flags that misbehave on purpose (`--crash-after <s>`, `--hang-after <s>`; hello-py
 also `--flood`, `--spam`) — Shima's own tests use them to exercise crash backoff, hang detection
-and the input budget.
+and the input budget. hello-py's `--steady` (the counter stays still: every tick republishes the
+same view) and `--flap` (counter still too, plus a line on every other tick, so the page's height
+flips) measure what a republish costs the island.
 
 Try them:
 

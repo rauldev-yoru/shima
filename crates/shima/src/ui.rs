@@ -167,6 +167,15 @@ pub fn banner_id(l: &Live) -> String {
     format!("{}/{}", l.plugin, l.spec.key)
 }
 
+/// Whether a new shape size shows at once instead of springing to it. `content`: the change came
+/// from a plugin update or a timer, not from the user; `settled`: the user's own spring (opening,
+/// a tab) is over. New content on the page already on screen only repaints: a spring fades the
+/// content out and back in, and a polled page whose height flips read as flicker on every poll.
+/// Mid-spring it retargets instead, so an opening is never cut short.
+pub fn snaps(before: (Surface, Option<&str>), after: (Surface, Option<&str>), content: bool, settled: bool) -> bool {
+    content && settled && after.0 == Surface::Page && before == after
+}
+
 /// The island's interaction state (the shape's animation lives in the island).
 #[derive(Clone, Debug, Default)]
 pub struct Ui {
@@ -612,6 +621,17 @@ mod tests {
         ui.expand(None, false);
         ui.leave();
         assert_eq!(ui.surface(&s), Surface::Page, "the pipe's expand is sticky");
+    }
+
+    #[test]
+    fn only_a_plugins_update_of_the_page_on_screen_skips_the_spring() {
+        let page = (Surface::Page, Some("homelab"));
+        assert!(snaps(page, page, true, true));
+        assert!(!snaps(page, page, true, false), "the user's spring (opening, a tab) is still running");
+        assert!(!snaps(page, page, false, true), "the user's click on the page springs");
+        assert!(!snaps((Surface::Page, Some("music")), page, true, true), "another tab");
+        assert!(!snaps((Surface::Pill, None), page, true, true), "the page appearing");
+        assert!(!snaps((Surface::Pill, None), (Surface::Pill, None), true, true), "the pill keeps its spring");
     }
 
     #[test]

@@ -12,8 +12,10 @@
 //!   own window with the system's hover time, and a short grace timer after the mouse leaves;
 //!   clicks resolved by position on the frame on screen (press and release on the same box),
 //!   attributed to the banner alert that frame showed and ignored for 400 ms after the banner
-//!   changes under the pointer; a hovered banner holds its time. WM_MOUSEACTIVATE answers
-//!   MA_NOACTIVATE, so the island never takes focus.
+//!   changes under the pointer; a hovered banner holds its time. A click before the hover time
+//!   counts as a resting pointer, so every page the mouse opened closes when it leaves; only the
+//!   pipe's `expand` stays, until the mouse has been on it. WM_MOUSEACTIVATE answers
+//!   MA_NOACTIVATE, so the island never takes focus (no Esc to close a page: leaving closes it).
 //! * Idle renders nothing: the message loop blocks in GetMessage; a frame loop (paced by
 //!   DwmFlush) runs only while the shape springs or a bounded pulse/sweep is on screen; host-
 //!   advanced values (the clock's minute, countdowns, a banner leaving, staleness) arm one one-shot
@@ -52,7 +54,7 @@ use crate::model::{
     Command, D3dDriver, IslandArgs, Morph, PILL, Shape, Snapshot, SystemEvent, TOP_MARGIN, ack_json, canvas_dips, canvas_px, error_json, shape_rect_dips, window_origin,
 };
 use crate::tray::TrayCmd;
-use crate::ui::{DEV_SOURCE, Effect, Intent, IntentStep, LEAVE_GRACE_MS, NodeClock, Scene, Surface, Ui, banner_id};
+use crate::ui::{DEV_SOURCE, Effect, Intent, IntentStep, NodeClock, Scene, Surface, Ui, banner_id};
 use paint::{Body, Painter};
 use render::GpuTarget;
 use serde_json::json;
@@ -76,7 +78,7 @@ use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegister
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_CANCEL, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
@@ -217,6 +219,9 @@ struct App {
     display_off: bool,
     /// The next frame shows the target shape at once (no spring) after a pause.
     jump: bool,
+    /// Cursor (screen px) at the last button press or release: a click that shrank the surface
+    /// under a still pointer is not a leave ([`crate::ui::pointer_left`]).
+    click_at: Option<(i32, i32)>,
     power: Option<HPOWERNOTIFY>,
     /// Session-notification registrations still to try ([`WTS_TIMER`]); 0 once done or given up.
     wts_left: u32,
@@ -650,9 +655,38 @@ impl App {
         } else {
             false
         };
+        if reshaped && !self.animating() {
+            self.pointer_check();
+        }
         self.arm_surface_timer();
         self.publish();
         drawn
+    }
+
+    /// The window region changed (SetWindowRgn) under a pointer that stayed still: Windows may send
+    /// no WM_MOUSELEAVE for that (it does for a window shown, hidden or moved), so a page closed
+    /// under a resting pointer never got its leave. Look where the cursor is; a pointer found over
+    /// the island is left alone ([`crate::ui::pointer_left`]).
+    fn pointer_check(&mut self) {
+        let mut p = POINT::default();
+        if self.paused() || unsafe { GetCursorPos(&mut p) }.is_err() {
+            return;
+        }
+        let over = unsafe { WindowFromPoint(p) } == self.hwnd;
+        if crate::ui::pointer_left(over, self.tracking, self.click_at, (p.x, p.y)) {
+            // Its WM_MOUSELEAVE may still come: cancelled, so the leave happens once. TME_CANCEL
+            // names every kind of tracking it cancels.
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_CANCEL | TME_LEAVE | TME_HOVER,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.mouse_leave();
+        }
     }
 
     /// Hold the banner alert `next` (`<source>/<key>`) and release the one held before.
@@ -693,6 +727,7 @@ impl App {
             self.last_anim_ms = self.anim_started.elapsed().as_millis() as u32;
             self.last_anim_frames = self.anim_frames;
             self.arm_surface_timer();
+            self.pointer_check();
         }
         self.publish();
     }
@@ -811,6 +846,7 @@ impl App {
         if !self.paused() {
             self.render();
         }
+        self.pointer_check();
         self.publish();
     }
 
@@ -1011,14 +1047,33 @@ impl App {
     /// A click on `b`, attributed to what the frame on screen showed (its surface and banner
     /// alert).
     fn click_box(&mut self, b: NodeBox) -> String {
+        let early = self.intent.clicked();
+        if early {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+            }
+            self.ui.touched();
+        }
         let (surface, shown) = (self.surface, self.banner.clone());
         let effect = self.with_scene(|ui, s, host| ui.click(&b, surface, shown.as_deref(), s, |p, scheme| host.scheme_confirmed(p, scheme)));
-        self.perform(effect)
+        let done = self.perform(effect);
+        if early {
+            // touched() turned hovering on: a banner shows its actions and holds its time even
+            // when the click's effect draws nothing (Settings).
+            self.refresh();
+        }
+        done
     }
 
     /// The left button went down at client pixel (`x`, `y`).
     fn press(&mut self, x: i32, y: i32) {
         self.pressed = self.box_at(&self.frame, x, y);
+    }
+
+    /// The real mouse pressed or released its button here (not the pipe's `tap`): remember where.
+    fn note_click(&mut self) {
+        let mut c = POINT::default();
+        self.click_at = unsafe { GetCursorPos(&mut c) }.ok().map(|()| (c.x, c.y));
     }
 
     /// The left button came up at (`x`, `y`): a click when it is on the box it went down on,
@@ -1153,7 +1208,7 @@ impl App {
                     self.perform(e);
                 }
                 IntentStep::StartGrace => {
-                    SetTimer(Some(self.hwnd), GRACE_TIMER, LEAVE_GRACE_MS, None);
+                    SetTimer(Some(self.hwnd), GRACE_TIMER, crate::ui::leave_grace_ms(self.surface), None);
                 }
                 IntentStep::CancelGrace => {
                     let _ = KillTimer(Some(self.hwnd), GRACE_TIMER);
@@ -1187,7 +1242,7 @@ impl App {
     }
 
     fn mouse_leave(&mut self) {
-        self.tracking = false;
+        (self.tracking, self.click_at) = (false, None);
         (self.pressed, self.pointer) = (None, None);
         self.ui.hover = None;
         let step = self.intent.left();
@@ -1219,7 +1274,7 @@ impl App {
             }
             Command::Expand => {
                 let owner = self.host.owner().plugin.map(str::to_owned);
-                let e = self.ui.expand(owner.as_deref(), false);
+                let e = self.ui.expand(owner.as_deref(), true);
                 self.perform(e);
                 ack_json(c)
             }
@@ -1376,12 +1431,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = point(lp);
-            with_app(|a| a.press(x, y));
+            // A press can come with no move before it (the island grew under a still pointer):
+            // tracking starts here, so the leave of what this click opens still comes.
+            with_app(|a| {
+                a.note_click();
+                a.mouse_move(x, y);
+                a.press(x, y);
+            });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let (x, y) = point(lp);
-            with_app(|a| a.release(x, y));
+            with_app(|a| {
+                a.note_click();
+                a.release(x, y)
+            });
             LRESULT(0)
         }
         effects::WM_APP_EFFECT => {
@@ -1728,6 +1792,7 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         locked: false,
         display_off: false,
         jump: false,
+        click_at: None,
         power,
         wts_left: if wts_pending { WTS_RETRIES } else { 0 },
         tray,

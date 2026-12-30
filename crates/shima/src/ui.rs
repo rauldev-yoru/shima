@@ -19,6 +19,9 @@ pub const DEV_SOURCE: &str = "@dev";
 pub const SNOOZE_MS: i64 = 15 * 60_000;
 /// After the mouse leaves, how long the island waits before it closes what the hover opened.
 pub const LEAVE_GRACE_MS: u32 = 300;
+/// The same while the first-use question is up: it is shorter than the page it came from, and if
+/// Windows counts that as a leave under a still pointer the question must not cancel itself.
+pub const CONFIRM_GRACE_MS: u32 = 1_500;
 /// A node changing on screen restarts its bounded animation (pulse, sweep) at most this often.
 pub const RESTART_GAP_MS: i64 = 60_000;
 
@@ -82,7 +85,7 @@ pub enum IntentStep {
     Enter,
     /// Back within the grace: keep everything open.
     CancelGrace,
-    /// Arm the [`LEAVE_GRACE_MS`] timer.
+    /// Arm the [`leave_grace_ms`] timer.
     StartGrace,
     /// The grace ran out: [`Ui::leave`].
     Leave,
@@ -131,6 +134,17 @@ impl Intent {
         *self = Intent::Out;
         IntentStep::Leave
     }
+
+    /// A click before the hover time ran out: clicking is intent enough, so the island counts the
+    /// pointer as resting ([`Ui::touched`]) and its leave closes what the click opened. Returns
+    /// whether that happened.
+    pub fn clicked(&mut self) -> bool {
+        let early = *self == Intent::Arriving;
+        if early {
+            *self = Intent::In;
+        }
+        early
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,12 +190,28 @@ pub fn snaps(before: (Surface, Option<&str>), after: (Surface, Option<&str>), co
     content && settled && after.0 == Surface::Page && before == after
 }
 
+/// How long the hover intent waits after a leave on `surface`.
+pub fn leave_grace_ms(surface: Surface) -> u32 {
+    if surface == Surface::Confirm { CONFIRM_GRACE_MS } else { LEAVE_GRACE_MS }
+}
+
+/// Whether the island, looking at the cursor after its shape changed (Windows sends no message
+/// for that), counts the pointer as gone: `over` its window or not, `tracking` its leave. Only a
+/// leave is made up, never an arrival: a still pointer the island grew under made no move toward
+/// it, so it neither opens a page nor holds a banner until it really moves. A click that shrank
+/// the surface (the question, a shorter page) under a pointer still at `click_at` is not a leave
+/// either: Windows' own WM_MOUSELEAVE comes with its first move, since TME_LEAVE stays armed.
+pub fn pointer_left(over: bool, tracking: bool, click_at: Option<(i32, i32)>, cursor: (i32, i32)) -> bool {
+    !over && tracking && click_at != Some(cursor)
+}
+
 /// The island's interaction state (the shape's animation lives in the island).
 #[derive(Clone, Debug, Default)]
 pub struct Ui {
     pub expanded: bool,
-    /// Expanded by the mouse: leaving collapses it (the pipe's `expand` is sticky).
-    pub hover_expanded: bool,
+    /// Opened by the pipe's `expand`: a leave doesn't close it until the mouse has been on it (it
+    /// is then the mouse's, like every page a hover or a click opened).
+    pub pinned: bool,
     /// The mouse is over the island (a banner then shows its actions).
     pub hovering: bool,
     pub mute_menu: bool,
@@ -348,29 +378,35 @@ impl Ui {
         (self.surface(s) == Surface::Page && at > s.clock.now_ms).then_some(at)
     }
 
-    /// Open the expanded view, on `plugin`'s tab when given; `hover`: by the mouse.
-    pub fn expand(&mut self, plugin: Option<&str>, hover: bool) -> Effect {
+    /// Open the expanded view, on `plugin`'s tab when given; `pin`: the pipe's `expand`, which a
+    /// leave doesn't close. Everything the mouse opens (hover, banner, `open_page`) closes on leave.
+    pub fn expand(&mut self, plugin: Option<&str>, pin: bool) -> Effect {
         if let Some(p) = plugin {
             self.tab = Some(p.to_owned());
         }
-        if self.expanded && !hover {
-            self.hover_expanded = false;
-        }
+        self.pinned |= pin;
         if self.expanded {
             return Effect::Redraw;
         }
-        (self.expanded, self.hover_expanded) = (true, hover);
+        self.expanded = true;
         Effect::Expand
     }
 
     pub fn collapse(&mut self) {
-        (self.expanded, self.hover_expanded, self.mute_menu, self.question) = (false, false, false, None);
+        (self.expanded, self.pinned, self.mute_menu, self.question) = (false, false, false, None);
+    }
+
+    /// The mouse acted on the island before its hover settled ([`Intent::clicked`]): it is over
+    /// it, and a pinned page becomes the mouse's.
+    pub fn touched(&mut self) {
+        (self.hovering, self.pinned) = (true, false);
     }
 
     /// The mouse came in: a closed pill opens on its owner's tab (its `open_page` if it has one),
-    /// a banner shows its actions.
+    /// a banner shows its actions, and a pinned page becomes the mouse's (leaving it closes it:
+    /// the way back to the pill from the pipe's `expand`).
     pub fn enter(&mut self, s: &Scene) -> Effect {
-        self.hovering = true;
+        (self.hovering, self.pinned) = (true, false);
         match self.surface(s) {
             Surface::Pill => {
                 let owner = s.owner.plugin.and_then(|p| s.faces.iter().find(|f| f.id == p));
@@ -379,7 +415,7 @@ impl Ui {
                 {
                     self.pages.insert(f.id.to_owned(), page.clone());
                 }
-                self.expand(owner.map(|f| f.id), true)
+                self.expand(owner.map(|f| f.id), false)
             }
             _ => Effect::Redraw,
         }
@@ -388,8 +424,8 @@ impl Ui {
     /// The mouse left: what it opened closes, and an unanswered question counts as Cancel.
     pub fn leave(&mut self) {
         (self.hovering, self.hover, self.mute_menu, self.question) = (false, None, false, None);
-        if self.hover_expanded {
-            (self.expanded, self.hover_expanded) = (false, false);
+        if !self.pinned {
+            self.expanded = false;
         }
     }
 
@@ -420,13 +456,13 @@ impl Ui {
             Target::OpenAlert => {
                 let Some((plugin, key)) = alert else { return Effect::None };
                 if plugin != HOST_SOURCE {
-                    return self.expand(Some(&plugin), self.hovering);
+                    return self.expand(Some(&plugin), false);
                 }
                 // A host alert is about the plugin named after the dot of its key; missing
                 // settings are fixed in shima-settings, a failure is read on its tab.
                 match key.split_once('.') {
                     Some(("settings", id)) => Effect::Settings { open: Some(id.to_owned()) },
-                    Some((_, id)) => self.expand(Some(id), self.hovering),
+                    Some((_, id)) => self.expand(Some(id), false),
                     None => Effect::None,
                 }
             }
@@ -476,7 +512,7 @@ impl Ui {
             Action::Command { id } => Effect::Invoke { plugin, id: id.clone() },
             Action::OpenPage { page } => {
                 self.pages.insert(plugin.clone(), page.clone());
-                self.expand(Some(&plugin), self.hovering)
+                self.expand(Some(&plugin), false)
             }
             // Host verbs are banner controls (layout::Target); elsewhere they do nothing.
             Action::Host { .. } => Effect::None,
@@ -618,9 +654,56 @@ mod tests {
         assert_eq!((ui.surface(&s), ui.visible_plugin(&s)), (Surface::Page, Some("hello")));
         ui.leave();
         assert_eq!(ui.surface(&s), Surface::Pill);
-        ui.expand(None, false);
+    }
+
+    #[test]
+    fn a_banner_clicked_before_the_hover_settled_closes_its_page_on_leave() {
+        // F5c: a banner clicked before the hover time ran out (not hovering yet) opened a page no
+        // leave closed.
+        let (w, mut q) = (World::new(), AlertQueue::default());
+        alert(&mut q, "hello", "disk", "warn");
+        let faces = w.faces(Health::Running);
+        let s = scene(&w, &mut q, &faces, NOW);
+        let mut ui = Ui::default();
+        assert_eq!(click(&mut ui, &s, BANNER_OPEN_ID, true), Effect::Expand);
         ui.leave();
-        assert_eq!(ui.surface(&s), Surface::Page, "the pipe's expand is sticky");
+        assert_eq!(ui.surface(&s), Surface::Banner);
+    }
+
+    #[test]
+    fn a_click_that_shrank_the_island_under_a_still_pointer_is_not_a_leave() {
+        // F5c: the question (shorter than its page) cancelled itself once its spring settled.
+        assert!(!pointer_left(false, true, Some((10, 20)), (10, 20)), "not moved since the click");
+        assert!(pointer_left(false, true, Some((10, 20)), (11, 20)), "moved");
+        assert!(pointer_left(false, true, None, (10, 20)), "no click");
+        assert!(leave_grace_ms(Surface::Confirm) > leave_grace_ms(Surface::Page));
+    }
+
+    #[test]
+    fn a_still_pointer_the_island_grew_under_is_not_a_hover() {
+        // F5c pc-island: the island growing under a resting cursor counted as a hover, opened the
+        // page by itself and started onDemand plugins.
+        assert!(!pointer_left(true, false, None, (10, 20)));
+        assert!(!pointer_left(true, true, None, (10, 20)));
+    }
+
+    #[test]
+    fn the_pipes_expand_stays_until_the_mouse_has_been_on_it() {
+        let (w, mut q) = (World::new(), AlertQueue::default());
+        let faces = w.faces(Health::Running);
+        let s = scene(&w, &mut q, &faces, NOW);
+        let mut ui = Ui::default();
+        ui.expand(Some("hello"), true);
+        click(&mut ui, &s, "tab:other", true);
+        ui.leave();
+        assert_eq!(ui.surface(&s), Surface::Page, "pinned");
+        assert_eq!(ui.enter(&s), Effect::Redraw);
+        ui.leave();
+        assert_eq!(ui.surface(&s), Surface::Pill, "hovered, then left");
+        ui.expand(None, true);
+        ui.touched();
+        ui.leave();
+        assert_eq!(ui.surface(&s), Surface::Pill, "clicked before the hover settled, then left");
     }
 
     #[test]
@@ -721,5 +804,7 @@ mod tests {
         assert_eq!((i.left(), i.moved()), (IntentStep::StartGrace, IntentStep::CancelGrace), "back within the grace: stays open");
         assert_eq!((i.grace_over(), i.left(), i.grace_over()), (IntentStep::None, IntentStep::StartGrace, IntentStep::Leave));
         assert_eq!(i, Intent::Out);
+        // A click before the hover time: resting from now on, so its leave starts the grace.
+        assert_eq!((i.clicked(), i.moved(), i.clicked(), i.left()), (false, IntentStep::WaitHover, true, IntentStep::StartGrace));
     }
 }

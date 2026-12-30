@@ -65,7 +65,7 @@ their filters), `fs_evals` (verdicts), `fs_reason` (the last verdict's reason: `
 is the shell's), `crit_waiting` (a
 critical alert held back while hidden), `window_visible`, `topmost`, `tray` = `added|failed|none`,
 `tray_adds` (Explorer restarts add one), `tray_dot` (the icon shows the waiting-crit dot),
-`tray_guid`); `expand` / `collapse` /
+`tray_guid`); `expand` (stays open until the mouse has been on it) / `collapse` /
 `quit` / `ping` → ack; `open-settings` → starts shima-settings (a second `shima.exe` start asks
 this); `suspend <ms>` (at most 30 min) → `{"ok":true,"resume_event":"Local\\shima-resume-<pid>-<32 hex>"}`:
 the island hides and gives up the pipe's name (so a dev build can start) until that event is set

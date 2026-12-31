@@ -193,6 +193,9 @@
 # control pipe, tools/pc_daily.ps1) and resumes it in its finally; dev.sh resumes a pause the
 # script left behind and prints `pc-daily-restored` (FAIL when it isn't back) or `pc-daily-none`.
 #
+# SHIMA_STYLE=notch|island runs pc-island, pc-page, pc-fullscreen and pc-measure in that style
+# (unset = the default) and checks the island drew it (`<cmd>-style`, `style=` in pc-measure).
+#
 # Every step prints one parseable line: `PASS|FAIL <step> <key=value>... <secs>s`; every
 # command ends with `RESULT PASS|FAIL` (exit code non-zero on FAIL).
 set -uo pipefail
@@ -225,6 +228,12 @@ mkdir -p "$LOG_DIR"
 now() { date +%s.%N; }
 secs() { printf '%.2f' "$(echo "$(now) - $1" | bc)"; }
 line() { echo "$1 $2${3:+ $3} $(secs "$4")s"; }
+
+# SHIMA_STYLE=notch|island runs pc-island, pc-page, pc-fullscreen and pc-measure in that style
+# (saved in the run's throwaway data folder before the island starts); unset = the default.
+style_arg() { [ -z "${SHIMA_STYLE:-}" ] || printf ' -Style %s' "$SHIMA_STYLE"; }
+# The run's last STYLE line: the style asked for, the notch flush with the window's top.
+check_style() { [ -z "${SHIMA_STYLE:-}" ] || check "$1-style" STYLE "got=$SHIMA_STYLE top=$([ "$SHIMA_STYLE" = notch ] && echo 0 || echo '[1-9][0-9]*')$"; }
 
 check() { # $1 = step, $2 = output tag, $3 = extended regex the tag's line must match in $out; sets rc=1 on FAIL
   local l; l=$(grep "^$2 " <<<"$out" | tail -1)
@@ -374,7 +383,7 @@ cmd_pc_selftest() {
     line FAIL pc-selftest "no selftest.json" "$T0"; return 1
   fi
   local summary result
-  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) clock_reads=[\([.clock_reads[] | "\(.locale)=\(.text):\(.pass)"] | join(","))] time_pictures=[\([.time_pictures[] | "\(.text):\(.pass)"] | join(","))] music_reads=[\([.music_reads[] | "\(.case | ltrimstr("live-")):\(.pass)"] | join(","))] max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
+  summary=$(jq -r '"result=\(.result) cases=\(.cases | length) cases_failed=[\(.cases_failed | join(","))] matrix=\(.matrix | length) matrix_failed=[\(.matrix_failed | join(","))] styles=\(.styles | length) styles_failed=[\(.styles_failed | join(","))] icon_font_installed=\(.icon_font_installed) svg_renderer=\(.svg_renderer) hostile_svgs_refused=\([.hostile_svgs[] | select(.pass)] | length)/\(.hostile_svgs | length) severity_glyphs=\(.severity_glyphs.crit_px)/\(.severity_glyphs.warn_px):\(.severity_glyphs.pass) clock_reads=[\([.clock_reads[] | "\(.locale)=\(.text):\(.pass)"] | join(","))] time_pictures=[\([.time_pictures[] | "\(.text):\(.pass)"] | join(","))] music_reads=[\([.music_reads[] | "\(.case | ltrimstr("live-")):\(.pass)"] | join(","))] max_render_ms=\([.cases[].render_ms, .matrix[].render_ms] | max)"' "$json")
   result=$(jq -r .result "$json")
   echo "SELFTEST $json"
   [ "$result" = PASS ] || rc=1
@@ -429,12 +438,12 @@ cmd_pc_measure() {
   local src="$LOG_DIR/measure-plugins"
   rm -rf "$src"; mkdir -p "$src/hello"
   cp "$WIN_HELLO_EXE" examples/hello/shima-plugin.json examples/hello/icon.svg "$src/hello/"
-  pc_push "$WIN_EXE" tools/measure_island.ps1 || return 1
+  pc_push "$WIN_EXE" "$WIN_SETTINGS_EXE" tools/measure_island.ps1 || return 1
   $PC push "$src" --to "$PC_SUBDIR" >/dev/null 2>&1 || { line FAIL pc-push-plugin "" "$T0"; return 1; }
   # PC_ROOT lives in pc.py; the script path is spelled for PowerShell (no user name here).
   local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
   local t0; t0=$(now)
-  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\measure_island.ps1\" -Driver $drv -Plugins measure-plugins\\hello" --timeout 600 2>&1) || rc=1
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$root\\$PC_SUBDIR\\measure_island.ps1\" -Driver $drv -Plugins measure-plugins\\hello$(style_arg)" --timeout 600 2>&1) || rc=1
   echo "$out" > "$LOG_DIR/pc-measure.log"
   daily_after "$out"
   local results; results=$(grep '^RESULT {' <<<"$out" | sed 's/^RESULT /MEASURE /')
@@ -449,10 +458,12 @@ cmd_pc_measure() {
   # Idle = collapsed with the plugin running: nothing drawn (the plugin's pill doesn't change).
   local busy; busy=$(grep '^MEASURE' <<<"$results" | sed 's/^MEASURE //' | jq -r 'select(.idle_frames != 0 or .idle_animations != 0 or .plugins_running != 1) | "\(.driver):frames=\(.idle_frames)"' | paste -sd, -)
   [ -z "$busy" ] || rc=1
+  local style; style=$(grep '^MEASURE' <<<"$results" | sed 's/^MEASURE //' | jq -r '.style' | sort -u | paste -sd, -)
+  [ -z "${SHIMA_STYLE:-}" ] || [ "$style" = "$SHIMA_STYLE" ] || rc=1
   [ "$got" -eq "$expected" ] || rc=1
   [ -z "$stolen" ] || rc=1
   [ -z "$wrong" ] || rc=1
-  local info="profile=$PROFILE drivers=$got/$expected renderer_mismatch=[${wrong}] took_foreground=[${stolen}] idle_not_zero=[${busy}] killed_after_quit=$left log=$LOG_DIR/pc-measure.log"
+  local info="profile=$PROFILE style=$style drivers=$got/$expected renderer_mismatch=[${wrong}] took_foreground=[${stolen}] idle_not_zero=[${busy}] killed_after_quit=$left log=$LOG_DIR/pc-measure.log"
   if [ $rc -eq 0 ]; then line PASS pc-measure "$info" "$t0"; else line FAIL pc-measure "$info" "$t0"; fi
   return $rc
 }
@@ -659,7 +670,7 @@ cmd_pc_island() {
   local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
   local script="$root\\$PC_SUBDIR\\pc_island.ps1"
   t0=$(now)
-  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 240 2>&1 | tr -d '\r')
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"$(style_arg)" --timeout 240 2>&1 | tr -d '\r')
   local log="$LOG_DIR/pc-island.log"
   echo "$out" >"$log"
   if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
@@ -674,6 +685,7 @@ cmd_pc_island() {
   daily_after "$out"
   grep -q '^STARTED' <<<"$out" || { grep -v '^CAP|' <<<"$out" | tail -20; line FAIL pc-island-run "no STARTED log=$log" "$t0"; return 1; }
   line PASS pc-island-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
+  check_style pc-island
   check pc-island-spawn SPAWN 'fresh_state=Running spawn_ms=[0-9]+ ui_pipe_max_ms=([0-9]{1,2}|[1-9][0-9]{2}) '
   check pc-island-failed-alert FAILED_ALERT 'shown=True state=Failed alerts=0 mute_control=False dismiss_control=True'
   check pc-island-owner OWNER 'owner=hello mode=pill'
@@ -735,7 +747,7 @@ cmd_pc_page() {
   local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
   local script="$root\\$PC_SUBDIR\\pc_page.ps1"
   t0=$(now)
-  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout 170 2>&1 | tr -d '\r')
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"$(style_arg)" --timeout 170 2>&1 | tr -d '\r')
   local log="$LOG_DIR/pc-page.log"
   echo "$out" >"$log"
   if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
@@ -749,6 +761,7 @@ cmd_pc_page() {
   grep -q '^STARTED' <<<"$out" || { echo "$out" | tail -20; line FAIL pc-page-run "no STARTED log=$log" "$t0"; return 1; }
   line PASS pc-page-run "$(grep -o '^STARTED.*' <<<"$out")" "$t0"
   check pc-page-started STARTED 'plugins_running=True'
+  check_style pc-page
   check pc-page-leave-banner LEAVE_BANNER 'click=\[expand\]/page closed=True mode=(banner|pill)'
   if grep -q '^SKIP cursor_over_island' <<<"$out"; then
     # The island reads the real cursor after each shape change: the user's resting pointer would
@@ -999,7 +1012,7 @@ cmd_pc_fullscreen() {
   else echo "$out"; line FAIL pc-push-plugins "" "$t0"; return 1; fi
   t0=$(now)
   local log="$LOG_DIR/pc-fullscreen.log"
-  if ! pc_script pc_fullscreen.ps1 240 fs-run; then
+  if ! pc_script pc_fullscreen.ps1 240 fs-run "$(style_arg)"; then
     $PC stop "$PC_SUBDIR\\shima-fs-fixture.exe" --force 2>&1 | tail -1
     echo "$out" >"$log"; daily_after "$out"
     line FAIL pc-fullscreen-run "exec timed out; script, fixture, island and data removed log=$log" "$t0"; return 1
@@ -1019,6 +1032,7 @@ cmd_pc_fullscreen() {
   check pc-fs-show SHOW 'hidden= reason=(not-covering|maximized) visible=True topmost=True show_ms=([1-4][0-9]{2}) ok=True banner=@dev/fsdemo crit_waiting=False'
   check pc-fs-maximized MAXIMIZED 'hidden= reason=maximized'
   check pc-fs-cloaked CLOAKED 'hidden= reason=cloaked'
+  check_style pc-fs
   if grep -q '^OTHER skipped' <<<"$out"; then line SKIP pc-fs-other-monitor "$(grep -o '^OTHER.*' <<<"$out" | sed 's/^OTHER //')" "$(now)"
   else check pc-fs-other-monitor OTHER 'hidden= reason=other-monitor'; fi
   if grep -q '^REAL skipped' <<<"$out"; then line SKIP pc-fs-real-foreground "$(grep -o '^REAL.*' <<<"$out" | sed 's/^REAL //')" "$(now)"
@@ -1043,7 +1057,7 @@ cmd_pc_fullscreen() {
 pc_script() {
   local root="${WNL_PC_ROOT:-\$env:USERPROFILE\\Projects\\wnl-dev}"
   local script="$root\\$PC_SUBDIR\\$1"
-  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"" --timeout "$2" 2>&1 | tr -d '\r')
+  out=$($PC exec "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"${4:-}" --timeout "$2" 2>&1 | tr -d '\r')
   if grep -q '^\[pc\] exec exit=124' <<<"$out"; then
     $PC exec "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -like \"*$script*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP script pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
     $PC exec "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like \"$root\\$PC_SUBDIR\\$3\\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; \"CLEANUP pid=\$(\$_.ProcessId)\" }" 2>&1 | tr -d '\r' | grep '^CLEANUP'
@@ -1206,6 +1220,7 @@ cmd_pc_show_settings() {
   return $rc
 }
 
+case "${SHIMA_STYLE:-}" in '' | notch | island) ;; *) echo "SHIMA_STYLE must be notch or island"; exit 2 ;; esac
 case "${1:-}" in
   test) cmd_test ;;
   snap-update) cmd_snap_update ;;

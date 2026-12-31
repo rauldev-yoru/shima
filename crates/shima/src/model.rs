@@ -4,33 +4,67 @@
 //! No Windows types here, so everything is unit-tested on Linux (`cargo test`). The Windows
 //! island (`crate::island`) only turns these numbers into a window region and Direct2D drawing.
 
+use crate::ui::Surface;
 use shima_core::alerts::Presence;
-use shima_core::layout::{BANNER_W, PAGE_MAX_H, PAGE_W, PILL_H, PILL_W};
+use shima_core::layout::{BANNER_H, BANNER_W, PAGE_MAX_H, PAGE_W, PILL_H, PILL_W};
+pub use shima_core::settings::Style;
 use shima_core::view::Severity;
 use std::path::PathBuf;
 
-/// Distance of the island's top edge from the top of the monitor (DIPs).
-pub const TOP_MARGIN: f32 = 6.0;
+/// Distance of the island style's top edge from the top of the monitor (DIPs).
+pub const ISLAND_TOP_MARGIN: f32 = 6.0;
 /// Extra room around the largest shape for spring overshoot (fraction).
 pub const OVERSHOOT_ROOM: f32 = 0.12;
+/// The notch is drawn from this far above the monitor's edge: its top edge then lies outside the
+/// canvas, so no anti-aliased row can show a light seam there at 125 % or 150 %.
+pub const NOTCH_BLEED: f32 = 1.0;
+/// The widest flare (the open notch): the canvas keeps room for it on both sides.
+pub const FLARE_MAX: f32 = 12.0;
 
-/// Rounded-rectangle shape in DIPs.
+/// The island's shape in DIPs. `r` rounds all four corners of the island style and only the
+/// bottom ones of the notch; `flare` is the notch's concave top corners (0 on the island).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
     pub w: f32,
     pub h: f32,
     pub r: f32,
+    pub flare: f32,
 }
 
-/// The closed pill (the island's resting shape).
-pub const PILL: Shape = Shape { w: PILL_W, h: PILL_H, r: PILL_H / 2.0 };
+/// Where the style puts the shape's top edge (DIPs below the monitor's top).
+pub fn top_margin(style: Style) -> f32 {
+    match style {
+        Style::Notch => 0.0,
+        Style::Island => ISLAND_TOP_MARGIN,
+    }
+}
+
+/// The shape `surface`, laid out at `w` x `h` with the layout's corner `radius`, takes in `style`.
+/// The notch's radii and flares grow with the surface: closed, banner, banner with its actions
+/// (and the scheme question, a card of the same size), page.
+pub fn target_shape(style: Style, surface: Surface, w: f32, h: f32, radius: f32) -> Shape {
+    let (r, flare) = match (style, surface) {
+        (Style::Island, _) => (radius, 0.0),
+        (Style::Notch, Surface::Pill) => (14.0, 8.0),
+        // The layout grows the banner to its actions only while it is hovered.
+        (Style::Notch, Surface::Banner) if h <= BANNER_H => (20.0, 10.0),
+        (Style::Notch, Surface::Banner | Surface::Confirm) => (22.0, 10.0),
+        (Style::Notch, Surface::Page) => (24.0, FLARE_MAX),
+    };
+    Shape { w, h, r, flare }
+}
+
+/// The closed pill (the island's resting shape) in `style`.
+pub fn pill(style: Style) -> Shape {
+    target_shape(style, Surface::Pill, PILL_W, PILL_H, PILL_H / 2.0)
+}
 
 /// Fixed window size (DIPs) that holds the largest surface (the expanded view at its tallest)
-/// plus overshoot, so the window never resizes while animating (only its hit-test region
-/// changes).
+/// plus overshoot and the notch's flares in either style, so the window never resizes while
+/// animating or when the style changes (only its hit-test region changes).
 pub fn canvas_dips() -> (f32, f32) {
     let w = PILL_W.max(PAGE_W).max(BANNER_W);
-    ((w * (1.0 + OVERSHOOT_ROOM)).ceil(), (TOP_MARGIN + PAGE_MAX_H * (1.0 + OVERSHOOT_ROOM)).ceil())
+    ((w * (1.0 + OVERSHOOT_ROOM) + 2.0 * FLARE_MAX).ceil(), (ISLAND_TOP_MARGIN + PAGE_MAX_H * (1.0 + OVERSHOOT_ROOM)).ceil())
 }
 
 /// Canvas size in physical pixels for a DPI.
@@ -40,12 +74,12 @@ pub fn canvas_px(dpi: u32) -> (i32, i32) {
     ((w * s).ceil() as i32, (h * s).ceil() as i32)
 }
 
-/// Shape rectangle inside the canvas, in DIPs: (left, top, right, bottom). Centred
-/// horizontally, hanging from `TOP_MARGIN`.
-pub fn shape_rect_dips(s: Shape) -> (f32, f32, f32, f32) {
+/// Shape body rectangle inside the canvas, in DIPs: (left, top, right, bottom). Centred
+/// horizontally, hanging from the style's top margin; the notch's flares lie outside it.
+pub fn shape_rect_dips(s: Shape, style: Style) -> (f32, f32, f32, f32) {
     let (cw, _) = canvas_dips();
-    let left = (cw - s.w) / 2.0;
-    (left, TOP_MARGIN, left + s.w, TOP_MARGIN + s.h)
+    let (left, top) = ((cw - s.w) / 2.0, top_margin(style));
+    (left, top, left + s.w, top + s.h)
 }
 
 /// Window position (physical px) for a monitor rect (physical px): top-centre.
@@ -54,16 +88,98 @@ pub fn window_origin(mon_left: i32, mon_top: i32, mon_right: i32, canvas_w_px: i
     (cx - canvas_w_px / 2, mon_top)
 }
 
-/// Is `(x, y)` (DIPs, canvas coordinates) inside the rounded shape?
-pub fn shape_contains(s: Shape, x: f32, y: f32) -> bool {
-    let (l, t, r, b) = shape_rect_dips(s);
-    if x < l || x > r || y < t || y > b {
-        return false;
-    }
-    let rad = s.r.min(s.w / 2.0).min(s.h / 2.0).max(0.0);
+/// The body's corner radius as drawn: never more than half its width or height.
+pub(crate) fn body_radius(s: Shape) -> f32 {
+    s.r.min(s.w / 2.0).min(s.h / 2.0).max(0.0)
+}
+
+/// The notch's flare as drawn: never deeper than the body's straight side.
+fn flare_depth(s: Shape) -> f32 {
+    s.flare.min(s.h - body_radius(s)).max(0.0)
+}
+
+/// Is `(x, y)` (DIPs, canvas coordinates) within `tol` of the body? The notch's top corners are
+/// square (they are the monitor's edge), the island's are rounded like the bottom ones.
+fn in_body(s: Shape, style: Style, x: f32, y: f32, tol: f32) -> bool {
+    let (l, t, r, b) = shape_rect_dips(s, style);
+    let rad = body_radius(s);
     let cx = x.clamp(l + rad, r - rad);
-    let cy = y.clamp(t + rad, b - rad);
-    (x - cx).hypot(y - cy) <= rad + 1e-3
+    let cy = match style {
+        Style::Notch => y.min(b - rad),
+        Style::Island => y.clamp(t + rad, b - rad),
+    };
+    (x - cx).hypot(y - cy) <= rad + tol
+}
+
+/// Is `(x, y)` (DIPs, canvas coordinates) inside what is painted: the body plus, for the notch,
+/// its flares (the area between the monitor's edge, the body's side and the concave arc), grown
+/// by `tol` for anti-aliasing.
+pub fn shape_drawn(s: Shape, style: Style, x: f32, y: f32, tol: f32) -> bool {
+    let body = in_body(s, style, x, y, tol);
+    if body || style == Style::Island {
+        return body;
+    }
+    let (l, t, r, _) = shape_rect_dips(s, style);
+    let f = flare_depth(s);
+    let outside_arc = |centre_x: f32| (x - centre_x).hypot(y - (t + f)) >= f - tol;
+    let left = (l - f - tol..=l).contains(&x) && outside_arc(l - f);
+    let right = (r..=r + f + tol).contains(&x) && outside_arc(r + f);
+    f > 0.0 && y <= t + f + tol && (left || right)
+}
+
+/// The window region in canvas pixels. Windows shows nothing of a window outside its region
+/// (DirectComposition content included), so it covers every painted pixel, and those take clicks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// The body: (left, top, right, bottom, ellipse size) for `CreateRoundRectRgn`, 1 px larger
+    /// for the anti-aliased rim. The notch's starts above the window so its top corners fall
+    /// outside it (the window clips its region): a flat top and a rounded bottom.
+    pub body: (i32, i32, i32, i32, i32),
+    /// The notch's flares: a rectangle (left, top, right, bottom) across the top of the body,
+    /// OR-ed into it. The bit of it under each concave arc is transparent but takes clicks.
+    pub flares: Option<(i32, i32, i32, i32)>,
+}
+
+/// The [`Region`] of `s` in `style` at `scale`.
+pub fn region_px(s: Shape, style: Style, scale: f32) -> Region {
+    let (l, t, r, b) = shape_rect_dips(s, style);
+    let rad = (body_radius(s) * scale).round() as i32;
+    let f = flare_depth(s);
+    let (fw, fb) = (((f * scale).ceil() as i32), ((t + f) * scale).ceil() as i32);
+    let (l, t, r, b) = ((l * scale).floor() as i32, (t * scale).floor() as i32, (r * scale).ceil() as i32, (b * scale).ceil() as i32);
+    match style {
+        Style::Notch => Region { body: (l - 1, t - rad - 2, r + 2, b + 2, 2 * rad + 2), flares: (f > 0.0).then_some((l - fw - 1, t, r + fw + 2, fb + 1)) },
+        Style::Island => Region { body: (l - 1, t - 1, r + 2, b + 2, 2 * rad + 2), flares: None },
+    }
+}
+
+/// One step of an outline: lines and circular arcs (`cw`: clockwise on screen, y down).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seg {
+    Line(f32, f32),
+    Arc { x: f32, y: f32, r: f32, cw: bool },
+}
+
+/// The notch's closed outline for a body at (`l`, `t`): it starts [`NOTCH_BLEED`] above the top
+/// edge at the left flare, runs down the concave flare, the side, the rounded bottom, back up and
+/// out along the right flare, and closes above the edge. Returns the start point and the steps
+/// (an arc of radius 0 is a point: no flare, or square bottom corners).
+pub fn notch_outline(s: Shape, l: f32, t: f32) -> ((f32, f32), [Seg; 9]) {
+    let (r, b) = (l + s.w, t + s.h);
+    let (rad, f) = (body_radius(s), flare_depth(s));
+    let top = t - NOTCH_BLEED;
+    let segs = [
+        Seg::Line(l - f, t),
+        Seg::Arc { x: l, y: t + f, r: f, cw: true },
+        Seg::Line(l, b - rad),
+        Seg::Arc { x: l + rad, y: b, r: rad, cw: false },
+        Seg::Line(r - rad, b),
+        Seg::Arc { x: r, y: b - rad, r: rad, cw: false },
+        Seg::Line(r, t + f),
+        Seg::Arc { x: r + f, y: t, r: f, cw: true },
+        Seg::Line(r + f, top),
+    ];
+    ((l - f, top), segs)
 }
 
 // ---------------------------------------------------------------- spring
@@ -109,25 +225,30 @@ impl Spring {
     }
 }
 
-/// The island's animated geometry: one spring per dimension.
+/// The island's animated geometry: one spring per dimension. The flare has no spring of its own:
+/// it follows the height's progress, so it never overshoots into the monitor's edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Morph {
     pub w: Spring,
     pub h: Spring,
     pub r: Spring,
+    /// Flare at the start of the transition and at its target; the height it started from.
+    flare: (f32, f32),
+    h0: f32,
 }
 
 impl Morph {
     pub fn new(s: Shape) -> Self {
-        Self { w: Spring::at(s.w), h: Spring::at(s.h), r: Spring::at(s.r) }
+        Self { w: Spring::at(s.w), h: Spring::at(s.h), r: Spring::at(s.r), flare: (s.flare, s.flare), h0: s.h }
     }
     pub fn set_target(&mut self, s: Shape) {
+        (self.flare, self.h0) = ((self.shape().flare, s.flare), self.h.value);
         self.w.target = s.w;
         self.h.target = s.h;
         self.r.target = s.r;
     }
     pub fn target(&self) -> Shape {
-        Shape { w: self.w.target, h: self.h.target, r: self.r.target }
+        Shape { w: self.w.target, h: self.h.target, r: self.r.target, flare: self.flare.1 }
     }
     pub fn step(&mut self, dt: f32) {
         self.w.step(dt);
@@ -138,7 +259,10 @@ impl Morph {
         self.w.settled() && self.h.settled() && self.r.settled()
     }
     pub fn shape(&self) -> Shape {
-        Shape { w: self.w.value.max(1.0), h: self.h.value.max(1.0), r: self.r.value.max(0.0) }
+        let span = self.h.target - self.h0;
+        let t = if span.abs() < 1e-3 { 1.0 } else { ((self.h.value - self.h0) / span).clamp(0.0, 1.0) };
+        let flare = self.flare.0 + (self.flare.1 - self.flare.0) * t;
+        Shape { w: self.w.value.max(1.0), h: self.h.value.max(1.0), r: self.r.value.max(0.0), flare }
     }
     /// 0..1: how close the current shape is to the target (content fades in with it).
     pub fn closeness(&self, from: Shape) -> f32 {
@@ -365,6 +489,9 @@ pub struct Snapshot {
     pub banner: Option<String>,
     pub high_contrast: bool,
     pub reduced_motion: bool,
+    /// The user's style: `notch` or `island` (`shape_rect` is the body: the notch's flares lie
+    /// outside it).
+    pub style: Style,
     /// What the banner sees: `free`, `quiet` (Focus: only crit pops) or `busy` (a full-screen
     /// app on the island's monitor, presentation, locked: nothing pops).
     pub presence: &'static str,
@@ -428,6 +555,7 @@ impl Snapshot {
             "banner": self.banner,
             "high_contrast": self.high_contrast,
             "reduced_motion": self.reduced_motion,
+            "style": self.style.as_str(),
             "presence": self.presence,
             "lyrics_requests": self.lyrics_requests,
             "hidden": self.hidden,
@@ -551,6 +679,7 @@ impl IslandArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shima_core::layout::BANNER_EXPANDED_H;
 
     #[test]
     fn d3d_driver_defaults_to_warp_and_flag_beats_env() {
@@ -620,9 +749,9 @@ mod tests {
 
     #[test]
     fn morph_reaches_its_target_and_closeness_goes_zero_to_one() {
-        let mut m = Morph::new(PILL);
+        let mut m = Morph::new(pill(Style::Island));
         let from = m.shape();
-        let tall = Shape { w: PAGE_W, h: PAGE_MAX_H, r: 26.0 };
+        let tall = Shape { w: PAGE_W, h: PAGE_MAX_H, r: 26.0, flare: 0.0 };
         m.set_target(tall);
         assert!(!m.settled() && m.closeness(from) < 0.01);
         for _ in 0..120 {
@@ -633,22 +762,141 @@ mod tests {
     }
 
     #[test]
-    fn canvas_holds_the_tallest_surface_with_overshoot() {
+    fn canvas_holds_the_tallest_surface_with_overshoot_and_flares_in_both_styles() {
         let (w, h) = canvas_dips();
-        assert!(w >= PAGE_W * 1.1);
-        assert!(h >= TOP_MARGIN + PAGE_MAX_H * 1.1);
+        assert!(w >= PAGE_W * 1.1 + 2.0 * FLARE_MAX);
+        assert!(h >= ISLAND_TOP_MARGIN + PAGE_MAX_H * 1.1);
         assert_eq!(canvas_px(96), (w as i32, h as i32));
         assert_eq!(canvas_px(144).0, (w * 1.5).ceil() as i32);
+        for style in [Style::Notch, Style::Island] {
+            let page = target_shape(style, Surface::Page, PAGE_W * 1.1, PAGE_MAX_H * 1.1, 26.0);
+            let (l, _, r, b) = shape_rect_dips(page, style);
+            assert!(l - page.flare >= 0.0 && r + page.flare <= w && b <= h, "{style:?}");
+        }
     }
 
     #[test]
-    fn shape_hit_test_excludes_corners() {
-        let s = PILL;
-        let (l, t, r, b) = shape_rect_dips(s);
-        assert!(shape_contains(s, (l + r) / 2.0, (t + b) / 2.0));
-        assert!(!shape_contains(s, l + 0.5, t + 0.5), "rounded corner is outside");
-        assert!(!shape_contains(s, l - 1.0, t + 10.0));
-        assert!(!shape_contains(s, (l + r) / 2.0, b + 1.0));
+    fn the_notch_hangs_from_the_edge_and_the_island_floats() {
+        assert_eq!((top_margin(Style::Notch), top_margin(Style::Island)), (0.0, 6.0));
+        assert_eq!(pill(Style::Notch), Shape { w: 180.0, h: 34.0, r: 14.0, flare: 8.0 });
+        assert_eq!(pill(Style::Island), Shape { w: 180.0, h: 34.0, r: 17.0, flare: 0.0 });
+        let n = |surface, w, h| {
+            let s = target_shape(Style::Notch, surface, w, h, 24.0);
+            (s.r, s.flare)
+        };
+        assert_eq!(n(Surface::Banner, BANNER_W, BANNER_H), (20.0, 10.0));
+        assert_eq!(n(Surface::Banner, BANNER_W, BANNER_EXPANDED_H), (22.0, 10.0));
+        assert_eq!(n(Surface::Confirm, BANNER_W, BANNER_EXPANDED_H), (22.0, 10.0), "the scheme question");
+        assert_eq!(n(Surface::Page, PAGE_W, 200.0), (24.0, 12.0));
+        assert_eq!(target_shape(Style::Island, Surface::Page, PAGE_W, 200.0, 26.0), Shape { w: PAGE_W, h: 200.0, r: 26.0, flare: 0.0 });
+        for s in [
+            pill(Style::Notch),
+            target_shape(Style::Notch, Surface::Banner, BANNER_W, BANNER_EXPANDED_H, 24.0),
+            target_shape(Style::Notch, Surface::Page, PAGE_W, PAGE_MAX_H, 26.0),
+        ] {
+            assert_eq!(shape_rect_dips(s, Style::Notch).1, 0.0, "every notch surface starts at the monitor's edge");
+        }
+    }
+
+    /// Does the region (`CreateRoundRectRgn` OR the flares' `CreateRectRgn`) take a click at pixel
+    /// (`x`, `y`)? Right and bottom are exclusive; the corners are quarter ellipses `e` across.
+    fn region_takes(region: Region, x: f32, y: f32) -> bool {
+        let (l, t, r, b, e) = region.body;
+        let (l, t, r, b, h) = (l as f32, t as f32, r as f32, b as f32, e as f32 / 2.0);
+        let body = (l..r).contains(&x) && (t..b).contains(&y) && (x - x.clamp(l + h, r - h)).hypot(y - y.clamp(t + h, b - h)) <= h;
+        body || region.flares.is_some_and(|(l, t, r, b)| (l as f32..r as f32).contains(&x) && (t as f32..b as f32).contains(&y))
+    }
+
+    #[test]
+    fn the_notch_takes_clicks_on_its_body_and_flares() {
+        let s = pill(Style::Notch);
+        let (l, t, r, b) = shape_rect_dips(s, Style::Notch);
+        let region = region_px(s, Style::Notch, 1.0);
+        assert!(region_takes(region, l + 0.2, t + 0.2), "flat top: its corners are the body's");
+        assert!(region_takes(region, (l + r) / 2.0, t));
+        assert!(!region_takes(region, l + 0.5, b - 0.5), "rounded bottom corner");
+        assert!(region_takes(region, l - 3.0, t + 0.5), "the flare shows only inside the region, so it takes clicks");
+        assert!(!region_takes(region, l - s.flare - 2.0, t + 0.5) && !region_takes(region, l - 3.0, t + s.flare + 2.0), "nothing past the flare");
+        assert!(shape_drawn(s, Style::Notch, l - 3.0, t + 0.5, 0.0), "the flare is drawn");
+        assert!(!shape_drawn(s, Style::Notch, l - 1.0, t + 7.0, 0.0), "below the flare's arc");
+        assert!(!shape_drawn(s, Style::Notch, l - s.flare - 1.0, t + 0.5, 0.0), "beyond the flare");
+        let i = pill(Style::Island);
+        let (l, t, ..) = shape_rect_dips(i, Style::Island);
+        assert_eq!(region_px(i, Style::Island, 1.0).flares, None);
+        assert!(!region_takes(region_px(i, Style::Island, 1.0), l + 0.5, t + 0.5), "the island's corners stay round");
+        assert!(!shape_drawn(i, Style::Island, l - 1.0, t + 1.0, 0.5));
+    }
+
+    #[test]
+    fn the_notch_outline_bleeds_above_the_edge_and_stays_inside_its_silhouette() {
+        // A very short shape mid-spring (shorter than its radius plus flare) must keep a valid path.
+        let short = Shape { w: 40.0, h: 10.0, r: 14.0, flare: 8.0 };
+        for s in [pill(Style::Notch), target_shape(Style::Notch, Surface::Page, PAGE_W, 240.0, 26.0), short] {
+            let (l, t, ..) = shape_rect_dips(s, Style::Notch);
+            let ((x0, y0), segs) = notch_outline(s, l, t);
+            assert_eq!(y0, -NOTCH_BLEED, "starts above the edge, outside the canvas");
+            assert!(matches!(segs.last(), Some(&Seg::Line(_, y)) if y == -NOTCH_BLEED), "closes above the edge");
+            let points = segs.iter().map(|g| match *g {
+                Seg::Line(x, y) | Seg::Arc { x, y, .. } => (x, y),
+            });
+            for (x, y) in points.chain([(x0, y0)]) {
+                assert!(shape_drawn(s, Style::Notch, x, y, 1e-3), "{s:?}: ({x}, {y}) outside the drawn silhouette");
+            }
+            assert!(segs.iter().all(|g| !matches!(g, Seg::Arc { r, .. } if *r < 0.0)), "{s:?}: no negative radius");
+        }
+    }
+
+    #[test]
+    fn the_region_holds_every_painted_pixel_at_every_dpi_with_a_flat_top_above_the_window() {
+        for (dpi, style) in [96u32, 120, 144, 192].into_iter().flat_map(|d| [(d, Style::Notch), (d, Style::Island)]) {
+            let sc = dpi as f32 / 96.0;
+            let surfaces =
+                [pill(style), target_shape(style, Surface::Banner, BANNER_W, BANNER_EXPANDED_H, 24.0), target_shape(style, Surface::Page, PAGE_W, 333.3, 26.0)];
+            for s in surfaces {
+                let (l, _, r, b) = shape_rect_dips(s, style);
+                let region = region_px(s, style, sc);
+                let (_, rt, _, _, e) = region.body;
+                // Every pixel the shape touches (its anti-aliased edge too) is inside the region,
+                // or Windows clips it off the screen.
+                let (x0, x1, y1) = (((l - s.flare) * sc) as i32 - 2, ((r + s.flare) * sc) as i32 + 2, (b * sc) as i32 + 2);
+                for (px, py) in (x0..x1).flat_map(|x| (0..y1).map(move |y| (x, y))) {
+                    let (x, y) = ((px as f32 + 0.5) / sc, (py as f32 + 0.5) / sc);
+                    if shape_drawn(s, style, x, y, 0.75 / sc) {
+                        assert!(region_takes(region, px as f32 + 0.5, py as f32 + 0.5), "{dpi} {style:?} {s:?}: painted pixel ({px}, {py}) outside the region");
+                    }
+                }
+                match style {
+                    Style::Notch => assert!(rt + e / 2 <= 0, "{dpi}: the rounded top corners are above the window: flat top"),
+                    Style::Island => assert_eq!(rt, (ISLAND_TOP_MARGIN * sc).floor() as i32 - 1),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_flare_follows_the_height_and_the_top_edge_never_moves() {
+        let mut m = Morph::new(pill(Style::Notch));
+        let open = target_shape(Style::Notch, Surface::Page, PAGE_W, 240.0, 26.0);
+        m.set_target(open);
+        let mut flares = vec![m.shape().flare];
+        for _ in 0..90 {
+            m.step(1.0 / 60.0);
+            let s = m.shape();
+            assert!((8.0..=12.0).contains(&s.flare), "no overshoot into the edge: {}", s.flare);
+            assert_eq!(shape_rect_dips(s, Style::Notch).1, 0.0);
+            flares.push(s.flare);
+        }
+        assert!(m.settled() && m.shape() == open);
+        assert_eq!((flares[0], *flares.last().unwrap()), (8.0, 12.0));
+        // Retargeted mid-spring (closed again): it heads back from where it is, not from 12.
+        let mut m = Morph::new(pill(Style::Notch));
+        m.set_target(open);
+        for _ in 0..6 {
+            m.step(1.0 / 60.0);
+        }
+        let mid = m.shape().flare;
+        m.set_target(pill(Style::Notch));
+        assert_eq!(m.shape().flare, mid);
     }
 
     #[test]
@@ -735,6 +983,7 @@ mod tests {
     fn snapshot_json_has_contract_fields() {
         let s = Snapshot { mode: "pill", dpi: 144, frames_rendered_total: 3, owner: Some("hello".into()), ..Default::default() };
         let j: serde_json::Value = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(j["style"], "island");
         assert_eq!((&j["mode"], &j["dpi"], &j["frames_since_idle"], &j["owner"]), (&"pill".into(), &144.into(), &0.into(), &"hello".into()));
         assert!(j["window_rect"]["left"].is_i64());
     }

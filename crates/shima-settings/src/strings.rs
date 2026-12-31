@@ -73,6 +73,16 @@ pub const MUTE_ADD: &str = "Silenciar";
 pub const REMOVE: &str = "Quitar";
 pub const BAD_PATTERN: &str = "Clave inválida: sin «/» y con «*» solo al final.";
 
+pub const STYLE_TITLE: &str = "Estilo";
+pub const STYLE_HINT: &str = "Notch: pegado al borde de arriba de la pantalla. Isla: flota un poco más abajo.";
+pub const STYLE_NOTCH: &str = "Notch";
+pub const STYLE_ISLAND: &str = "Isla";
+
+/// Accessible name of a style's radio button ("Estilo: Notch").
+pub fn style_name(label: &str) -> String {
+    format!("{STYLE_TITLE}: {label}")
+}
+
 pub const QUIET_TITLE: &str = "Horario silencioso";
 pub const QUIET_HINT: &str = "Durante este horario las alertas no abren la isla; solo suman al contador.";
 pub const QUIET_ENABLED: &str = "Activar horario silencioso";

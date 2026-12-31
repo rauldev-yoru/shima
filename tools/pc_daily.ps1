@@ -66,6 +66,20 @@ function Centre($id) {
 # Press and release at a point, by position, like the mouse (dev pipe `tap`).
 function Tap($xy) { ((Q "tap $xy") | ConvertFrom-Json).effect }
 
+# The style a run tests (`notch`/`island`, empty = the default), saved into the run's throwaway
+# SHIMA_DATA_DIR through the settings CLI before the island starts; whether it was saved.
+function Set-TestStyle([string]$Style) {
+  if (-not $Style) { return $true }
+  $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $PSScriptRoot 'shima-settings.exe')
+  $psi.Arguments = "--style $Style"; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
+  $p = [Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync()
+  if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Host 'STYLE_FAILED timeout'; return $false }
+  if ($o.Result.StartsWith("OK style $Style")) { return $true }
+  Write-Host "STYLE_FAILED $($o.Result.Trim())"; $false
+}
+# The island's style as drawn: its name and the body's distance from the window's top (px).
+function Style-Line($s) { "STYLE got=$($s.style) top=$($s.shape_rect.top - $s.window_rect.top)" }
+
 function Suspend-DailyShima([int]$Ms = 600000) {
   $st = Send-ShimaPipe 'state'
   if (-not $st) { Write-Host 'DAILY none'; return $null }

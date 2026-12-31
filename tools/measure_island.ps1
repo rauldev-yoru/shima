@@ -28,7 +28,8 @@ param(
   [int]$IdleSeconds = 60,
   [int]$Cycles = 5,
   [string[]]$Plugins = @(),
-  [switch]$Captures
+  [switch]$Captures,
+  [ValidateSet('', 'notch', 'island')][string]$Style = ''
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $Exe)) { "NO_EXE $Exe"; exit 1 }
@@ -36,12 +37,14 @@ if (-not (Test-Path $Exe)) { "NO_EXE $Exe"; exit 1 }
 # The user's daily Shima holds the pipe's name: paused for this run, resumed in the finally.
 $daily = Suspend-DailyShima 900000
 $data = Join-Path (Split-Path $Exe) 'measure-run'
-# Captures run in a throwaway data folder too: there the music built-in is switched off first.
-if ($Plugins.Count -gt 0 -or $Captures) {
+# Captures and a chosen style run in a throwaway data folder too: there the music built-in is
+# switched off first.
+if ($Plugins.Count -gt 0 -or $Captures -or $Style) {
   if (Test-Path $data) { Remove-Item $data -Recurse -Force }
   $env:SHIMA_DATA_DIR = $data
 }
 if ($Plugins.Count -gt 0) { $env:SHIMA_DEV = '1' }
+if (-not (Set-TestStyle $Style)) { Resume-DailyShima $daily; exit 1 }
 if ($Captures) {
   # The music built-in would show the user's own music in the captures: off, confirmed, or no run.
   $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path (Split-Path $Exe) 'shima-settings.exe')
@@ -182,6 +185,7 @@ function Measure-Driver($d) {
       idle_frames = $i1.state.frames_rendered_total - $i0.state.frames_rendered_total
       idle_animations = $i1.state.animations_started - $i0.state.animations_started
       idle_mode = $i1.state.mode
+      style = $i1.state.style
       plugins_running = $running
       idle_private_mb = $i1.private_mb
       idle_ws_mb = $i1.ws_mb
@@ -216,7 +220,7 @@ try {
     if ($r) { "RESULT " + ($r | ConvertTo-Json -Compress); $results += $r }
   }
 } finally {
-  if ($Plugins.Count -gt 0 -or $Captures) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($Plugins.Count -gt 0 -or $Captures -or $Style) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
   Resume-DailyShima $daily
 }
 "REFRESH_HZ " + ((Get-CimInstance Win32_VideoController | ForEach-Object { $_.CurrentRefreshRate }) -join ',')

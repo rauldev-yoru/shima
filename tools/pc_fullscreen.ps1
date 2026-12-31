@@ -20,7 +20,8 @@
   Whatever happens, the island, the fixture and the data folder are gone at the end.
 #>
 param(
-  [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe')
+  [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe'),
+  [ValidateSet('', 'notch', 'island')][string]$Style = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'pc_daily.ps1')
@@ -71,6 +72,7 @@ New-Item -ItemType Directory -Force (Join-Path $data 'Local\plugins') | Out-Null
 Copy-Item (Join-Path $root 'plugins\hello') (Join-Path $data 'Local\plugins\hello') -Recurse
 $prep = @((Run $settings '--approve hello'), (Run $settings '--disable hello'), (Run $settings '--disable music'))
 if (@($prep | Where-Object { -not "$_".StartsWith('OK') }).Count -gt 0) { "PREPARE_FAILED $($prep -join ' / ')"; Resume-DailyShima $daily; exit 1 }
+if (-not (Set-TestStyle $Style)) { Resume-DailyShima $daily; exit 1 }
 # hello's first start on new bytes waits for the antivirus: taken now.
 [void](Run (Join-Path $data 'Local\plugins\hello\hello.exe') '')
 
@@ -85,6 +87,7 @@ try {
   $ours = ((St).pid -eq $proc.Id)
   if (-not $ours) { 'PIPE_NOT_OURS'; exit 1 }
   "STARTED pid=$($proc.Id) pipe_ms=$($sw.ElapsedMilliseconds)"
+  Style-Line (St)
   [void](Until { (Plugin 'clock').state -eq 'Running' -and (St).owner -eq 'clock' -and -not (St).animating } 15000)
 
   $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $root 'shima-fs-fixture.exe')
@@ -128,6 +131,8 @@ try {
   [void](Until { (St).banner -eq '@dev/fsdemo' } 3000)
   $s = St; Fg
   "SHOW hidden=$($s.hidden) reason=$($s.fs_reason) visible=$($s.window_visible) topmost=$($s.topmost) show_ms=$($j.ms) ok=$($j.ok) banner=$($s.banner) crit_waiting=$($s.crit_waiting)"
+  # Back in the run's style (the last STYLE line).
+  Style-Line $s
   [void](Until { $g = (St).guard_until_ms; -not (St).animating -and (-not $g -or $g -lt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) } 3000)
   # The banner's controls show while the pointer rests on it (the pipe's hover, no real mouse).
   [void](Q 'hover on'); [void](Until { (St).hovering -and -not (St).animating } 3000)

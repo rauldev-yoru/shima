@@ -1,9 +1,12 @@
 //! The resident island (Windows only): a borderless topmost tool window that never activates,
 //! drawn with Direct2D into a DirectComposition swap chain. No webview, no egui, no global hooks.
 //!
-//! * Per-monitor-v2 DPI aware (manifest + runtime call); top-centre of the PRIMARY monitor.
+//! * Per-monitor-v2 DPI aware (manifest + runtime call); top-centre of the PRIMARY monitor, in the
+//!   user's style: a notch flush with its top edge (drawn from just above it, so no seam shows)
+//!   or the island floating below it; a style change applies at once.
 //! * Fixed-size window that holds the tallest surface; a window region that follows the current
-//!   shape makes everything outside it click-through (hit testing goes to the windows below).
+//!   shape (the notch's flares included: Windows shows nothing outside it) makes everything else
+//!   click-through (hit testing goes to the windows below).
 //! * What it shows comes from `crate::ui` over the plugin host: the pill's owner (or the clock),
 //!   the expanded view with one tab per plugin, the alert banner, the first-use question of a
 //!   URI scheme. A change is laid out again only when it touches what is on screen, and drawn
@@ -51,7 +54,8 @@ use crate::host::spawn_win::WinBackend;
 use crate::host::{Clock, Host, Inbox, Options};
 use crate::install::Roots;
 use crate::model::{
-    Command, D3dDriver, IslandArgs, Morph, PILL, Shape, Snapshot, SystemEvent, TOP_MARGIN, ack_json, canvas_dips, canvas_px, error_json, shape_rect_dips, window_origin,
+    Command, D3dDriver, IslandArgs, Morph, Region, Shape, Snapshot, Style, SystemEvent, ack_json, canvas_dips, canvas_px, error_json, pill, region_px, shape_rect_dips,
+    target_shape, top_margin, window_origin,
 };
 use crate::tray::TrayCmd;
 use crate::ui::{DEV_SOURCE, Effect, Intent, IntentStep, NodeClock, Scene, Surface, Ui, banner_id};
@@ -70,7 +74,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, RGN_ERROR, RGN_OR,
+    SetWindowRgn,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
@@ -146,6 +153,8 @@ struct App {
     local: locale::WinFormat,
     theme: Theme,
     reduced_motion: bool,
+    /// The user's "Estilo" (shima-settings): notch flush with the edge, or the floating island.
+    style: Style,
     dpi: u32,
     origin: (i32, i32),
     canvas: (i32, i32),
@@ -177,7 +186,7 @@ struct App {
     /// Clicks on the banner or the question wait until then ([`INPUT_GUARD`]).
     armed_at: Instant,
     tracking: bool,
-    region: Option<(i32, i32, i32, i32, i32)>,
+    region: Option<Region>,
     last_tick: Instant,
     frames_total: u64,
     frames_since_idle: u64,
@@ -275,9 +284,9 @@ struct Composed {
     banner: Option<String>,
 }
 
-/// Where `frame`'s top-left corner goes (DIPs): centred, hanging from the top margin.
-fn origin_of(frame: &Frame) -> (f32, f32) {
-    ((canvas_dips().0 - frame.w) / 2.0, TOP_MARGIN)
+/// Where `frame`'s top-left corner goes (DIPs): centred, hanging from the style's top margin.
+fn origin_of(frame: &Frame, style: Style) -> (f32, f32) {
+    ((canvas_dips().0 - frame.w) / 2.0, top_margin(style))
 }
 
 fn dev_alert(sev: Severity, key: &str) -> Option<AlertSpec> {
@@ -294,19 +303,19 @@ impl App {
 
     /// Shape rect in canvas pixels.
     fn shape_px(&self) -> (i32, i32, i32, i32) {
-        let (l, t, r, b) = shape_rect_dips(self.morph.shape());
+        let (l, t, r, b) = shape_rect_dips(self.morph.shape(), self.style);
         let s = self.scale();
         ((l * s).floor() as i32, (t * s).floor() as i32, (r * s).ceil() as i32, (b * s).ceil() as i32)
     }
 
     /// Where the frame's top-left corner goes (DIPs): centred, hanging from the top margin.
     fn frame_origin(&self) -> (f32, f32) {
-        origin_of(&self.frame)
+        origin_of(&self.frame, self.style)
     }
 
     /// The clickable box of `frame` under client pixel (`x`, `y`).
     fn box_at(&self, frame: &Frame, x: i32, y: i32) -> Option<NodeBox> {
-        let (s, (ox, oy)) = (self.scale(), origin_of(frame));
+        let (s, (ox, oy)) = (self.scale(), origin_of(frame, self.style));
         frame.hit(x as f32 / s - ox, y as f32 / s - oy).cloned()
     }
 
@@ -353,8 +362,8 @@ impl App {
     /// window, so the old one goes first) and the frame drawn again once.
     fn render(&mut self) {
         let shape = self.morph.shape();
-        let (l, t, _, _) = shape_rect_dips(shape);
-        let body = Body { x: l, y: t, w: shape.w, h: shape.h, r: shape.r };
+        let (l, t, _, _) = shape_rect_dips(shape, self.style);
+        let body = Body { x: l, y: t, shape, style: self.style };
         let (origin, alpha) = (self.frame_origin(), self.morph.closeness(self.from));
         for attempt in 0..2 {
             if self.gpu.is_none() {
@@ -389,19 +398,34 @@ impl App {
         self.update_region();
     }
 
-    /// Window region = current shape (+1 px for the anti-aliased rim): outside it the window
-    /// takes no mouse input, so clicks reach whatever is below.
+    /// Window region = current shape ([`region_px`]: the body, plus the notch's flares, which
+    /// would not show outside it): outside it the window takes no mouse input, so clicks reach
+    /// whatever is below. On a GDI failure the old region stays and the next frame retries: a
+    /// null region would make the whole canvas take clicks.
     fn update_region(&mut self) {
-        let (l, t, r, b) = self.shape_px();
-        let rad = (self.morph.shape().r * self.scale()).round() as i32;
-        let key = (l, t, r, b, rad);
+        let key = region_px(self.morph.shape(), self.style, self.scale());
         if self.region == Some(key) {
             return;
         }
+        let (l, t, r, b, e) = key.body;
         unsafe {
-            let rgn = CreateRoundRectRgn(l - 1, t - 1, r + 2, b + 2, 2 * rad + 2, 2 * rad + 2);
-            if SetWindowRgn(self.hwnd, Some(rgn), false) != 0 {
+            let rgn = CreateRoundRectRgn(l, t, r, b, e, e);
+            if rgn.is_invalid() {
+                return;
+            }
+            let mut ok = true;
+            if let Some((l, t, r, b)) = key.flares {
+                let band = CreateRectRgn(l, t, r, b);
+                ok = !band.is_invalid() && CombineRgn(Some(rgn), Some(rgn), Some(band), RGN_OR) != RGN_ERROR;
+                if !band.is_invalid() {
+                    let _ = DeleteObject(band.into());
+                }
+            }
+            // Only a region the system took is its to free.
+            if ok && SetWindowRgn(self.hwnd, Some(rgn), false) != 0 {
                 self.region = Some(key);
+            } else {
+                let _ = DeleteObject(rgn.into());
             }
         }
     }
@@ -525,6 +549,11 @@ impl App {
         if on == self.suspended {
             return;
         }
+        if !on {
+            // `island-settings` notices sent meanwhile went to whoever held the pipe's name. Still
+            // paused here, so the new style is drawn once, when the island shows again.
+            self.reread_island_settings();
+        }
         let was = self.paused();
         self.suspended = on;
         log(if on { "suspended by the control pipe" } else { "resumed" });
@@ -622,7 +651,7 @@ impl App {
             self.content_t0 = Instant::now();
             self.nodes.appeared();
         }
-        let target = Shape { w: c.frame.w, h: c.frame.h, r: c.frame.radius };
+        let target = target_shape(self.style, c.surface, c.frame.w, c.frame.h, c.frame.radius);
         (self.surface, self.frame, self.stale_at, self.banner) = (c.surface, c.frame, c.stale_at, c.banner);
         if c.visible != self.visible {
             self.host.set_visible(c.visible.as_deref(), self.ticks.now());
@@ -789,6 +818,7 @@ impl App {
                 banner: self.banner.clone(),
                 high_contrast: self.theme.hc,
                 reduced_motion: self.reduced_motion,
+                style: self.style,
                 presence: match self.presence {
                     Presence::Free => "free",
                     Presence::QuietTime => "quiet",
@@ -848,6 +878,22 @@ impl App {
         }
         self.pointer_check();
         self.publish();
+    }
+
+    /// Quiet hours, plugin order and style from `settings.json`.
+    fn reread_island_settings(&mut self) {
+        let style = self.host.island_settings().style.get();
+        self.set_style(style);
+    }
+
+    /// The user picked another style: the new shape and anchor show at once (no spring across
+    /// styles: the top edge would have to move), the window and its size stay.
+    fn set_style(&mut self, style: Style) {
+        if style == self.style {
+            return;
+        }
+        (self.style, self.jump, self.frame) = (style, true, Frame::default());
+        self.refresh();
     }
 
     /// High contrast or the animation setting changed: everything is drawn again. These messages
@@ -1314,7 +1360,7 @@ impl App {
             Command::Notice(Notice::Reload(id)) => done(self.host.reload(id, now)),
             Command::Notice(Notice::SettingsChanged(id)) => done(self.host.settings_changed(id, now)),
             Command::Notice(Notice::IslandSettings) => {
-                self.host.island_settings();
+                self.reread_island_settings();
                 ack_json(c)
             }
             Command::Notice(Notice::Rescan) => done(self.host.rescan(now)),
@@ -1716,6 +1762,7 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
     if let Some(ms) = args.ping_idle_ms {
         opts.timeouts.ping_idle_ms = ms;
     }
+    let style = opts.store.island_settings().style.get();
     let mut host = Host::new(backend, sink, opts);
     let ticks = Clock::default();
     for e in host.discover(ticks.now()) {
@@ -1740,12 +1787,13 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         local: locale::WinFormat::user(),
         theme,
         reduced_motion,
+        style,
         dpi,
         origin,
         canvas,
         ui: Ui::default(),
-        morph: Morph::new(PILL),
-        from: PILL,
+        morph: Morph::new(pill(style)),
+        from: pill(style),
         surface: Surface::Pill,
         frame: Frame::default(),
         visible: None,

@@ -14,8 +14,8 @@ use crate::builtin::music::{
     model::{Controls, Shown, Snap},
 };
 use crate::host::{Face, Health};
-use crate::model::{Morph, Shape};
-use crate::ui::{Question, Scene, Ui};
+use crate::model::{Morph, Shape, Style};
+use crate::ui::{Question, Scene, Surface, Ui};
 use serde::Deserialize;
 use serde_json::Value;
 use shima_core::alerts::{AlertQueue, Presence};
@@ -142,6 +142,9 @@ pub struct Animation {
     pub dpi: u32,
     /// `[shot name, hold ms]`: each shot is held that long once its shape settled.
     pub steps: Vec<(String, u32)>,
+    /// The island's style (`notch` or `island`), as the user's setting picks it.
+    #[serde(default)]
+    pub style: Style,
 }
 
 fn fps() -> u32 {
@@ -239,8 +242,8 @@ impl Showcase {
         self.shots.iter().enumerate().find(|(_, s)| s.name == name)
     }
 
-    /// Compose a shot with `crate::ui`, as the island does.
-    pub fn compose(&self, world: &World, shot: &Shot, theme: &Theme, measure: &dyn TextMeasure, local: &dyn LocalFormat) -> Result<Frame, String> {
+    /// Compose a shot with `crate::ui`, as the island does: its surface and frame.
+    pub fn compose(&self, world: &World, shot: &Shot, theme: &Theme, measure: &dyn TextMeasure, local: &dyn LocalFormat) -> Result<(Surface, Frame), String> {
         let now = world.now_ms;
         let cast: Vec<usize> = match &shot.cast {
             Some(ids) => ids.iter().map(|id| world.ids.iter().position(|x| x == id).ok_or(format!("{}: no plugin {id}", shot.name))).collect::<Result<_, _>>()?,
@@ -290,7 +293,7 @@ impl Showcase {
             measure,
             anim: None,
         };
-        Ok(ui.compose(&scene).1)
+        Ok(ui.compose(&scene))
     }
 }
 
@@ -349,7 +352,7 @@ mod tests {
         assert!(w.views.iter().all(Option::is_some) || w.health.iter().any(|h| *h != Health::Running));
         let theme = Theme::dark();
         for shot in &s.shots {
-            let f = s.compose(&w, shot, &theme, &FakeMeasure, &Plain).unwrap_or_else(|e| panic!("{}: {e}", shot.name));
+            let (_, f) = s.compose(&w, shot, &theme, &FakeMeasure, &Plain).unwrap_or_else(|e| panic!("{}: {e}", shot.name));
             assert!(f.w > 0.0 && f.h > 0.0, "{}", shot.name);
             assert!(!f.overflow, "{}: the layout overflows", shot.name);
         }
@@ -372,8 +375,8 @@ mod tests {
 
     #[test]
     fn a_sequence_holds_springs_and_settles_on_each_target() {
-        let pill = crate::model::PILL;
-        let page = Shape { w: 380.0, h: 240.0, r: 22.0 };
+        let pill = crate::model::pill(Style::Notch);
+        let page = crate::model::target_shape(Style::Notch, Surface::Page, 380.0, 240.0, 26.0);
         let f = sequence(&[(pill, 1000), (page, 2000), (pill, 500)], 25);
         assert_eq!(f[0], AnimFrame { step: 0, shape: pill, alpha: 1.0, ms: 1000 });
         let expand: Vec<_> = f.iter().filter(|x| x.step == 1).collect();
@@ -390,8 +393,9 @@ mod tests {
     }
 
     #[test]
-    fn a_showcase_refuses_unknown_shots_in_animations() {
+    fn a_showcase_refuses_unknown_shots_and_styles_in_animations() {
         let bad = r#"{"now": "2026-12-17T14:40:51-05:00", "plugins": [], "shots": [{"name": "a"}], "animations": [{"name": "x", "steps": [["b", 100]]}]}"#;
         assert!(Showcase::parse(bad).unwrap_err().contains("no shot b"));
+        assert!(Showcase::parse(&bad.replace(r#"["b", 100]]"#, r#"["a", 100]], "style": "pill""#)).is_err());
     }
 }

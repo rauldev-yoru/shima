@@ -11,7 +11,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, HarnessBuilder};
 use shima_core::consent::Consent;
 use shima_core::manifest::{Interpreter, Manifest};
-use shima_core::settings::QuietSpan;
+use shima_core::settings::{QuietSpan, Style};
 use shima_settings::model::{Env, Outcome, Runtime};
 use shima_settings::strings as s;
 use shima_settings::{SettingsApp, cli, egui};
@@ -277,6 +277,31 @@ fn quiet_hours_need_valid_times_and_reach_the_island() {
     let saved = f.store().island_settings();
     assert_eq!((saved.quiet_hours, saved.crit_bypasses_quiet), (Some(QuietSpan { start: "22:30".into(), end: "07:00".into() }), false));
     assert_eq!(env.told(), vec![Notice::IslandSettings]);
+}
+
+#[test]
+fn the_style_applies_on_one_click_and_reaches_the_island() {
+    let (f, env) = (Fixture::new("style", true), Fake::default());
+    let mut h = f.harness(&env, None);
+    click(&mut h, s::NAV_ISLAND);
+    assert_eq!(f.store().island_settings().style.get(), Style::Island, "the island is the default until F7e");
+    click(&mut h, &s::style_name(s::STYLE_ISLAND));
+    assert!(env.told().is_empty(), "the style already shown is not saved again");
+    click(&mut h, &s::style_name(s::STYLE_NOTCH));
+    assert_eq!(f.store().island_settings().style.get(), Style::Notch);
+    assert_eq!(env.told(), vec![Notice::IslandSettings]);
+    // A save that fails leaves the radio on the saved style: the same click retries it.
+    let file = f.store().roaming.join("settings.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    click(&mut h, &s::style_name(s::STYLE_ISLAND));
+    std::fs::remove_dir(&file).unwrap();
+    click(&mut h, &s::style_name(s::STYLE_ISLAND));
+    assert_eq!(f.store().island_settings().style.get(), Style::Island);
+    let argv = ["--data-dir", f.0.root.to_str().unwrap(), "--style", "notch"].map(String::from);
+    let (code, line) = cli::run(&cli::parse(&argv, false).unwrap(), &env, std::io::empty());
+    assert_eq!((code, line.as_str(), f.store().island_settings().style.get()), (0, "OK style notch island=applied", Style::Notch));
+    assert!(cli::parse(&["--data-dir", "x", "--style", "pill"].map(String::from), false).is_err());
 }
 
 #[test]

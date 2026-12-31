@@ -1,9 +1,10 @@
 <h1 align="center">Shima (島)</h1>
 
 <p align="center"><b>A native Dynamic Island for Windows 11.</b><br>
-A small pill at the top of the screen that shows what matters — the song playing with its synced
-lyrics, the time, whatever your plugins report — and opens into a page when you rest the mouse on
-it. 100 % Rust, no webview, nothing drawn while idle.</p>
+A small floating pill at the top of the screen (or a notch hanging from its edge, if you prefer) that
+shows what matters — the song playing with its synced lyrics, the time, whatever your plugins
+report — and opens into a page when you rest the mouse on it. 100 % Rust, no webview, nothing
+drawn while idle.</p>
 
 <p align="center"><img src="docs/images/hero.png" width="880" alt="The Shima island in four states on a dark wallpaper: the collapsed pill showing a synced lyric line with +2, the expanded music page with album art, controls and lyrics, an alert banner reading api-server build failed, and a plugin page listing running and failing builds"></p>
 
@@ -81,6 +82,8 @@ permissions, secrets and limits.
   is back.
 - Draws nothing while the session is locked or the display is off.
 - Never takes the focus; it does not touch the taskbar.
+- *Estilo*: a floating island (default) or a notch flush with the top edge (its flared corners
+  are part of it and take clicks too), switched in the settings without a restart.
 - A tray icon: *Abrir ajustes*, *Ocultar / Mostrar isla*, *Iniciar con Windows*, *Salir*.
 
 <img src="docs/images/settings-plugins.png" width="420" alt="Settings window: the plugin list Reloj, Hello, Música with Subir and Bajar to change their order">

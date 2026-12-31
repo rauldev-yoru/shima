@@ -2,7 +2,7 @@
 //! island never links egui. Pages: **Plugins** (built-in and installed plugins with their state,
 //! in the user's order with "Subir" / "Bajar", "Buscar plugins", the consent dialog,
 //! enable/disable/revoke, the settings form generated from the manifest's schema, secrets and
-//! alert mutes) and **Isla** (global quiet hours). Every change goes through [`model`] (shared
+//! alert mutes) and **Isla** (the style, notch or island, applied at once; global quiet hours). Every change goes through [`model`] (shared
 //! with the dev/test CLI in [`cli`]) and is announced to the running island over its pipe. The
 //! window reads everything again when it gets the focus back (no folder watching).
 //!
@@ -24,7 +24,7 @@ use model::{Done, Draft, Entry, Env, Outcome, Refused, Runtime, Status};
 use shima_core::alerts::MuteFor;
 use shima_core::consent::Consent;
 use shima_core::manifest::{Manifest, Program};
-use shima_core::settings::{FieldError, Kind, PluginSettings};
+use shima_core::settings::{FieldError, Kind, PluginSettings, Style};
 use shima_core::theme::{Rgba, Theme};
 use shima_store::program::ProgramError;
 use shima_store::{Orphan, Store, Zeroizing};
@@ -60,6 +60,7 @@ struct Form {
 }
 
 struct IslandForm {
+    style: Style,
     enabled: bool,
     start: String,
     end: String,
@@ -157,6 +158,7 @@ impl SettingsApp {
     pub fn new(store: Store, env: Box<dyn Env>, open: Option<&str>) -> Self {
         let isl = store.island_settings();
         let island = IslandForm {
+            style: isl.style.get(),
             enabled: isl.quiet_hours.is_some(),
             start: isl.quiet_hours.as_ref().map_or(s::QUIET_DEFAULT.0.into(), |q| q.start.clone()),
             end: isl.quiet_hours.as_ref().map_or(s::QUIET_DEFAULT.1.into(), |q| q.end.clone()),
@@ -688,6 +690,28 @@ impl SettingsApp {
 
     fn island_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
+        ui.label(RichText::new(s::STYLE_TITLE).strong());
+        ui.label(RichText::new(s::STYLE_HINT).color(color(Theme::dark().secondary)));
+        let picked = ui.horizontal(|ui| {
+            let mut picked = None;
+            for (style, label) in [(Style::Notch, s::STYLE_NOTCH), (Style::Island, s::STYLE_ISLAND)] {
+                // The page's own nav entry is also "Isla": the name says which control this is.
+                if ui.radio(self.island.style == style, label).accessible_name(s::style_name(label)).clicked() && self.island.style != style {
+                    picked = Some(style);
+                }
+            }
+            picked
+        });
+        // No save button: like the order, a style is one click the island shows at once.
+        if let Some(style) = picked.inner {
+            // Only a saved style shows as picked: the radio must match the file and the island.
+            let r = model::save_style(&self.store, self.env.as_ref(), style);
+            if r.is_ok() {
+                self.island.style = style;
+            }
+            self.report(r);
+        }
+        ui.add_space(10.0);
         ui.label(RichText::new(s::QUIET_TITLE).strong());
         ui.label(RichText::new(s::QUIET_HINT).color(color(Theme::dark().secondary)));
         let f = &mut self.island;

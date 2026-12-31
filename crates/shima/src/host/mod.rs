@@ -36,7 +36,7 @@ use shima_core::pill::{Owner, PillBoard};
 use shima_core::protocol::{self as p, Code, Frame, Incoming, InitializeParams, RpcError};
 use shima_core::rate::{SECRET_WRITES_PER_MINUTE, TokenBucket, UpdateLimiter, secret_write_bucket};
 use shima_core::session::{Event as SessionEvent, Session, Timeouts};
-use shima_core::settings::{MAX_SECRET_BYTES, PluginSettings, rank_in};
+use shima_core::settings::{IslandSettings, MAX_SECRET_BYTES, PluginSettings, rank_in};
 use shima_core::supervise::{Next, Policy, Supervisor};
 use shima_core::validate::{self, Invalid, MAX_VIEW_BYTES};
 use shima_core::view::{Action, AlertSpec, IconRef, Severity, Tone, View};
@@ -1482,10 +1482,13 @@ impl<B: Backend> Host<B> {
         Ok(())
     }
 
-    /// `island-settings`: the island's own settings (quiet hours, the plugin order) changed.
-    pub fn island_settings(&mut self) {
-        self.alerts.config = self.opts.store.island_settings().queue_config();
+    /// `island-settings`: the island's own settings (quiet hours, the plugin order, the style)
+    /// changed. Returns them for what the window itself applies (the style).
+    pub fn island_settings(&mut self) -> IslandSettings {
+        let s = self.opts.store.island_settings();
+        self.alerts.config = s.queue_config();
         self.reorder();
+        s
     }
 
     /// The approved (or dev) plugins and the enabled built-ins as the island draws them: one tab

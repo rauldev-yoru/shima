@@ -19,7 +19,8 @@
   resumed.
 #>
 param(
-  [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe')
+  [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe'),
+  [ValidateSet('', 'notch', 'island')][string]$Style = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'pc_daily.ps1')
@@ -80,6 +81,7 @@ $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
 $off = [Diagnostics.Process]::Start($psi); $offOut = $off.StandardOutput.ReadToEndAsync()
 if (-not $off.WaitForExit(30000)) { $off.Kill(); 'DISABLE_MUSIC_FAILED timeout'; Resume-DailyShima $daily; exit 1 }
 if (-not $offOut.Result.StartsWith('OK')) { "DISABLE_MUSIC_FAILED $($offOut.Result.Trim())"; Resume-DailyShima $daily; exit 1 }
+if (-not (Set-TestStyle $Style)) { Resume-DailyShima $daily; exit 1 }
 $names = @('hello', 'hello-steady', 'hello-flap')
 $plugArgs = @(); foreach ($n in $names) { $plugArgs += @('--plugin', ('"' + (Join-Path $root "plugins\$n") + '"')) }
 $plugArgs += @('--dev-dry-effects', '--dev-presence', 'free')
@@ -94,6 +96,7 @@ try {
   if (-not $ours) { 'PIPE_NOT_OURS'; exit 1 }
   $running = Until { @($names | Where-Object { (Plugin $_).state -ne 'Running' }).Count -eq 0 } 30000
   "STARTED pid=$($proc.Id) pipe_ms=$($sw.ElapsedMilliseconds) plugins_running=$running"
+  Style-Line (St)
   # hello's start alert would take the surface: dismissed (its controls show while hovered).
   foreach ($i in 1..4) {
     if (-not (St).banner) { break }

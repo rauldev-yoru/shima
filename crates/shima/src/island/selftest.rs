@@ -7,8 +7,10 @@
 //!   page in a 12 h (en-US) and a 24 h (de-DE) locale through Windows' own formatting, checked to
 //!   read `2:40 PM` / `14:40`; the empty pill), dark and high contrast.
 //! * `matrix`: every `shima-core` fixture (one per component and per surface).
+//! * `styles`: the notch and the island silhouettes ([`style_matrix`]) closed, as a banner (with and
+//!   without its actions) and open, dark and high contrast, at 96/120/144/192 DPI.
 //!
-//! Both at 96 and 144 DPI, laid out with DirectWrite metrics, with these checks:
+//! The first two at 96 and 144 DPI, laid out with DirectWrite metrics, with these checks:
 //!   - `alpha_outside_shape`: painted pixels outside the rounded shape (+1 px antialiasing);
 //!   - `outside_slots`: content pixels outside the layout's slots, from a second, unclipped
 //!     content-only pass;
@@ -34,10 +36,10 @@ use crate::builtin::music::{
     model::{Controls, Shown, Snap},
 };
 use crate::host::{Face, HOST_SOURCE, Health};
-use crate::model::{Shape, TOP_MARGIN, canvas_dips, shape_rect_dips};
+use crate::model::{Shape, Style, canvas_dips, shape_drawn, shape_rect_dips, target_shape, top_margin};
 use crate::showcase::{Showcase, sequence};
 use crate::strings;
-use crate::ui::{Question, Scene, Ui};
+use crate::ui::{Question, Scene, Surface, Ui};
 use serde_json::{Value, json};
 use shima_core::alerts::{AlertQueue, Presence};
 use shima_core::fixtures::{all, compose};
@@ -275,7 +277,9 @@ fn check_frame(off: &Offscreen, painter: &Painter, glyphs: &mut GlyphCheck, (nam
     let s = dpi as f32 / 96.0;
     let w = ((frame.w + 2.0 * MARGIN) * s).ceil() as u32;
     let h = ((frame.h + 2.0 * MARGIN) * s).ceil() as u32;
-    let body = Body { x: MARGIN, y: MARGIN, w: frame.w, h: frame.h, r: frame.radius };
+    // The content checks don't depend on the silhouette (the clip is the body's rectangle in both
+    // styles): one style here, both in [`style_matrix`].
+    let body = Body { x: MARGIN, y: MARGIN, shape: Shape { w: frame.w, h: frame.h, r: frame.radius, flare: 0.0 }, style: Style::Island };
     let t0 = Instant::now();
     let full = off.render(w, h, dpi, |rt, brush| painter.draw(rt, brush, frame, theme, (MARGIN, MARGIN), Some(body), 1.0))?;
     let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -300,6 +304,38 @@ fn check_frame(off: &Offscreen, painter: &Painter, glyphs: &mut GlyphCheck, (nam
                "svg_icons": frame.prims.iter().filter(|p| matches!(p, Prim::Svg { .. })).count(),
                "accent": hex(theme.accent), "high_contrast": theme.hc, "pass": ok}),
     ))
+}
+
+/// The two styles' silhouettes as the window draws them, on a canvas-wide strip that starts at the
+/// monitor's top edge (row 0), at 100/125/150/200 %: nothing painted outside the drawn shape
+/// (`alpha_outside_shape`, the notch's flares included) and row 0 across the body fully opaque for
+/// the notch, empty for the island (`top_row_off`: an anti-aliased seam at the edge counts).
+fn style_matrix(off: &Offscreen, painter: &Painter, frames: &[(&str, Surface, Frame, &Theme)], out: &Path) -> Result<Vec<Value>> {
+    let (cw, _) = canvas_dips();
+    let mut rows = Vec::new();
+    for (style, tag) in [(Style::Notch, "notch"), (Style::Island, "island")] {
+        for (state, surface, frame, theme) in frames {
+            let shape = target_shape(style, *surface, frame.w, frame.h, frame.radius);
+            let (l, t, r, b) = shape_rect_dips(shape, style);
+            let body = Body { x: l, y: t, shape, style };
+            for dpi in [96u32, 120, 144, 192] {
+                let s = dpi as f32 / 96.0;
+                let (w, h) = ((cw * s).ceil() as u32, ((b + MARGIN) * s).ceil() as u32);
+                let bmp = off.render(w, h, dpi, |rt, brush| painter.draw(rt, brush, frame, theme, (l, t), Some(body), 1.0))?;
+                let px = Pixels::read(&bmp)?;
+                let outside = px.count_outside(s, 0.0, |x, y| shape_drawn(shape, style, x, y, 1.0 / s));
+                let want = if style == Style::Notch { 255 } else { 0 };
+                let top_row_off = (0..px.w).filter(|&x| (l..=r).contains(&((x as f32 + 0.5) / s)) && px.alpha(x, 0) != want).count();
+                let name = format!("style-{tag}-{state}@{dpi}");
+                let file = format!("{}.png", name.replace('@', "-"));
+                save_png(&off.wic, &bmp, &out.join(&file))?;
+                let pass = outside == 0 && top_row_off == 0;
+                rows.push(json!({"name": name, "file": file, "dpi": dpi, "style": style.as_str(), "shape_dip": [shape.w, shape.h, shape.r, shape.flare],
+                                 "png_px": [w, h], "alpha_outside_shape": outside, "top_row_off": top_row_off, "pass": pass}));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 fn live_view(v: Value) -> Result<View> {
@@ -613,7 +649,7 @@ fn locale_of(painter: &Painter, text: &str) -> String {
 }
 
 /// Compose a live case with `crate::ui`, as the island does.
-fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter) -> Result<Frame> {
+fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter) -> Result<(Surface, Frame)> {
     let now = parse_iso(NOW).ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
     let faces = world.faces(c.cast, now - c.age_ms);
     let mut pills = PillBoard::default();
@@ -640,7 +676,7 @@ fn live_frame(world: &LiveWorld, c: &LiveCase, theme: &Theme, painter: &Painter)
         measure: painter,
         anim: None,
     };
-    Ok(c.ui.compose(&scene).1)
+    Ok(c.ui.compose(&scene))
 }
 
 /// Alpha-weighted pixels the default banner glyph of `severity` covers, drawn alone at 96 DPI.
@@ -695,7 +731,7 @@ fn run_inner(out: &Path) -> Result<bool> {
             _ => vec![("", &dark)],
         };
         for (suffix, theme) in themes {
-            let frame = live_frame(&world, &c, theme, &painter)?;
+            let (_, frame) = live_frame(&world, &c, theme, &painter)?;
             for dpi in [96u32, 144] {
                 run(&mut cases, &format!("{}{suffix}@{dpi}", c.name), dpi, theme, &frame)?;
             }
@@ -762,6 +798,22 @@ fn run_inner(out: &Path) -> Result<bool> {
     let svg_pixels = Pixels::read(&drawn)?.count_outside(1.0, 0.0, |_, _| false);
     let svg_ok = svg_pixels > 0;
     all_ok &= svg_ok;
+    let lc = live_cases();
+    let mut style_frames = Vec::new();
+    for (state, case, theme) in [
+        ("closed", "live-pill-owner", &dark),
+        ("banner", "live-banner-crit", &dark),
+        ("banner-hover", "live-banner-actions", &dark),
+        ("open", "live-page-tabs", &dark),
+        ("closed-hc", "live-pill-owner", &hc_black),
+        ("open-hc", "live-page-tabs", &hc_black),
+    ] {
+        let c = lc.iter().find(|c| c.name == case).ok_or_else(|| windows::core::Error::new(E_FAIL, format!("no live case {case}")))?;
+        let (surface, frame) = live_frame(&world, c, theme, &painter)?;
+        style_frames.push((state, surface, frame, theme));
+    }
+    let styles = style_matrix(&off, &painter, &style_frames, out)?;
+    all_ok &= styles.iter().all(|r| r["pass"] == true);
     let hostile = hostile_svgs(&out.join("hostile-svg"), &dark, &painter);
     all_ok &= hostile.iter().all(|r| r["pass"] == true);
     let plugin_image = plugin_image(&off, &dark, &painter, &out.join("plugin-image"))?;
@@ -797,8 +849,10 @@ fn run_inner(out: &Path) -> Result<bool> {
         "system_accent": accent.map(hex),
         "cases_failed": failed(&cases),
         "matrix_failed": failed(&matrix),
+        "styles_failed": failed(&styles),
         "cases": cases,
         "matrix": matrix,
+        "styles": styles,
     });
     let _ = std::fs::write(out.join("selftest.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n");
     Ok(all_ok)
@@ -879,34 +933,34 @@ fn showcase_inner(out: &Path, file: &Path) -> Result<bool> {
     let mut cases = Vec::new();
     let mut frames = HashMap::new();
     for shot in &sc.shots {
-        let frame = sc.compose(&world, shot, &dark, &painter, local.as_ref()).map_err(bad)?;
+        let (surface, frame) = sc.compose(&world, shot, &dark, &painter, local.as_ref()).map_err(bad)?;
         for dpi in [96u32, 144] {
             let (ok, row) = check_frame(&off, &painter, &mut glyphs, (&format!("{}@{dpi}", shot.name), dpi, &dark), &frame, out)?;
             all_ok &= ok;
             cases.push(row);
         }
-        frames.insert(shot.name.as_str(), frame);
+        frames.insert(shot.name.as_str(), (surface, frame));
     }
     let mut animations = Vec::new();
     for a in &sc.animations {
-        let steps: Vec<&Frame> = a.steps.iter().filter_map(|(shot, _)| frames.get(shot.as_str())).collect();
-        let targets: Vec<(Shape, u32)> = steps.iter().zip(&a.steps).map(|(f, (_, hold))| (Shape { w: f.w, h: f.h, r: f.radius }, *hold)).collect();
+        let steps: Vec<&(Surface, Frame)> = a.steps.iter().filter_map(|(shot, _)| frames.get(shot.as_str())).collect();
+        let targets: Vec<(Shape, u32)> = steps.iter().zip(&a.steps).map(|((u, f), (_, hold))| (target_shape(a.style, *u, f.w, f.h, f.radius), *hold)).collect();
         let (cw, ch) = canvas_dips();
         let s = a.dpi as f32 / 96.0;
         let (w, h) = ((cw * s).ceil() as u32, (ch * s).ceil() as u32);
         let mut list = Vec::new();
         for (i, f) in sequence(&targets, a.fps).iter().enumerate() {
-            let frame = steps[f.step];
-            let (l, t, _, _) = shape_rect_dips(f.shape);
-            let body = Body { x: l, y: t, w: f.shape.w, h: f.shape.h, r: f.shape.r };
-            let origin = ((cw - frame.w) / 2.0, TOP_MARGIN);
+            let frame = &steps[f.step].1;
+            let (l, t, _, _) = shape_rect_dips(f.shape, a.style);
+            let body = Body { x: l, y: t, shape: f.shape, style: a.style };
+            let origin = ((cw - frame.w) / 2.0, top_margin(a.style));
             let bmp = off.render(w, h, a.dpi, |rt, brush| painter.draw(rt, brush, frame, &dark, origin, Some(body), f.alpha))?;
             let name = format!("anim-{}-{i:03}.png", a.name);
             save_png(&off.wic, &bmp, &out.join(&name))?;
             list.push(json!({"file": name, "ms": f.ms, "shot": a.steps[f.step].0, "alpha": (f.alpha * 1000.0).round() / 1000.0,
-                             "shape": [f.shape.w, f.shape.h, f.shape.r]}));
+                             "shape": [f.shape.w, f.shape.h, f.shape.r, f.shape.flare]}));
         }
-        animations.push(json!({"name": a.name, "dpi": a.dpi, "fps": a.fps, "canvas_px": [w, h], "frames": list}));
+        animations.push(json!({"name": a.name, "style": a.style, "dpi": a.dpi, "fps": a.fps, "canvas_px": [w, h], "frames": list}));
     }
     let failed: Vec<&str> = cases.iter().filter(|r| r["pass"] == false).filter_map(|r| r["name"].as_str()).collect();
     let report = json!({

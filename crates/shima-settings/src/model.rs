@@ -1,15 +1,15 @@
 //! What the settings window does, without egui, so the window and the dev/test CLI share it:
 //! the plugin list (built-ins and installed plugins, in the user's order) with each plugin's
 //! state, consent (approve, enable/disable, revoke), the order, the settings form, secrets, mutes
-//! and the island's quiet hours. Every change is written through `shima_store` and then announced
-//! to the running island over its pipe.
+//! and the island's style and quiet hours. Every change is written through `shima_store` and then
+//! announced to the running island over its pipe.
 
 use serde_json::Value;
 use shima_core::alerts::{MuteFor, MuteRule};
 use shima_core::builtin;
 use shima_core::consent::Consent;
 use shima_core::manifest::{Manifest, command_line};
-use shima_core::settings::{Field, FieldError, Kind, MAX_SECRET_BYTES, PluginSettings, QuietSpan, parse_hhmm};
+use shima_core::settings::{Field, FieldError, Kind, MAX_SECRET_BYTES, PluginSettings, QuietSpan, Style, parse_hhmm};
 use shima_store::Store;
 use shima_store::island::{self, Notice};
 use shima_store::program::{self, ProgramError};
@@ -430,6 +430,14 @@ pub fn save_island(store: &Store, env: &dyn Env, quiet: Option<(&str, &str)>, cr
     let mut s = store.island_settings();
     s.quiet_hours = quiet.map(|(start, end)| QuietSpan { start: start.trim().into(), end: end.trim().into() });
     s.crit_bypasses_quiet = crit_bypasses;
+    store.save_island_settings(&s)?;
+    tell(env, Notice::IslandSettings)
+}
+
+/// "Estilo": the running island takes the new shape at once, no restart.
+pub fn save_style(store: &Store, env: &dyn Env, style: Style) -> Done {
+    let mut s = store.island_settings();
+    s.style.set(style);
     store.save_island_settings(&s)?;
     tell(env, Notice::IslandSettings)
 }

@@ -25,7 +25,8 @@
   plugins and the settings window it opened are gone at the end and the data folder is removed.
 #>
 param(
-  [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe')
+  [string]$Exe = $(Join-Path $PSScriptRoot 'shima.exe'),
+  [ValidateSet('', 'notch', 'island')][string]$Style = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'pc_daily.ps1')
@@ -105,6 +106,7 @@ $psi.Arguments = '--disable music'
 $off = [Diagnostics.Process]::Start($psi); $offOut = $off.StandardOutput.ReadToEndAsync()
 if (-not $off.WaitForExit(30000)) { $off.Kill(); 'DISABLE_MUSIC_FAILED timeout'; exit 1 }
 if (-not $offOut.Result.StartsWith('OK')) { "DISABLE_MUSIC_FAILED $($offOut.Result.Trim())"; exit 1 }
+if (-not (Set-TestStyle $Style)) { exit 1 }
 $proc = Start-Process -FilePath $Exe -ArgumentList $plugArgs -WorkingDirectory $root -PassThru
 $started = $proc.StartTime
 $ours = $false
@@ -116,6 +118,7 @@ try {
   $ours = ((St).pid -eq $proc.Id)
   if (-not $ours) { 'PIPE_NOT_OURS'; exit 1 }
   "STARTED pid=$($proc.Id) pipe_ms=$($sw.ElapsedMilliseconds)"
+  Style-Line (St)
 
   # The antivirus holds hello-fresh's new bytes inside CreateProcessW: the pipe (answered by the
   # UI thread for `boxes`) must keep answering meanwhile.

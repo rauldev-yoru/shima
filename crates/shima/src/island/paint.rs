@@ -5,6 +5,7 @@
 //! mask.
 
 use super::render::wide;
+use crate::model::{Seg, Shape, Style, body_radius, notch_outline};
 use shima_core::layout::{Font, Frame, Measured, Prim, Rect, TextMeasure};
 use shima_core::theme::{Rgba, Theme};
 use shima_core::validate::{MAX_IMAGE_PX, decode_image_src};
@@ -72,15 +73,14 @@ struct Bitmaps {
     by_src: HashMap<u64, Option<ID2D1Bitmap>>,
 }
 
-/// Where the island's body goes (DIPs) and its corner radius; `None` in [`Painter::draw`] paints
-/// only the content.
+/// Where the island's body goes (DIPs: its top-left corner), its shape and style; `None` in
+/// [`Painter::draw`] paints only the content.
 #[derive(Clone, Copy, Debug)]
 pub struct Body {
     pub x: f32,
     pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub r: f32,
+    pub shape: Shape,
+    pub style: Style,
 }
 
 const MAX_CACHED_IMAGES: usize = 64;
@@ -96,7 +96,13 @@ pub struct Painter {
     src_hasher: RandomState,
     /// Round caps of ring arcs: a factory resource, made once per factory.
     round_caps: RefCell<Option<(ID2D1Factory, ID2D1StrokeStyle)>>,
+    /// The last notch silhouettes (factory resources too), keyed by shape and position: content
+    /// animating under a still shape redraws every frame. Two, for high contrast's outer and inner.
+    notch_paths: RefCell<Vec<(ID2D1Factory, NotchKey, ID2D1PathGeometry)>>,
 }
+
+type NotchKey = [u32; 6];
+const NOTCH_PATHS: usize = 2;
 
 impl Painter {
     pub fn new() -> Result<Self> {
@@ -113,6 +119,7 @@ impl Painter {
                 bitmaps: RefCell::new(None),
                 src_hasher: RandomState::new(),
                 round_caps: RefCell::new(None),
+                notch_paths: RefCell::new(Vec::with_capacity(NOTCH_PATHS)),
             })
         }
     }
@@ -196,14 +203,31 @@ impl Painter {
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             if let Some(b) = body {
-                let rect = D2D_RECT_F { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h };
-                let r = b.r.min(b.w / 2.0).min(b.h / 2.0);
-                brush.SetColor(&color(theme.bg));
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush);
-                let i = theme.rim_w / 2.0;
-                let inner = D2D_RECT_F { left: rect.left + i, top: rect.top + i, right: rect.right - i, bottom: rect.bottom - i };
-                brush.SetColor(&color(theme.rim));
-                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inner, radiusX: r - i, radiusY: r - i }, brush, theme.rim_w, None);
+                let s = b.shape;
+                let rect = D2D_RECT_F { left: b.x, top: b.y, right: b.x + s.w, bottom: b.y + s.h };
+                match b.style {
+                    Style::Island => {
+                        let r = body_radius(s);
+                        brush.SetColor(&color(theme.bg));
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush);
+                        let i = theme.rim_w / 2.0;
+                        let inner = D2D_RECT_F { left: rect.left + i, top: rect.top + i, right: rect.right - i, bottom: rect.bottom - i };
+                        brush.SetColor(&color(theme.rim));
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inner, radiusX: r - i, radiusY: r - i }, brush, theme.rim_w, None);
+                    }
+                    Style::Notch if theme.hc => {
+                        // High contrast outlines the sides and the bottom (never the top: it is the
+                        // monitor's edge): the body in the rim colour, then the body inset by the
+                        // rim on those sides, its flares widened to meet the outer ones.
+                        let w = theme.rim_w;
+                        self.fill_notch(rt, brush, s, (b.x, b.y), theme.rim)?;
+                        let inner = Shape { w: s.w - 2.0 * w, h: s.h - w, r: (s.r - w).max(0.0), flare: s.flare + w };
+                        self.fill_notch(rt, brush, inner, (b.x + w, b.y), theme.bg)?;
+                    }
+                    // No rim: against the wallpaper the body reads by contrast, against a dark
+                    // app it melts into the edge like a hardware notch.
+                    Style::Notch => self.fill_notch(rt, brush, s, (b.x, b.y), theme.bg)?,
+                }
                 rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             rt.SetTransform(&Matrix3x2::translation(ox, oy));
@@ -308,6 +332,50 @@ impl Painter {
             rt.DrawGeometry(&path, brush, width, &self.round_caps(&factory)?);
         }
         Ok(())
+    }
+
+    /// Fill the notch silhouette ([`notch_outline`]) of `s` with its body's top-left at `at`.
+    fn fill_notch(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, s: Shape, at: (f32, f32), fill: Rgba) -> Result<()> {
+        let path = self.notch_path(&unsafe { rt.GetFactory()? }, s, at)?;
+        unsafe {
+            brush.SetColor(&color(fill));
+            rt.FillGeometry(&path, brush, None);
+        }
+        Ok(())
+    }
+
+    fn notch_path(&self, factory: &ID2D1Factory, s: Shape, at: (f32, f32)) -> Result<ID2D1PathGeometry> {
+        let key = [s.w, s.h, s.r, s.flare, at.0, at.1].map(f32::to_bits);
+        let mut cached = self.notch_paths.borrow_mut();
+        if let Some((_, _, path)) = cached.iter().find(|(f, k, _)| f.as_raw() == factory.as_raw() && *k == key) {
+            return Ok(path.clone());
+        }
+        let ((x0, y0), segs) = notch_outline(s, at.0, at.1);
+        let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        unsafe {
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(v(x0, y0), D2D1_FIGURE_BEGIN_FILLED);
+            for seg in segs {
+                match seg {
+                    Seg::Line(x, y) => sink.AddLine(v(x, y)),
+                    Seg::Arc { x, y, r, cw } => sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: v(x, y),
+                        size: D2D_SIZE_F { width: r, height: r },
+                        rotationAngle: 0.0,
+                        sweepDirection: if cw { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    }),
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            if cached.len() == NOTCH_PATHS {
+                cached.remove(0);
+            }
+            cached.push((factory.clone(), key, path.clone()));
+            Ok(path)
+        }
     }
 
     fn round_caps(&self, factory: &ID2D1Factory) -> Result<ID2D1StrokeStyle> {

@@ -14,6 +14,7 @@
 //!                                                       which every process can read)
 //! shima-settings [--data-dir <dir>] --move <id> up|down           "Subir" / "Bajar"
 //! shima-settings [--data-dir <dir>] --enable|--disable <id>       "Activar" / "Desactivar"
+//! shima-settings [--data-dir <dir>] --style notch|island          "Estilo"
 //! ```
 //!
 //! The dev/test commands run the same [`crate::model`] calls as the window (and tell the island
@@ -22,6 +23,7 @@
 //! Output: one `OK …` / `ERROR …` line, exit code 0 / 1 (2 = usage).
 
 use crate::model::{self, Env, Outcome};
+use shima_core::settings::Style;
 use shima_store::Store;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -34,6 +36,7 @@ pub enum Cmd {
     SetSecret { id: String, key: String },
     Move { id: String, up: bool },
     Enable { id: String, on: bool },
+    Style(Style),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +45,7 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const USAGE: &str = "usage: shima-settings [--data-dir <dir>] [--open <id> | --approve <id> [--hash <h>] | --set <id> <key> <value> | --set-secret <id> <key> | --move <id> up|down | --enable <id> | --disable <id>]";
+const USAGE: &str = "usage: shima-settings [--data-dir <dir>] [--open <id> | --approve <id> [--hash <h>] | --set <id> <key> <value> | --set-secret <id> <key> | --move <id> up|down | --enable <id> | --disable <id> | --style notch|island]";
 
 /// `data_dir_env`: `SHIMA_DATA_DIR` is set (the test commands need it or `--data-dir`).
 pub fn parse(args: &[String], data_dir_env: bool) -> Result<Args, String> {
@@ -71,12 +74,16 @@ pub fn parse(args: &[String], data_dir_env: bool) -> Result<Args, String> {
             }
             "--enable" => cmd = Cmd::Enable { id: next()?, on: true },
             "--disable" => cmd = Cmd::Enable { id: next()?, on: false },
+            "--style" => {
+                let name = next()?;
+                cmd = Cmd::Style(Style::from_name(&name).ok_or(USAGE)?);
+            }
             _ => return Err(USAGE.into()),
         }
     }
     if !matches!(cmd, Cmd::Window { .. }) && data_dir.is_none() && !data_dir_env {
         return Err(format!(
-            "--approve, --set, --set-secret, --move, --enable and --disable are test commands: they need --data-dir <dir> or {}",
+            "--approve, --set, --set-secret, --move, --enable, --disable and --style are test commands: they need --data-dir <dir> or {}",
             shima_store::DATA_DIR_ENV
         ));
     }
@@ -110,6 +117,7 @@ pub fn run(a: &Args, env: &dyn Env, stdin: impl BufRead) -> (i32, String) {
         }
         Cmd::Move { id, up } => (format!("move {id} {}", if *up { "up" } else { "down" }), model::move_plugin(&store, env, id, *up)),
         Cmd::Enable { id, on } => (format!("{} {id}", if *on { "enable" } else { "disable" }), model::set_enabled(&store, env, id, *on)),
+        Cmd::Style(style) => (format!("style {}", style.as_str()), model::save_style(&store, env, *style)),
     };
     match r {
         Ok(o) => {

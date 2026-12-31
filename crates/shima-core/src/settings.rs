@@ -414,6 +414,69 @@ pub struct IslandSettings {
     /// Built-in plugins the user turned off (they have no consent record to keep it in).
     #[serde(default)]
     pub disabled_builtins: Vec<String>,
+    #[serde(default, skip_serializing_if = "StyleSetting::is_unset")]
+    pub style: StyleSetting,
+}
+
+/// "Estilo": where the island sits and its silhouette; the layout inside is the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    /// Flush with the top edge of the monitor, flared top corners.
+    Notch,
+    /// Floating a few DIPs below the edge, all corners rounded. The default until the notch
+    /// gets out of the way of maximized windows' title bars (F7e).
+    #[default]
+    Island,
+}
+
+impl Style {
+    /// Its name in `settings.json`, the settings CLI and the island's `state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Style::Notch => "notch",
+            Style::Island => "island",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Style> {
+        [Style::Notch, Style::Island].into_iter().find(|s| s.as_str() == name)
+    }
+}
+
+/// The style as the file holds it. Unset (never picked) follows the build's default, so a later
+/// default reaches users who never chose. A name this build doesn't know (a newer Shima's) acts
+/// as the default but is written back unchanged: saving any other setting must not erase it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct StyleSetting(Option<String>);
+
+impl StyleSetting {
+    pub fn get(&self) -> Style {
+        self.0.as_deref().and_then(Style::from_name).unwrap_or_default()
+    }
+
+    pub fn set(&mut self, style: Style) {
+        self.0 = Some(style.as_str().to_owned());
+    }
+
+    fn is_unset(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl From<Style> for StyleSetting {
+    fn from(style: Style) -> Self {
+        StyleSetting(Some(style.as_str().to_owned()))
+    }
+}
+
+/// Any JSON value: a non-string can't be a style, and failing here would drop the whole file
+/// (quiet hours and plugin order with it).
+impl<'de> Deserialize<'de> for StyleSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(StyleSetting(serde_json::Value::deserialize(d)?.as_str().map(str::to_owned)))
+    }
 }
 
 fn yes() -> bool {
@@ -422,7 +485,7 @@ fn yes() -> bool {
 
 impl Default for IslandSettings {
     fn default() -> Self {
-        IslandSettings { quiet_hours: None, crit_bypasses_quiet: true, plugin_order: Vec::new(), disabled_builtins: Vec::new() }
+        IslandSettings { quiet_hours: None, crit_bypasses_quiet: true, plugin_order: Vec::new(), disabled_builtins: Vec::new(), style: StyleSetting::default() }
     }
 }
 
@@ -585,6 +648,24 @@ mod tests {
         assert_eq!(s.queue_config(), QueueConfig { quiet: Some(QuietHours { start_min: 22 * 60 + 30, end_min: 7 * 60 }), crit_bypasses_quiet: false });
         assert!(IslandSettings::parse(br#"{"quietHours": {"start": "24:00", "end": "7:00"}}"#).queue_config().quiet.is_none());
         assert!(IslandSettings::parse(b"").crit_bypasses_quiet, "crit passes by default");
+    }
+
+    #[test]
+    fn the_style_defaults_to_the_island_and_a_newer_shimas_style_survives_a_save() {
+        let unset = IslandSettings::parse(b"");
+        assert_eq!(unset.style.get(), Style::Island, "the island until F7e");
+        assert!(!serde_json::to_string(&unset).unwrap().contains("style"), "never picked: a later default reaches it");
+        assert_eq!(IslandSettings::parse(br#"{"style": "notch"}"#).style.get(), Style::Notch);
+        assert!(!IslandSettings::parse(br#"{"style": 3, "critBypassesQuiet": false}"#).crit_bypasses_quiet, "a bad style keeps the file");
+        let mut newer = IslandSettings::parse(br#"{"style": "lip", "critBypassesQuiet": false}"#);
+        assert_eq!((newer.style.get(), newer.crit_bypasses_quiet), (Style::Island, false), "an unknown style acts as the default");
+        newer.plugin_order.push("a".into());
+        assert!(serde_json::to_string(&newer).unwrap().contains(r#""style":"lip""#), "and is written back unchanged");
+        newer.style.set(Style::Notch);
+        assert!(serde_json::to_string(&newer).unwrap().contains(r#""style":"notch""#));
+        for style in [Style::Notch, Style::Island] {
+            assert_eq!(serde_json::to_value(style).unwrap(), style.as_str(), "one name in the file, the CLI and the state");
+        }
     }
 
     #[test]

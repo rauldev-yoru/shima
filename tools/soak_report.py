@@ -60,9 +60,18 @@ check("threads floor", floor_growth <= 3, f"idle floor {min(threads[:quarter]):.
 cpu = [num(r["cpu_ms"]) for r in steady]
 avg_core_pct = (cpu[-1] - cpu[0]) / ((steady[-1]["h"] - steady[0]["h"]) * 3600 * 1000) * 100
 check("avg CPU", avg_core_pct <= 0.2, f"{avg_core_pct:.3f} % of one core (limit 0.2)")
-for p in ("clock", "music"):
+for p in sorted(c[: -len("_restarts")] for c in rows[0] if c.endswith("_restarts")):
     rs = [num(r[f"{p}_restarts"]) for r in rows if num(r[f"{p}_restarts"]) is not None]
     check(f"{p} restarts", not rs or rs[-1] - rs[0] == 0, f"{rs[0] if rs else '-'} -> {rs[-1] if rs else '-'}")
+    # A plugin with its own process: the same leak rules as the island, and its share of a core.
+    own = [r for r in steady if num(r.get(f"{p}_private_mb")) is not None]
+    if len(own) >= 3:
+        ox = [r["h"] for r in own]
+        mem, hnd, pcpu = ([num(r[f"{p}_{k}"]) for r in own] for k in ("private_mb", "handles", "cpu_ms"))
+        check(f"{p} private_mb slope", theil_sen(ox, mem) <= 0.5, f"{theil_sen(ox, mem):+.3f}/h, {mem[0]:.1f} -> {mem[-1]:.1f} MB (limit 0.5)")
+        check(f"{p} handles growth", hnd[-1] - hnd[0] <= 50, f"{hnd[0]:.0f} -> {hnd[-1]:.0f} (limit +50)")
+        span_ms = (own[-1]["h"] - own[0]["h"]) * 3600 * 1000
+        print(f"info: {p} avg CPU {(pcpu[-1] - pcpu[0]) / span_ms * 100:.3f} % of one core")
 logs = num(rows[-1]["logs_kb"]) or 0
 check("logs size", logs <= 5 * 1024, f"{logs:.0f} KB (limit 5120)")
 hooks = [num(r["fs_hook_calls"]) for r in steady if num(r["fs_hook_calls"]) is not None]

@@ -12,12 +12,13 @@
 use super::art::{Art, MAX_SOURCE_BYTES};
 use super::model::{ArtLook, Cmd, Controls, Reading, Snap, app_name, updated_ms};
 use super::{Inbox, Source};
+use crate::diag::{self, ART_BYTES, ART_READS, SMTC_READINGS, SMTC_SESSIONS_CREATED, SMTC_SESSIONS_LIVE, SMTC_SYNCS, SMTC_WAKES};
 use shima_core::time::{mono_ms, wall_ms};
 use shima_core::validate::{MAX_RATE, MIN_RATE};
 use shima_plugin::{Stop, Waker};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use windows::ApplicationModel::AppInfo;
@@ -201,6 +202,7 @@ impl Reader {
         let handler = || {
             let (f, s) = (flags.clone(), self.shared.clone());
             move || {
+                diag::bump(&diag::SMTC_EVENTS_SESSIONS);
                 f.fetch_or(SESSIONS, Ordering::AcqRel);
                 s.wake.set();
                 Ok(())
@@ -222,6 +224,7 @@ impl Reader {
             let due = self.list.iter().filter_map(|t| t.art.due).min();
             let timeout = due.map_or(INFINITE, |d| (d - mono_ms()).clamp(0, i64::from(u32::MAX - 1)) as u32);
             let woke = unsafe { WaitForMultipleObjects(&[self.stop, self.shared.wake.0], false, timeout) };
+            diag::bump(&SMTC_WAKES);
             if woke == WAIT_OBJECT_0 || woke == WAIT_FAILED || (woke.0 == WAIT_OBJECT_0.0 + 1 && stopped(self.stop, DEBOUNCE_MS)) {
                 break;
             }
@@ -235,6 +238,7 @@ impl Reader {
 
     /// Follow the manager's list: new sessions get handlers (and are read whole), gone ones lose them.
     fn sync(&mut self, manager: &Manager) {
+        diag::bump(&SMTC_SYNCS);
         let Ok(sessions) = manager.GetSessions() else { return };
         let mut old = std::mem::take(&mut self.list);
         for s in sessions {
@@ -248,9 +252,11 @@ impl Reader {
             let registered_name = self.names.entry(app.clone()).or_insert_with(|| registered_name(&app, self.stop)).clone();
             let snap = Snap { key: self.next_key, app, registered_name, rate: 1.0, ..Snap::default() };
             self.next_key += 1;
+            diag::bump(&SMTC_SESSIONS_CREATED);
             self.list.push(Tracked { session: s, tokens, dirty, snap, art: ArtLook::default() });
         }
         old.iter().for_each(unsubscribe);
+        diag::set(&SMTC_SESSIONS_LIVE, self.list.len() as u64);
     }
 
     fn read_marked(&mut self) {
@@ -291,6 +297,7 @@ impl Reader {
         let current = manager.GetCurrentSession().ok().and_then(|c| self.list.iter().find(|t| t.session == c).map(|t| t.snap.key));
         let r = Reading { sessions: self.list.iter().map(|t| Snap { art: t.art.shown.clone(), art_pending: t.art.pending(), ..t.snap.clone() }).collect(), current };
         if self.last.as_ref() != Some(&r) {
+            diag::bump(&SMTC_READINGS);
             *self.inbox.lock().unwrap_or_else(PoisonError::into_inner) = Some(r.clone());
             self.waker.wake();
             self.last = Some(r);
@@ -334,15 +341,16 @@ fn registered_name(aumid: &str, stop: HANDLE) -> Option<String> {
 }
 
 fn subscribe(s: &Session, dirty: &Arc<AtomicU8>, shared: &Arc<Shared>) -> [i64; 3] {
-    let mark = |bit: u8| {
+    let mark = |bit: u8, events: &'static AtomicU64| {
         let (d, sh) = (dirty.clone(), shared.clone());
         move || {
+            diag::bump(events);
             d.fetch_or(bit, Ordering::AcqRel);
             sh.wake.set();
             Ok(())
         }
     };
-    let (m, p, t) = (mark(MEDIA), mark(PLAYBACK), mark(TIMELINE));
+    let (m, p, t) = (mark(MEDIA, &diag::SMTC_EVENTS_MEDIA), mark(PLAYBACK, &diag::SMTC_EVENTS_PLAYBACK), mark(TIMELINE, &diag::SMTC_EVENTS_TIMELINE));
     [
         s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| m())).unwrap_or_default(),
         s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| p())).unwrap_or_default(),
@@ -379,12 +387,14 @@ fn read_media(t: &mut Tracked, art: Option<&mut Art>, stop: HANDLE, now: i64) {
 
 /// The thumbnail's bytes, at most [`MAX_SOURCE_BYTES`].
 fn thumbnail(p: &Props, stop: HANDLE) -> Option<Vec<u8>> {
+    diag::bump(&ART_READS);
     let stream = finish(p.Thumbnail().ok()?.OpenReadAsync(), stop)?;
     let size = stream.Size().ok().filter(|&s| s > 0 && s <= MAX_SOURCE_BYTES)? as u32;
     let reader = DataReader::CreateDataReader(&stream).ok()?;
     let n = finish(reader.LoadAsync(size).and_then(|op| op.cast::<IAsyncOperation<u32>>()), stop)?;
     let mut buf = vec![0u8; n as usize];
     reader.ReadBytes(&mut buf).ok()?;
+    diag::add(&ART_BYTES, u64::from(n));
     Some(buf)
 }
 

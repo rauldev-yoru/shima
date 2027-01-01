@@ -116,6 +116,8 @@ impl Music {
         let v = view(shown, now, self.model.claims(mono), self.es, show);
         self.window_due = window_due(&v, shown, show, now, mono);
         self.owed = false;
+        crate::diag::bump(&crate::diag::MUSIC_VIEWS);
+        crate::diag::set_music_shown_app(shown.map_or("", |s| model::app_class(&s.snap.app)));
         host.update(v);
     }
 
@@ -142,6 +144,9 @@ impl Plugin for Music {
 
     fn woken(&mut self, host: &mut Host) -> Option<Duration> {
         let reading = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(r) = &reading {
+            crate::diag::set(&crate::diag::MUSIC_SESSIONS, r.sessions.len() as u64);
+        }
         let mono = (self.mono)();
         let read = reading.is_some_and(|r| self.model.read(&r, (self.now)(), mono));
         let lyrics = self.follow() | self.lyrics.take_done().unwrap_or(false);

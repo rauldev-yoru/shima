@@ -14,6 +14,7 @@
 //! * [`tray`]: the notification-area icon's menu, tooltip and GUID (portable; drawn by `island`).
 //! * [`install`]: `--install` / `--uninstall` (layout and rules portable, the work on Windows).
 //! * [`check`]: `--plugin-check`, the protocol conformance runner (any OS).
+//! * [`diag`]: process-wide counters the control pipe's `state` reports (soak diagnostics).
 //! * `imaging` (Windows only): picture decoding shared by the painter and the music art.
 //! * `island` (Windows only): the DirectComposition + Direct2D window, the component painter
 //!   and `--selftest`.
@@ -23,6 +24,7 @@
 
 pub mod builtin;
 pub mod check;
+pub mod diag;
 pub mod fullscreen;
 pub mod host;
 #[cfg(windows)]

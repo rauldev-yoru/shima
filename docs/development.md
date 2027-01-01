@@ -88,6 +88,32 @@ a banner that just changed are ignored, Unix ms) so tests wait for it.
 pill (5 min), so a test sees it run out. `state`'s `lyrics_requests` counts the requests the
 process sent to lrclib.net (a privacy check: 0 while online lyrics are off).
 
+Diagnostic counters in `state` (`crates/shima/src/diag.rs`): process-wide, monotonic since the
+island started unless marked as a gauge, read when `state` is answered; counts and an app class
+only, never a title. They are for diagnosis, flat next to the other `state` fields, with no
+stability guarantee: names may change or go when the CPU work they were added for is done.
+They let a soak sample that burns CPU without drawing say what moved:
+`smtc_events_media|playback|timeline|sessions` (SMTC events received, per kind: one session's
+properties, playback info, timeline; the session list or the current session), `smtc_wakes` (the
+SMTC thread's wake-ups), `smtc_syncs` (re-reads of the session list), `smtc_readings` (readings
+handed to the music built-in), `smtc_sessions_created` (sessions the SMTC thread started tracking:
+each gets handlers and a whole read) and `smtc_sessions_live` (gauge: tracked now), `art_reads` /
+`art_bytes` (thumbnail reads attempted, sessions without art and timeouts included / bytes read) and `art_decodes` (pictures decoded:
+art cache misses), `music_views` (the music built-in's publish calls; the SDK merges those closer than its update
+interval, so the gap to `host_views_applied` includes that merging), `music_epochs` (times it
+switched the session it shows), `music_sessions` (gauge: sessions in its last reading),
+`music_shown_app` (gauge: the shown session's app class, a known player or browser such as `Edge`,
+`Chrome`, `WebView2`, `Spotify`, else `packaged` or `exe`; `null` when none), `host_views_applied`
+(`ui/update`s applied, every plugin) and `host_views_coalesced` (ones its 4/s limit replaced
+unseen), `surface_timer_fires` (every surface timer that fired, drawn or not: `timer_frames` counts
+only the ones that drew) and `composes` (layouts of the island). `tools/soak_sample.ps1` copies
+them into its CSV next to `top_threads` (the island's 3 threads with the most CPU since the last
+row, `name=ms`, by thread name: `ui`, `builtin-music`, `builtin-music-smtc`, `builtin-music-lyrics`,
+`shima-control-pipe`, …; `unnamed` for Windows' pool threads, `other` for any name that is not
+Shima's; empty on the first row of each island process), refuses an existing CSV whose header is
+another version's, and `tools/soak_report.py` lists, for each run of samples over 3 % of a core,
+the counters that moved and those threads (it stops on rows wider than the header).
+
 Daily use:
 
 - **Full screen** (`crates/shima/src/fullscreen.rs`, rule adapted from PixelPerch, MIT): the

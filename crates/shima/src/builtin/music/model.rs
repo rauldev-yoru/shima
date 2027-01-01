@@ -238,6 +238,16 @@ pub fn app_name(app: &str, registered: Option<&str>) -> String {
     if let Some(name) = registered.map(str::trim).filter(|n| !n.is_empty()) {
         return name.to_owned();
     }
+    if let Some(name) = known_app(app) {
+        return name.to_owned();
+    }
+    let last = app.rsplit(['!', '\\', '/']).next().unwrap_or(app);
+    let stem = if last.to_ascii_lowercase().ends_with(".exe") { &last[..last.len() - 4] } else { last };
+    stem.to_owned()
+}
+
+/// The label of a known player or browser behind an AppUserModelID.
+fn known_app(app: &str) -> Option<&'static str> {
     let lower = app.to_ascii_lowercase();
     // First match wins: WebView2 (`msedgewebview2.exe`) hosts some other app and must not read as
     // Edge; which app is unknowable without opening its process, so it gets a neutral label.
@@ -255,12 +265,13 @@ pub fn app_name(app: &str, registered: Option<&str>) -> String {
         ("applemusic", "Apple Music"),
         ("youtube", "YouTube"),
     ];
-    if let Some((_, name)) = KNOWN.iter().find(|(k, _)| lower.contains(k)) {
-        return (*name).to_owned();
-    }
-    let last = app.rsplit(['!', '\\', '/']).next().unwrap_or(app);
-    let stem = if last.to_ascii_lowercase().ends_with(".exe") { &last[..last.len() - 4] } else { last };
-    stem.to_owned()
+    KNOWN.iter().find(|(k, _)| lower.contains(k)).map(|(_, name)| *name)
+}
+
+/// What kind of app an AppUserModelID is, for diagnostics: a known player or browser, else only
+/// `packaged` or `exe` (never the app's own name).
+pub fn app_class(app: &str) -> &'static str {
+    known_app(app).unwrap_or(if app.contains('!') { "packaged" } else { "exe" })
 }
 
 /// Apple Music for Windows puts "Artist — Album" in the artist and leaves the album empty; only
@@ -406,6 +417,7 @@ impl Model {
         let changed = match same {
             None => {
                 self.epoch += 1;
+                crate::diag::bump(&crate::diag::MUSIC_EPOCHS);
                 true
             }
             Some(old) => {
@@ -747,6 +759,9 @@ mod tests {
         assert_eq!(app_name("player-rs.exe", None), "player-rs");
         assert_eq!(app_name("C:\\Tools\\Player.EXE", None), "Player");
         assert_eq!(app_name("Shima.SmtcFixture", None), "Shima.SmtcFixture");
+        // Diagnostics name only the kind of app.
+        let classes = ["MSEdge", "Contoso.Player_8wekyb3d8bbwe!App", "player-rs.exe"].map(app_class);
+        assert_eq!(classes, ["Edge", "packaged", "exe"]);
         assert_eq!(clean_artist("Artist - Topic"), "Artist");
         assert_eq!(clean_artist("Artist - Topical"), "Artist - Topical");
         let apple = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";

@@ -1157,7 +1157,10 @@ impl<B: Backend> Host<B> {
                     log::write(&s.log, "host", &format!("ui/update: {w}"));
                 }
                 v.view.plugin = id;
-                if let Some(view) = s.limiter.offer(v.view, now.mono) {
+                let coalesced = s.limiter.coalesced;
+                let offered = s.limiter.offer(v.view, now.mono);
+                crate::diag::add(&crate::diag::HOST_VIEWS_COALESCED, s.limiter.coalesced - coalesced);
+                if let Some(view) = offered {
                     self.apply_view(i, view, now);
                 }
                 Ok(Value::Null)
@@ -1208,6 +1211,7 @@ impl<B: Backend> Host<B> {
     }
 
     fn apply_view(&mut self, i: usize, mut view: View, now: Now) {
+        crate::diag::bump(&crate::diag::HOST_VIEWS_APPLIED);
         self.load_images(i, &mut view);
         let s = &mut self.slots[i];
         let relevance = view.pill.as_ref().map(|p| p.relevance);

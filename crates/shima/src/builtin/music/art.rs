@@ -50,6 +50,7 @@ impl Art {
             self.cache.push(hit.clone());
             return hit.1;
         }
+        crate::diag::bump(&crate::diag::ART_DECODES);
         let uri = self.jpeg_with_size(bytes).ok().map(|(j, _)| Arc::from(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(j))));
         if self.cache.len() == CACHED {
             self.cache.remove(0);

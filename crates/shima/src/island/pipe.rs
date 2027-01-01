@@ -168,7 +168,7 @@ pub fn serve(pipe: isize, hwnd: isize, snap: Arc<Mutex<Snapshot>>, plugins: Arc<
                 let from_plugin = GetNamedPipeClientProcessId(h, &mut client).is_err() || crate::host::spawn_win::in_plugin_job(client);
                 let reply = match Command::parse(text.lines().next().unwrap_or("")) {
                     _ if from_plugin => error_json("denied: plugin processes may not use the control pipe"),
-                    Some(Command::State) => snap.lock().map(|s| s.to_json()).unwrap_or_else(|_| error_json("poisoned")),
+                    Some(Command::State) => snap.lock().map(|s| Snapshot { diag: crate::diag::read(), ..s.clone() }.to_json()).unwrap_or_else(|_| error_json("poisoned")),
                     Some(Command::Ping) => ack_json(&Command::Ping),
                     Some(Command::Plugins) => plugins.lock().map(|p| p.clone()).unwrap_or_else(|_| error_json("poisoned")),
                     Some(Command::JobCheck(pid)) => json!({"ok": true, "cmd": "job-check", "plugin": crate::host::spawn_win::in_plugin_job(pid)}).to_string(),

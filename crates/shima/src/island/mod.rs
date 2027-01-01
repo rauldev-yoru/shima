@@ -84,6 +84,7 @@ use windows::Win32::System::Power::{HPOWERNOTIFY, POWERBROADCAST_SETTING, Regist
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_CANCEL, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
@@ -345,6 +346,7 @@ impl App {
     }
 
     fn compose(&mut self) -> Composed {
+        crate::diag::bump(&crate::diag::COMPOSES);
         self.with_scene(|ui, s, _| {
             let (surface, frame) = ui.compose(s);
             Composed { surface, frame, visible: ui.visible_plugin(s).map(str::to_owned), stale_at: ui.stale_at(s), banner: s.banner.map(|(l, _)| banner_id(l)) }
@@ -844,6 +846,7 @@ impl App {
                 tray_adds: self.tray.as_ref().map_or(0, tray::Tray::adds),
                 tray_dot: self.tray.as_ref().is_some_and(tray::Tray::dot),
                 tray_guid: self.tray.as_ref().map(tray::Tray::guid).unwrap_or_default(),
+                diag: crate::diag::Diag::default(),
             };
         }
     }
@@ -1516,6 +1519,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_TIMER if wp.0 == SURFACE_TIMER => {
+            crate::diag::bump(&crate::diag::SURFACE_TIMER_FIRES);
             with_app(|a| {
                 if a.refresh_with(true) {
                     a.timer_frames += 1;
@@ -1670,6 +1674,8 @@ fn run_inner(driver: D3dDriver, args: &IslandArgs) -> Result<()> {
         return Err(windows::core::Error::new(E_ACCESSDENIED, "started as administrator: not running; start Shima without elevation"));
     }
     unsafe {
+        // std names only the threads it spawns: the soak sampler attributes CPU by thread name.
+        let _ = SetThreadDescription(GetCurrentThread(), w!("ui"));
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Images and plugin SVGs are decoded with WIC (COM), made on first use.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

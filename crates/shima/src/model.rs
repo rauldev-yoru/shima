@@ -526,12 +526,14 @@ pub struct Snapshot {
     pub tray_adds: u64,
     pub tray_dot: bool,
     pub tray_guid: String,
+    /// [`crate::diag`]'s counters, read when `state` is answered.
+    pub diag: crate::diag::Diag,
 }
 
 impl Snapshot {
     pub fn to_json(&self) -> String {
         let r = |t: (i32, i32, i32, i32)| serde_json::json!({"left": t.0, "top": t.1, "right": t.2, "bottom": t.3});
-        serde_json::json!({
+        let mut j = serde_json::json!({
             "mode": self.mode,
             "animating": self.animating,
             "hovering": self.hovering,
@@ -573,8 +575,12 @@ impl Snapshot {
             "tray_adds": self.tray_adds,
             "tray_dot": self.tray_dot,
             "tray_guid": self.tray_guid,
-        })
-        .to_string()
+        });
+        if let Some(m) = j.as_object_mut() {
+            m.extend(self.diag.counts.iter().map(|&(k, n)| (k.to_owned(), n.into())));
+            m.insert("music_shown_app".into(), self.diag.music_shown_app.into());
+        }
+        j.to_string()
     }
 }
 
@@ -986,5 +992,6 @@ mod tests {
         assert_eq!(j["style"], "island");
         assert_eq!((&j["mode"], &j["dpi"], &j["frames_since_idle"], &j["owner"]), (&"pill".into(), &144.into(), &0.into(), &"hello".into()));
         assert!(j["window_rect"]["left"].is_i64());
+        assert_eq!((&j["surface_timer_fires"], &j["smtc_sessions_created"], &j["music_shown_app"]), (&0.into(), &0.into(), &serde_json::Value::Null));
     }
 }

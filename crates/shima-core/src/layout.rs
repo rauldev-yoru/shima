@@ -820,9 +820,9 @@ impl<'a> Builder<'a> {
         }
         let mut h = (ty - y).max(48.0);
         if let Some(dur) = np.duration_s {
-            let (ms, rate) = self.playback(np);
+            let (ms, rate, ended) = self.playback(np);
             let pos = ms as f64 / 1000.0;
-            if np.playing && pos < dur {
+            if np.playing && !ended {
                 // The shown second turns over after (1000 - ms % 1000) media ms.
                 self.next(Some(self.after_media(1000 - ms.rem_euclid(1000), rate)));
             }
@@ -843,9 +843,12 @@ impl<'a> Builder<'a> {
         h
     }
 
-    /// The playback position shown now (ms) and the rate it advances at: `position_s` plus the
-    /// time since the view arrived × rate while playing, never past the duration.
-    fn playback(&self, np: &NowPlaying) -> (i64, f64) {
+    /// The playback position shown now (ms), the rate it advances at and whether it reached the
+    /// end: `position_s` plus the time since the view arrived × rate while playing, never past the
+    /// duration. The end is judged before the cut to whole ms, which leaves a position held at the
+    /// end 1 ms short of it for some durations (64.002 s): nothing would end, and a timer would
+    /// keep firing for a change that never comes.
+    fn playback(&self, np: &NowPlaying) -> (i64, f64, bool) {
         // Clamped again although validated: a view built in-process skips validation, and an
         // out-of-range rate would put the next frame at infinity (and the sum past i64).
         let rate = np.rate.filter(|r| r.is_finite()).unwrap_or(1.0).clamp(MIN_RATE, MAX_RATE);
@@ -853,8 +856,9 @@ impl<'a> Builder<'a> {
         if np.playing {
             pos += self.ctx.clock.now_ms.saturating_sub(self.ctx.received_ms).max(0) as f64 / 1000.0 * rate;
         }
+        let ended = np.duration_s.is_some_and(|d| pos >= d);
         let pos = np.duration_s.map_or(pos, |d| pos.min(d));
-        ((pos * 1000.0) as i64, rate)
+        ((pos * 1000.0) as i64, rate, ended)
     }
 
     /// The wall time `media_ms` of playback from now, at `rate`.
@@ -864,10 +868,9 @@ impl<'a> Builder<'a> {
 
     /// Where `np`'s lyrics are now; while playing, the next frame falls on their next change.
     fn cue(&mut self, np: &NowPlaying, l: &Lyrics) -> lyrics::Cue {
-        let (ms, rate) = self.playback(np);
+        let (ms, rate, ended) = self.playback(np);
         let media = ms.saturating_add(i64::from(l.offset_ms));
         let c = lyrics::cue(&l.lines, media);
-        let ended = np.duration_s.is_some_and(|d| ms as f64 >= d * 1000.0);
         if let Some(n) = c.next_ms.filter(|_| np.playing && !ended) {
             self.next(Some(self.after_media(n - media, rate)));
         }
@@ -1538,6 +1541,20 @@ mod tests {
         n.rate = Some(1e-300);
         let c = ctx(&th);
         assert_eq!(page_of(&tiny, &c).next_change, Some(c.clock.now_ms + 16_000), "clamped to 1/16x");
+    }
+
+    #[test]
+    fn a_position_held_at_the_end_has_ended_and_arms_no_timer() {
+        let th = Theme::dark();
+        // 64.002 s × 1000 is 64001.99999999999: in whole ms a position held at the end stays 1 ms short of it.
+        let lines = json!([{"t_ms": 60_000, "text": "última"}, {"t_ms": 70_000, "text": "tras el final"}]);
+        let v = view(json!({"shima": "view/1", "rev": 1, "pill": {"relevance": 40, "center": {"type": "text", "text": "Título"}},
+            "pages": [{"id": "a", "title": "A", "body": [{"type": "now_playing", "title": "Título", "playing": true, "position_s": 64.002,
+                "duration_s": 64.002, "lyrics": {"lines": lines, "offset_ms": 0, "pill": true}}]}]}));
+        let mut c = ctx(&th);
+        c.received_ms -= 5_000;
+        assert_eq!(pill(Some(&v), 0, 0, &c).next_change, None, "the pill's next line never comes");
+        assert_eq!(page_of(&v, &c).next_change, None, "nor does the page's next second");
     }
 
     #[test]
